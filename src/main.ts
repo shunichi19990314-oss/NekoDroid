@@ -26,6 +26,7 @@ import init, {
   hle_apk_info,
   hle_logs,
   hle_content_text,
+  hle_click,
   run_dalvik_batch,
   get_dalvik_logs,
   get_apk_info,
@@ -1357,6 +1358,24 @@ async function main() {
       pre.style.cssText = 'white-space: pre-wrap; padding: 12px; font-size: 0.85rem;';
       pre.textContent = hle_content_text() || '(app set no content view)';
       apkBody.appendChild(pre);
+      // Milestone 7: click delivery. The HLE content view is text,
+      // so the demo offers one "Tap button" control: it delivers a
+      // click to the first view with an OnClickListener (View.NO_ID
+      // targeting in AppRuntime::click) and re-renders the result.
+      const tap = document.createElement('button');
+      tap.type = 'button';
+      tap.textContent = 'Tap button';
+      tap.style.cssText = 'margin: 0 12px 12px; padding: 6px 14px; cursor: pointer;';
+      tap.addEventListener('click', () => {
+        const ok = hle_click(-1);
+        apkLogcat.textContent = hle_logs() || '(no logcat)';
+        pre.textContent = hle_content_text() || '(app set no content view)';
+        addLog(
+          ok ? 'Tap delivered to the app\u2019s OnClickListener (HLE)' : 'Tap: no clickable view in the HLE content',
+          ok ? 'success' : 'system',
+        );
+      });
+      apkBody.appendChild(tap);
       addLog(
         launched ? `Running ${name} (HLE launch path)` : `HLE launch failed for ${name}`,
         launched ? 'success' : 'system',

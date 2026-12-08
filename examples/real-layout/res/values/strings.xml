@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Real Layout</string>
+    <string name="hello_title">Enter your name</string>
+    <string name="name_hint">Your name</string>
+    <string name="greet_label">Greet</string>
+</resources>

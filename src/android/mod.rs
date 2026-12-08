@@ -9,6 +9,7 @@ pub mod fixture;
 pub mod hle;
 pub mod interp;
 pub mod opcodes;
+pub mod res;
 pub mod runtime;
 
 pub use error::AndroidError;

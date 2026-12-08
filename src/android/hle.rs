@@ -21,6 +21,11 @@ pub struct HleHost {
     /// The view tree most recently passed to `Activity.setContentView`
     /// (fork milestone 5). Rendered text goes to `canvas_text`.
     pub content_view: Option<Value>,
+    /// The loaded APK's resources (fork milestone 7): resource table
+    /// plus compiled layout files, set by `AppRuntime::load`. Layout
+    /// inflation (`setContentView(int)`) reads from here; `None` for
+    /// dex-only fixtures, where the int overload stays a no-op.
+    pub resources: Option<std::rc::Rc<crate::android::res::Resources>>,
 }
 
 #[derive(Debug, Clone)]
@@ -43,10 +48,13 @@ pub enum HleObject {
     /// `android.widget.TextView` / `Button` / `LinearLayout`, ….
     /// `text` is the TextView text; `children` are the views added via
     /// `ViewGroup.addView`; `on_click` stores the listener passed to
-    /// `setOnClickListener` (recorded but never invoked by the HLE
-    /// runner — there is no event loop here).
+    /// `setOnClickListener` (since milestone 7 the runtime delivers
+    /// clicks to it through `AppRuntime::click`). `id` is the view's
+    /// resource ID (`android:id` / `setId`), or -1 (`View.NO_ID`) for
+    /// programmatic views that never got one.
     View {
         class: String,
+        id: i32,
         text: Option<String>,
         children: Vec<Value>,
         on_click: Option<Value>,
@@ -211,6 +219,185 @@ impl HleHost {
         } else {
             Some(lines.join("\n"))
         }
+    }
+
+    /// Allocate a view object of the given class (a descriptor) with
+    /// no ID, no text and no children.
+    pub fn alloc_view(&mut self, class: &str) -> Value {
+        self.objects.push(HleObject::View {
+            class: class.to_string(),
+            id: -1,
+            text: None,
+            children: Vec::new(),
+            on_click: None,
+        });
+        Value::Obj(self.objects.len() as u32)
+    }
+
+    /// The resource ID of a view object (`View.getId` backing store).
+    pub fn view_id(&self, v: Value) -> Option<i32> {
+        match &self.objects[self.obj_slot(v)?] {
+            HleObject::View { id, .. } => Some(*id),
+            _ => None,
+        }
+    }
+
+    /// The click listener recorded on a view, if any.
+    pub fn view_on_click(&self, v: Value) -> Option<Value> {
+        match &self.objects[self.obj_slot(v)?] {
+            HleObject::View { on_click, .. } => *on_click,
+            _ => None,
+        }
+    }
+
+    /// Set a view's text directly (the host-side "typing" helper used
+    /// to simulate user input into an `EditText`). False when `v` is
+    /// not a view object.
+    pub fn set_view_text_value(&mut self, v: Value, text: &str) -> bool {
+        let Some(slot) = self.obj_slot(v) else { return false };
+        match &mut self.objects[slot] {
+            HleObject::View { text: t, .. } => {
+                *t = Some(text.to_string());
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Depth-first search of a view tree for the view with resource
+    /// ID `id` (the view itself counts). This is the matching rule
+    /// real Android uses for `findViewById`: the integer the DEX code
+    /// passes (`R.id.…`, inlined by javac from the same aapt2 link)
+    /// is compared against the integer the compiled layout stored in
+    /// its `android:id` reference attribute.
+    pub fn find_view_by_id(&self, root: Value, id: i32) -> Option<Value> {
+        let slot = self.obj_slot(root)?;
+        if let HleObject::View {
+            id: vid,
+            children,
+            ..
+        } = &self.objects[slot]
+        {
+            if *vid == id {
+                return Some(root);
+            }
+            let children = children.clone();
+            for child in children {
+                if let Some(found) = self.find_view_by_id(child, id) {
+                    return Some(found);
+                }
+            }
+        }
+        None
+    }
+
+    /// Depth-first search for the first view that has a click
+    /// listener. Programmatic UIs (views built in code, never given
+    /// IDs) are otherwise unclickable by ID; `AppRuntime::click(-1)`
+    /// (NO_ID) falls back to this.
+    pub fn find_first_clickable(&self, root: Value) -> Option<Value> {
+        let slot = self.obj_slot(root)?;
+        if let HleObject::View {
+            children, on_click, ..
+        } = &self.objects[slot]
+        {
+            if on_click.is_some() {
+                return Some(root);
+            }
+            let children = children.clone();
+            for child in children {
+                if let Some(found) = self.find_first_clickable(child) {
+                    return Some(found);
+                }
+            }
+        }
+        None
+    }
+
+    /// Recompute `canvas_text` from the current content view, after
+    /// host-driven changes (click delivery, simulated typing) mutated
+    /// view state outside a `setContentView` call.
+    pub fn refresh_content_text(&mut self) {
+        if let Some(text) = self.content_view_text() {
+            self.canvas_text = text;
+        }
+    }
+
+    /// Inflate a compiled layout resource into a real view tree
+    /// (fork milestone 7): resolve the layout ID to its compiled XML
+    /// through the resource table, then build `HleObject::View`s from
+    /// the element tree. `None` when the APK has no resources or the
+    /// ID does not name a layout file.
+    pub fn inflate_layout(&mut self, layout_id: u32) -> Option<Value> {
+        let res = self.resources.clone()?;
+        let root_el = res.layout(layout_id)?;
+        Some(self.build_view(&root_el, &res))
+    }
+
+    /// Build one view (and, recursively, its children) from a
+    /// compiled layout element. Real attributes: `android:id`
+    /// (reference value = the resource ID) and `android:text`
+    /// (literal, pool string, or `@string/…` reference resolved
+    /// through the resource table). Everything else a layout carries
+    /// (`layout_width`, `layout_height`, `layout_weight`, `hint`,
+    /// `orientation`, margins, …) is parsed by the AXML reader but
+    /// intentionally not modelled — there is no layout engine here,
+    /// rendering is text-only.
+    fn build_view(
+        &mut self,
+        el: &crate::apkrt::binxml::XmlElement,
+        res: &crate::android::res::Resources,
+    ) -> Value {
+        use crate::apkrt::binxml::{TYPE_REFERENCE, TYPE_STRING};
+        let view = self.alloc_view(&view_class_for_tag(&el.name));
+        let mut id: i32 = -1;
+        let mut text: Option<String> = None;
+        for attr in &el.attrs {
+            match attr.name.as_str() {
+                "id" => {
+                    if attr.value.ty == TYPE_REFERENCE {
+                        id = attr.value.data as i32;
+                    }
+                }
+                "text" => {
+                    text = if attr.value.ty == TYPE_REFERENCE {
+                        res.string(attr.value.data)
+                    } else if attr.value.ty == TYPE_STRING {
+                        attr.raw.clone()
+                    } else {
+                        attr.raw
+                            .clone()
+                            .filter(|r| !r.starts_with('@'))
+                    };
+                }
+                _ => {}
+            }
+        }
+        // A TextView's text is never null in Android (the widget
+        // initialises it to ""), even when the layout sets no
+        // android:text — EditText.getText() depends on it.
+        if text.is_none() && is_text_view_class(&view_class_for_tag(&el.name)) {
+            text = Some(String::new());
+        }
+        let children: Vec<Value> = el
+            .children
+            .iter()
+            .map(|child| self.build_view(child, res))
+            .collect();
+        if let Some(slot) = self.obj_slot(view) {
+            if let HleObject::View {
+                id: vid,
+                text: vt,
+                children: vc,
+                ..
+            } = &mut self.objects[slot]
+            {
+                *vid = id;
+                *vt = text;
+                *vc = children;
+            }
+        }
+        view
     }
 
     /// Record a `StringIndexOutOfBoundsException` for the interpreter to
@@ -433,6 +620,18 @@ impl HleHost {
         }
     }
 
+    /// Install `view` as the activity content view and render its
+    /// text to the canvas (shared by both `setContentView` overloads).
+    fn install_content_view(&mut self, view: Value) {
+        self.content_view = Some(view);
+        let rendered = self.render_view_lines(view).join("\n");
+        self.logs.push(format!(
+            "setContentView: {}",
+            rendered.replace('\n', " | ")
+        ));
+        self.canvas_text = rendered;
+    }
+
     pub fn log_line(&mut self, line: impl Into<String>) {
         let line = line.into();
         self.logs.push(line.clone());
@@ -524,6 +723,9 @@ impl HleHost {
         if let Some(v) = self.try_invoke_char_sequence(method, args) {
             return Some(v);
         }
+        if let Some(v) = self.try_invoke_string_like(method, args) {
+            return Some(v);
+        }
 
         // java.lang.Throwable family: <init> on the well-known exception
         // classes, getMessage()/toString() on throwable objects.
@@ -549,23 +751,35 @@ impl HleHost {
         // Activity.setContentView (milestone 5): with a view argument
         // this stores the view tree as the host's content view and
         // renders its text to the canvas. The layout-resource overload
-        // setContentView(int) stays a no-op — XML layout inflation is
-        // not implemented. setTitle remains a no-op stub.
+        // setContentView(int) inflates the compiled layout through
+        // the resource table (milestone 7); without resources (or for
+        // an unknown ID) it stays a no-op. setTitle remains a stub.
         if name == "setContentView" {
-            if let Some(view) = args.get(1).copied() {
-                if self.obj_slot(view).is_some_and(|slot| {
+            if let Some(arg) = args.get(1).copied() {
+                if self.obj_slot(arg).is_some_and(|slot| {
                     matches!(self.objects[slot], HleObject::View { .. })
                 }) {
-                    self.content_view = Some(view);
-                    let rendered = self.render_view_lines(view).join("\n");
-                    self.logs.push(format!(
-                        "setContentView: {}",
-                        rendered.replace('\n', " | ")
-                    ));
-                    self.canvas_text = rendered;
+                    self.install_content_view(arg);
+                } else if let Value::Int(layout_id) = arg {
+                    if layout_id > 0 {
+                        if let Some(root) = self.inflate_layout(layout_id as u32) {
+                            self.install_content_view(root);
+                        }
+                    }
                 }
             }
             return Some(Value::Int(0));
+        }
+
+        // Activity.findViewById (milestone 7): search the installed
+        // content tree by resource ID; null when there is no content
+        // view or no view carries the ID (real Android behaviour).
+        if name == "findViewById" {
+            let id = args.get(1).map(|v| v.as_int()).unwrap_or(-1);
+            let found = self
+                .content_view
+                .and_then(|root| self.find_view_by_id(root, id));
+            return Some(found.unwrap_or(Value::Obj(0)));
         }
         if name == "setTitle" {
             return Some(Value::Int(0));
@@ -589,11 +803,12 @@ impl HleHost {
     ///
     /// Real (state is kept and observable): `TextView.setText` /
     /// `getText`, `ViewGroup.addView(View[, int])`, `getChildCount`,
-    /// `getChildAt`. Recorded but inert: `setOnClickListener` (the
-    /// listener object is stored on the view; the HLE runner has no
-    /// event loop to deliver clicks). Pure no-op stubs: common
-    /// cosmetic setters (`setOrientation`, `setVisibility`,
-    /// `setTextSize`, …).
+    /// `getChildAt`, `View.setId` / `getId`, `View.findViewById`
+    /// (subtree search). `setOnClickListener` stores the listener on
+    /// the view; since milestone 7 the runtime delivers clicks to it
+    /// (`AppRuntime::click` dispatches `onClick` into DEX code).
+    /// Pure no-op stubs: common cosmetic setters (`setOrientation`,
+    /// `setVisibility`, `setTextSize`, …).
     fn try_invoke_view(&mut self, method: &MethodId, args: &[Value]) -> Option<Value> {
         let name = method.name.as_str();
         let recv = *args.first()?;
@@ -647,6 +862,18 @@ impl HleHost {
                 }
                 Some(Value::Int(0))
             }
+            "setId" => {
+                let id = args.get(1).map(|v| v.as_int()).unwrap_or(-1);
+                if let HleObject::View { id: vid, .. } = &mut self.objects[slot] {
+                    *vid = id;
+                }
+                Some(Value::Int(0))
+            }
+            "getId" => Some(Value::Int(self.view_id(recv).unwrap_or(-1))),
+            "findViewById" => {
+                let id = args.get(1).map(|v| v.as_int()).unwrap_or(-1);
+                Some(self.find_view_by_id(recv, id).unwrap_or(Value::Obj(0)))
+            }
             "setOrientation" | "setVisibility" | "setTextSize" | "setTextColor"
             | "setBackgroundColor" | "setLayoutParams" | "setGravity" | "setPadding" => {
                 Some(Value::Int(0))
@@ -664,6 +891,7 @@ impl HleHost {
             let class = class.clone();
             self.objects[slot] = HleObject::View {
                 class,
+                id: -1,
                 text: None,
                 children: Vec::new(),
                 on_click: None,
@@ -987,6 +1215,50 @@ impl HleHost {
         }
     }
 
+    /// String-content methods dispatched on the *receiver's* runtime
+    /// type rather than the method reference's class. Real code calls
+    /// `toString()` / `length()` / `charAt()` through static types
+    /// the class-exact branches above do not cover — most commonly
+    /// `android.text.Editable`, the declared return type of
+    /// `TextView.getText()`: `editText.getText().toString()` compiles
+    /// to an invoke on `Landroid/text/Editable;` whose receiver is
+    /// the string object `getText` produced. When the receiver holds
+    /// string content (a `String` or a builder), answer from the
+    /// content, exactly as the CharSequence branch would.
+    fn try_invoke_string_like(
+        &mut self,
+        method: &MethodId,
+        args: &[Value],
+    ) -> Option<Value> {
+        let recv = *args.first()?;
+        let content = self.string_content(recv)?;
+        match method.name.as_str() {
+            "toString" => Some(self.alloc_string(content)),
+            "length" => Some(Value::Int(utf16_len(&content))),
+            "charAt" => {
+                let idx = args.get(1)?.as_int();
+                if idx < 0 || idx >= utf16_len(&content) {
+                    self.raise_string_oob(format!("String index out of range: {idx}"));
+                    return Some(Value::Int(0));
+                }
+                Some(Value::Int(utf16_unit(&content, idx)))
+            }
+            "subSequence" => {
+                let begin = args.get(1)?.as_int();
+                let end = args.get(2)?.as_int();
+                let len = utf16_len(&content);
+                if begin < 0 || end > len || begin > end {
+                    self.raise_string_oob(format!(
+                        "begin {begin}, end {end}, length {len}"
+                    ));
+                    return Some(Value::Int(0));
+                }
+                Some(self.alloc_string(utf16_substring(&content, begin, end)))
+            }
+            _ => None,
+        }
+    }
+
     /// `java.lang.CharSequence` interface calls on string-like receivers.
     fn try_invoke_char_sequence(
         &mut self,
@@ -1026,11 +1298,55 @@ impl HleHost {
     }
 }
 
+/// The TextView family (TextView itself plus its widget subclasses
+/// the inflater can produce): these always carry a non-null text.
+fn is_text_view_class(class: &str) -> bool {
+    matches!(
+        class,
+        "Landroid/widget/TextView;"
+            | "Landroid/widget/Button;"
+            | "Landroid/widget/EditText;"
+    )
+}
+
 fn is_builder_class(class: &str) -> bool {
     matches!(
         class,
         "Ljava/lang/StringBuilder;" | "Ljava/lang/StringBuffer;"
     )
+}
+
+/// Map a compiled layout element tag to the view class descriptor
+/// the inflater instantiates (fork milestone 7). Layout tags are
+/// either simple names (`LinearLayout`, resolved against
+/// `android.widget` / `android.view`) or fully-qualified class names
+/// (`android.widget.TextView`, or a custom view's own class, which
+/// keeps its real descriptor). Unknown simple names degrade to a
+/// plain `View` so their children still inflate under them.
+fn view_class_for_tag(tag: &str) -> String {
+    let simple = tag.rsplit('.').next().unwrap_or(tag);
+    let known = match simple {
+        "View" => Some("Landroid/view/View;"),
+        "ViewGroup" => Some("Landroid/view/ViewGroup;"),
+        "LinearLayout" => Some("Landroid/widget/LinearLayout;"),
+        "FrameLayout" => Some("Landroid/widget/FrameLayout;"),
+        "RelativeLayout" => Some("Landroid/widget/RelativeLayout;"),
+        "TextView" => Some("Landroid/widget/TextView;"),
+        "Button" => Some("Landroid/widget/Button;"),
+        "EditText" => Some("Landroid/widget/EditText;"),
+        "ImageView" => Some("Landroid/widget/ImageView;"),
+        "ScrollView" => Some("Landroid/widget/ScrollView;"),
+        "ListView" => Some("Landroid/widget/ListView;"),
+        _ => None,
+    };
+    if let Some(desc) = known {
+        return desc.to_string();
+    }
+    if tag.contains('.') {
+        // A fully-qualified custom view class.
+        return format!("L{};", tag.replace('.', "/"));
+    }
+    "Landroid/view/View;".to_string()
 }
 
 /// The well-known `java.lang` throwable classes whose `<init>` the HLE

@@ -320,17 +320,84 @@ APK produced by the **real Android toolchain**.
 Tests: `cargo test --lib` went from **211 → 212 passing** (the new
 real-APK end-to-end test). Web build (`npm run build`) passes.
 
-### Next (milestone 7 candidates)
+## Fork milestone 7 — resources, layout inflation, click delivery
 
-- XML layout inflation: parse `res/layout/*.xml` (binary AXML) so
-  `setContentView(int)` builds a real view tree and `findViewById`
-  returns real views; needs a resources.arsc reader mapping IDs.
-- Click delivery: an event entry point that invokes the recorded
-  `OnClickListener.onClick` (the real-hello Button already registers
-  one that swaps the TextView to `Tapped!`) — provable end-to-end
-  with the existing APK.
-- A second, richer real APK: XML layout + `findViewById` + click,
-  an `EditText`, and a second Activity via `Intent` (as far as the
-  framework stubs honestly reach).
-- `invoke-custom` for lambdas / Java 9+ string concat, `<clinit>`
-  execution, and multidex, in whatever order real APKs demand.
+Goal: close the three framework gaps milestone 6 left stubbed —
+`setContentView(int)`, `findViewById`, and click delivery — and prove
+them with a second real-toolchain APK whose UI comes from XML.
+
+- **resources.arsc reader** (`src/android/res.rs`): the APK loader
+  now extracts `resources.arsc` plus the compiled `res/**.xml` files,
+  and the table is parsed with the crate's **existing**
+  `apkrt::arsc::ResTable` / `apkrt::binxml` parsers — the HLE runner
+  reuses the upstream apkrt player's resource code rather than
+  duplicating it. Resolves ID → (type, entry name), ID → string
+  (following `@string` reference chains), and ID → layout file.
+- **Layout inflation**: `setContentView(int)` inflates the compiled
+  layout into a real view tree. Real tags: `LinearLayout`,
+  `FrameLayout`, `RelativeLayout`, `ScrollView`, `ListView`, `View`,
+  `ViewGroup`, `TextView`, `Button`, `EditText`, `ImageView`, and
+  fully-qualified custom view classes (kept as their real
+  descriptor). Real attributes: `android:id` (the reference value
+  *is* the resource ID) and `android:text` (literal, pool string, or
+  `@string/…`). Parsed but deliberately not modelled:
+  `layout_width`/`layout_height`/`layout_weight`/margins,
+  `orientation`, `hint`, `gravity`, padding — there is no layout
+  engine, rendering is text-only. TextView-family views default to
+  the real Android text `""` when the layout sets none.
+- **findViewById**: views carry their resource ID
+  (`HleObject::View.id`; `View.setId`/`getId` real too).
+  `Activity.findViewById` and `View.findViewById` search the tree
+  depth-first and return the actual view object. Matching is integer
+  equality — the `R.id.…` constant javac inlines and the layout's
+  `android:id` reference are the same integer from the same aapt2
+  link, so no name table is needed at runtime.
+- **Click delivery**: `AppRuntime::click(view_id)` locates the view
+  (exact ID; `-1`/`View.NO_ID` falls back to the first view with a
+  listener, since programmatic views have no IDs to click by) and
+  dispatches the recorded listener's `onClick(View)` through the
+  milestone-5 virtual dispatch into DEX code, then re-renders.
+  Wasm exports `hle_click` / `hle_set_text` (simulated typing) and a
+  "Tap button" control in the web demo drive it.
+- **One dispatch gap the real DEX exposed**: `editText.getText()
+  .toString()` compiles to `invoke-virtual Ljava/lang/Object;
+  .toString` on the string the HLE `getText` returns — a static type
+  the class-exact string branches never matched. `toString` /
+  `length` / `charAt` / `subSequence` now also dispatch on the
+  receiver's runtime string content, which covers `Editable`,
+  `Object`, and any other declared type over a string object.
+- **The second real APK** (`examples/real-layout/` →
+  `testdata/real-layout.apk`, 12,780 bytes, same pipeline):
+  `LinearLayout` + `TextView`/`EditText`/`Button` in
+  `res/layout/main.xml` with `@+id/…` and `@string/…`;
+  `setContentView(R.layout.main)`, `findViewById` × 3, and a click
+  listener that greets with the typed name. The new test
+  `real_layout_apk_inflates_and_greets` asserts the full arc —
+  launch renders `Enter your name` / `Greet`; typing `Neko` +
+  click → title `Hello, Neko!`, content `Hello, Neko!\nNeko\nGreet`.
+  The milestone-6 test was extended in place: real-hello's
+  programmatic Button receives `click(-1)` and its TextView becomes
+  `Tapped!` (content `Tapped!\nTap me`).
+
+Tests: `cargo test --lib` went from **212 → 213 passing** (one new
+end-to-end test, one extended). Web build (`npm run build`) passes;
+the deployed JS contains `hle_click`.
+
+### Next (milestone 8 candidates)
+
+- `invoke-custom` for lambdas / Java 9+ string concat — the last
+  source-level avoidance in both real APKs (both are compiled at
+  `-source 8`); ordinary APKs built with default settings hit this
+  immediately, so it is probably next.
+- `<clinit>` execution: static initializers with non-constant
+  expressions (library code does this constantly; `R`-class
+  constants are inlined and unaffected).
+- Multidex (`classes2.dex`, …) in the APK loader — any APK over
+  ~64K methods needs it; small apps do not.
+- `Intent` + a second Activity (`startActivity`, extras), and the
+  framework surface around it (`Resources.getString`, `Bundle`
+  contents) — the next layer of "ordinary app" behaviour after
+  single-screen interaction works.
+- Interface default methods; array component-type tracking;
+  `monitor-enter`/`exit`; layout geometry/hints if a visual
+  renderer ever replaces the text one.

@@ -15,7 +15,10 @@ pub struct AppRuntime {
 impl AppRuntime {
     pub fn load(apk_bytes: &[u8]) -> Result<Self> {
         let apk = apk::load_apk_bytes(apk_bytes)?;
-        let vm = Vm::new(apk.dex.clone());
+        let mut vm = Vm::new(apk.dex.clone());
+        // Share the resource table with the HLE host so
+        // setContentView(int) can inflate layouts (milestone 7).
+        vm.host.resources = apk.resources.clone();
         Ok(Self { apk, vm })
     }
 
@@ -133,6 +136,103 @@ impl AppRuntime {
                 self.vm.call_resolved(class, "onCreate", &[], "V", &[this])
             }
         }
+    }
+
+    /// Deliver a click to a view in the current content tree
+    /// (fork milestone 7). The view is located by resource ID; the
+    /// special ID -1 (`View.NO_ID`) targets the first view in
+    /// depth-first order that has a click listener, which is what
+    /// makes programmatic UIs (views built in code, never given IDs)
+    /// clickable at all. When the view has an `OnClickListener`, its
+    /// `onClick(View)` is dispatched through the VM's virtual
+    /// dispatch into DEX code and the VM runs to completion; the
+    /// rendered content text is refreshed afterwards. Returns true
+    /// when a listener was actually invoked.
+    pub fn click(&mut self, view_id: i32) -> bool {
+        let Some(root) = self.vm.host.content_view else {
+            self.vm
+                .host
+                .log_line("click: no content view".to_string());
+            return false;
+        };
+        // NO_ID (-1) is not a real search key — every programmatic
+        // view carries it — so it goes straight to the clickable
+        // fallback instead of matching the first id-less view.
+        let target = if view_id == -1 {
+            self.vm.host.find_first_clickable(root)
+        } else {
+            self.vm.host.find_view_by_id(root, view_id)
+        };
+        let Some(view) = target else {
+            self.vm
+                .host
+                .log_line(format!("click: no view with id {view_id}"));
+            return false;
+        };
+        let Some(listener) = self.vm.host.view_on_click(view) else {
+            self.vm
+                .host
+                .log_line(format!("click: view id {view_id} has no OnClickListener"));
+            return false;
+        };
+        let Some(lclass) = self.vm.host.class_of(listener) else {
+            self.vm
+                .host
+                .log_line("click: listener has no runtime class".to_string());
+            return false;
+        };
+        self.vm.host.log_line(format!(
+            "click: dispatching onClick to {}",
+            crate::android::hle::dotted_name(&lclass)
+        ));
+        match self.vm.call_resolved(
+            &lclass,
+            "onClick",
+            &["Landroid/view/View;"],
+            "V",
+            &[listener, view],
+        ) {
+            Ok(()) => {
+                let _ = self.vm.run_batch(100_000);
+            }
+            Err(e) => {
+                self.vm
+                    .host
+                    .log_line(format!("click: onClick dispatch failed: {e}"));
+                return false;
+            }
+        }
+        if let Some(reason) = self.vm.halt_reason.clone() {
+            self.vm
+                .host
+                .log_line(format!("click: onClick halted: {reason}"));
+        }
+        self.vm.host.refresh_content_text();
+        true
+    }
+
+    /// Simulate the user typing into a view (an `EditText`): set the
+    /// text of the view with the given resource ID and refresh the
+    /// rendered content text. False when no such view exists.
+    pub fn set_view_text(&mut self, view_id: i32, text: &str) -> bool {
+        let Some(root) = self.vm.host.content_view else {
+            return false;
+        };
+        let Some(view) = self.vm.host.find_view_by_id(root, view_id) else {
+            return false;
+        };
+        let ok = self.vm.host.set_view_text_value(view, text);
+        if ok {
+            self.vm.host.refresh_content_text();
+        }
+        ok
+    }
+
+    /// The current text of the view with the given resource ID.
+    pub fn view_text(&self, view_id: i32) -> Option<String> {
+        let root = self.vm.host.content_view?;
+        let view = self.vm.host.find_view_by_id(root, view_id)?;
+        self.vm.host.view_text(view)
     }
 
     pub fn step(&mut self) -> Result<bool> {
@@ -603,6 +703,88 @@ mod tests {
             rt.canvas_text(),
             "Real APK: sum=14999999921 caught=/ by zero\nTap me"
         );
+
+        // Milestone 7: click delivery. The Button was built in code
+        // and never given an ID (View.NO_ID = -1), so click(-1) falls
+        // back to the first view with a listener — the Button. Its
+        // anonymous OnClickListener (MainActivity$1) runs in the VM
+        // and swaps the TextView text to "Tapped!".
+        assert!(rt.click(-1), "click dispatched; logs: {}", rt.logs_text());
+        assert_eq!(rt.vm.halt_reason, None, "onClick returns normally");
+        assert_eq!(
+            rt.vm.host.content_view_text().as_deref(),
+            Some("Tapped!\nTap me"),
+            "logs were: {}",
+            rt.logs_text()
+        );
+        assert_eq!(rt.canvas_text(), "Tapped!\nTap me");
+    }
+
+    #[test]
+    fn real_layout_apk_inflates_and_greets() {
+        // Milestone 7: a second real-toolchain APK whose UI comes
+        // from an XML layout (examples/real-layout/). Launching it
+        // requires the resources.arsc reader, binary layout
+        // inflation, @string resolution and findViewById; the
+        // greeting requires click delivery into DEX code.
+        let bytes = std::fs::read("testdata/real-layout.apk")
+            .expect("testdata/real-layout.apk (rebuild: examples/real-layout/build.sh)");
+        let mut rt = AppRuntime::load(&bytes).expect("load real layout apk");
+        assert_eq!(rt.apk.package_name, "com.nekodroid.reallayout");
+        assert_eq!(
+            rt.apk.launcher_activity.as_deref(),
+            Some("Lcom/nekodroid/reallayout/MainActivity;")
+        );
+
+        // The resource table resolves the same IDs the DEX code
+        // passes (both sides come from one aapt2 link).
+        let res = rt.apk.resources.as_ref().expect("resources.arsc parsed");
+        let title_id = res.id_of("id", "title").expect("R.id.title") as i32;
+        let input_id = res.id_of("id", "name_input").expect("R.id.name_input") as i32;
+        let greet_id = res
+            .id_of("id", "greet_button")
+            .expect("R.id.greet_button") as i32;
+        let hello_id = res.id_of("string", "hello_title").expect("R.string.hello_title");
+        assert_eq!(res.name_of(hello_id), Some(("string", "hello_title")));
+        assert_eq!(res.string(hello_id).as_deref(), Some("Enter your name"));
+        let layout_id = res.id_of("layout", "main").expect("R.layout.main");
+        assert_eq!(res.name_of(layout_id), Some(("layout", "main")));
+
+        rt.launch().expect("launch");
+        let _ = rt.run_batch(100_000).expect("run");
+        assert!(rt.vm.halted, "halt reason: {:?}", rt.vm.halt_reason);
+        assert_eq!(rt.vm.halt_reason, None, "onCreate returns normally");
+        let logs = rt.logs_text();
+        assert!(
+            logs.contains("launch: package=com.nekodroid.reallayout"),
+            "logs were: {logs}"
+        );
+        // The inflated tree: title text came from @string/hello_title,
+        // the button label from @string/greet_label. The EditText
+        // contributes no line — its text is empty and its hint is not
+        // modelled as text.
+        assert_eq!(
+            rt.vm.host.content_view_text().as_deref(),
+            Some("Enter your name\nGreet"),
+            "logs were: {logs}"
+        );
+        assert_eq!(rt.view_text(title_id).as_deref(), Some("Enter your name"));
+        assert_eq!(rt.view_text(input_id).as_deref(), Some(""));
+
+        // Simulate typing into the EditText, then click Greet: the
+        // DEX listener reads getText().toString() and rewrites the
+        // title through the inflated view objects.
+        assert!(rt.set_view_text(input_id, "Neko"));
+        assert!(rt.click(greet_id), "click dispatched; logs: {}", rt.logs_text());
+        assert_eq!(rt.vm.halt_reason, None, "onClick returns normally");
+        assert_eq!(rt.view_text(title_id).as_deref(), Some("Hello, Neko!"));
+        assert_eq!(
+            rt.vm.host.content_view_text().as_deref(),
+            Some("Hello, Neko!\nNeko\nGreet"),
+            "logs were: {}",
+            rt.logs_text()
+        );
+        assert_eq!(rt.canvas_text(), "Hello, Neko!\nNeko\nGreet");
     }
 
     #[test]

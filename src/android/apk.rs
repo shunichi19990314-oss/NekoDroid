@@ -1,12 +1,15 @@
 //! APK (ZIP) loader.
 
+use std::collections::HashMap;
 use std::io::{Cursor, Read};
+use std::rc::Rc;
 
 use zip::ZipArchive;
 
 use crate::android::axml;
 use crate::android::dex::DexFile;
 use crate::android::error::{AndroidError, Result};
+use crate::android::res::Resources;
 
 #[derive(Debug, Clone)]
 pub struct LoadedApk {
@@ -14,6 +17,11 @@ pub struct LoadedApk {
     pub launcher_activity: Option<String>,
     pub dex: DexFile,
     pub apk_size: usize,
+    /// Parsed `resources.arsc` + compiled resource files (fork
+    /// milestone 7), shared with the VM's HLE host so
+    /// `setContentView(int)` can inflate layouts. `None` for APKs
+    /// without a resource table.
+    pub resources: Option<Rc<Resources>>,
 }
 
 pub fn load_apk_bytes(apk_bytes: &[u8]) -> Result<LoadedApk> {
@@ -26,6 +34,8 @@ pub fn load_apk_bytes(apk_bytes: &[u8]) -> Result<LoadedApk> {
 
     let mut dex_bytes: Option<Vec<u8>> = None;
     let mut manifest_bytes: Option<Vec<u8>> = None;
+    let mut arsc_bytes: Option<Vec<u8>> = None;
+    let mut res_files: HashMap<String, Vec<u8>> = HashMap::new();
 
     for i in 0..archive.len() {
         let mut file = archive
@@ -42,6 +52,19 @@ pub fn load_apk_bytes(apk_bytes: &[u8]) -> Result<LoadedApk> {
             file.read_to_end(&mut buf)
                 .map_err(|e| AndroidError::NotZip(e.to_string()))?;
             manifest_bytes = Some(buf);
+        } else if name == "resources.arsc" {
+            let mut buf = Vec::new();
+            file.read_to_end(&mut buf)
+                .map_err(|e| AndroidError::NotZip(e.to_string()))?;
+            arsc_bytes = Some(buf);
+        } else if name.starts_with("res/") && name.ends_with(".xml") {
+            // Compiled resource files (layouts, XML drawables, …).
+            // Layout inflation looks these up by the path the
+            // resource table stores for a layout ID.
+            let mut buf = Vec::new();
+            file.read_to_end(&mut buf)
+                .map_err(|e| AndroidError::NotZip(e.to_string()))?;
+            res_files.insert(name, buf);
         }
     }
 
@@ -62,11 +85,14 @@ pub fn load_apk_bytes(apk_bytes: &[u8]) -> Result<LoadedApk> {
         )
     };
 
+    let resources = Resources::new(arsc_bytes.as_deref(), res_files).map(Rc::new);
+
     Ok(LoadedApk {
         package_name,
         launcher_activity,
         dex,
         apk_size: apk_bytes.len(),
+        resources,
     })
 }
 

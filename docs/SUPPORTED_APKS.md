@@ -2,7 +2,26 @@
 
 NekoDroid's browser APK path is a constrained HLE Dalvik runner. It is not full Android.
 
-## Supported now (Milestone 6)
+## Supported now (Milestone 7)
+
+| APK | Notes |
+|-----|--------|
+| `testdata/real-layout.apk` | **A second real APK built with the Android SDK toolchain** (sources in `examples/real-layout/`). Its UI is declared in `res/layout/main.xml` — a `LinearLayout` with a `TextView`, an `EditText` and a `Button`, all with `@+id/…` and `@string/…` text — and inflated for real: `resources.arsc` is parsed, `setContentView(R.layout.main)` builds the view tree, `findViewById` returns the actual views, simulated typing puts text in the `EditText`, and a delivered click runs the DEX `OnClickListener` that rewrites the title. Launch renders `Enter your name` / `Greet`; after typing `Neko` and clicking, the title is `Hello, Neko!`. Verified by the Rust test `real_layout_apk_inflates_and_greets` |
+| `testdata/real-hello.apk` | The milestone-6 APK below; its test now also delivers a click to the programmatic `Button` — the anonymous listener runs in the VM and the `TextView` becomes `Tapped!` |
+
+Milestone 7 adds the resource layer and event delivery: a
+`resources.arsc` reader (reusing the crate's `apkrt` resource-table
+and binary-XML parsers), binary layout inflation for
+`setContentView(int)` (real: `android:id`, `android:text` incl.
+`@string/…`; geometry attributes are parsed but not modelled — the
+renderer is text-only), real `findViewById` on both `Activity` and
+`View`, and host-driven click delivery (`AppRuntime::click`, exposed
+in the web UI as a "Tap button" control) that dispatches
+`OnClickListener.onClick` through the VM's virtual dispatch.
+`EditText.getText`/`setText` hold real state, so the
+`getText().toString()` idiom works end to end.
+
+## Supported before (Milestone 6)
 
 | APK | Notes |
 |-----|--------|
@@ -47,10 +66,12 @@ instantiated with `onCreate(Bundle)` dispatched virtually, with a
 minimal real view surface (`TextView` text, `ViewGroup.addView`,
 `Activity.setContentView` rendering to the canvas text path).
 
-Stubbed, honestly: `setContentView(int)` (no XML layout inflation),
-`findViewById` (returns null), `setOnClickListener` (recorded, never
-invoked — no event loop), `Bundle` contents, and cosmetic view
-setters. Interface default methods are not modelled.
+Stubbed at milestone 5, honestly: `setContentView(int)` (no XML
+layout inflation), `findViewById` (returned null) and click delivery
+(listener recorded, never invoked) — all three were implemented for
+real in milestone 7 (top of this page). Still stubbed: `Bundle`
+contents and cosmetic view setters. Interface default methods are
+not modelled.
 
 ## Requirements for a fixture APK
 
@@ -58,7 +79,7 @@ setters. Interface default methods are not modelled.
 - No JNI / `.so` libraries
 - Entry: a launcher activity (binary AXML manifest with MAIN/LAUNCHER) that is an `Activity` subclass with `onCreate(Bundle)`, or a static `main` / no-arg `onCreate` on a findable class
 - Uses only MVP Dalvik opcodes listed in `OPCODE_MVP.md`
-- Framework calls limited to stubbed HLE methods (`Log`, `println`, the milestone-5 view surface — `TextView`/`LinearLayout`/`ViewGroup`/`Activity.setContentView` — and the `java.lang` string family: `String`, `StringBuilder`/`StringBuffer`, `CharSequence`)
+- Framework calls limited to stubbed HLE methods (`Log`, `println`, the view surface — `TextView`/`Button`/`EditText`/`LinearLayout`/`ViewGroup`, `Activity.setContentView` in both overloads, `findViewById`, click listeners — and the `java.lang` string family: `String`, `StringBuilder`/`StringBuffer`, `CharSequence`); XML layouts are inflated from `resources.arsc` + compiled `res/layout/*.xml`
 
 ## Not supported
 

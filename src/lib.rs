@@ -704,6 +704,41 @@ pub fn hle_content_text() -> String {
     })
 }
 
+/// Deliver a click to a view in the HLE session's content tree
+/// (milestone 7). `view_id` is a resource ID (`R.id.…`); -1
+/// (`View.NO_ID`) clicks the first view that has an
+/// `OnClickListener`, which is how the demo's "Tap button" control
+/// reaches programmatic UIs whose views never got IDs. Returns true
+/// when a listener was invoked; inspect `hle_logs` and
+/// `hle_content_text` for the outcome.
+#[wasm_bindgen]
+pub fn hle_click(view_id: i32) -> bool {
+    HLE_RT.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        match borrow.as_mut() {
+            Some(rt) => {
+                let ok = rt.click(view_id);
+                log(&format!("HLE click(view_id={view_id}) dispatched={ok}"));
+                ok
+            }
+            None => false,
+        }
+    })
+}
+
+/// Simulate typing into the HLE session's view with the given
+/// resource ID (an `EditText`): replaces its text (milestone 7).
+#[wasm_bindgen]
+pub fn hle_set_text(view_id: i32, text: &str) -> bool {
+    HLE_RT.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        match borrow.as_mut() {
+            Some(rt) => rt.set_view_text(view_id, text),
+            None => false,
+        }
+    })
+}
+
 /// View tree, toasts and dialogs for the browser renderer.
 #[wasm_bindgen]
 pub fn apk_ui() -> String {
