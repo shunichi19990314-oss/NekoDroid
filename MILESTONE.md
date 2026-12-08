@@ -2301,3 +2301,269 @@ database-surface tests, the uhabits end-to-end test.
   DialogFragment dialogs across apps).
 - Preference chooser dialogs (ListPreference first).
 - A Room-based app on top of the milestone-19 engine.
+
+## Milestone 20 — FragmentManager transactions + DialogFragment; uhabits' add-habit flow completes
+
+Milestone 19's stop point was precise: "Add habit" dispatched,
+but the habit-type chooser is a `DialogFragment` whose
+`FragmentManager` transaction never executed. This milestone
+builds the missing machinery — pending transactions, the
+fragment lifecycle, plain-dialog materialisation, `AsyncTask`
+— and the four generic bugs the flow exposed on the way
+(`Handler.post` dropping runnables, `Collections.
+synchronizedMap` stubbed to null, `Object.equals` on
+strings answering by identity, and the wasm stack
+overflowing on a third-party launch). The uhabits add-habit
+flow now runs end to end, and the demo gained a built-in
+APK list so the real APKs are one tap away.
+
+### Transaction execution (`src/android/hle.rs`, `runtime.rs`)
+
+- **Framework `FragmentManager` as host state**: `getSupportFragmentManager`
+  / `getFragmentManager` return manager objects recorded
+  against their activity; `FragmentTransaction` records
+  ops (`add`, `replace`, `remove`, `show`/`hide`,
+  `detach`/`attach`, `runOnCommit`) and `addToBackStack`
+  names. `commit()` / `commitAllowingStateLoss()` /
+  `commitNow()` enqueue a `PendingFragmentTransaction`
+  in commit order; the runtime executes them at batch
+  boundaries in `drain_deferred` — the drain pattern used
+  for navigation and services (documented divergence:
+  `commitNow` is not synchronous inside the call, because
+  HLE methods cannot run DEX code).
+- **Lifecycle in Android's order**: added fragments run
+  `onAttach → onCreate → onCreateView` (the returned view
+  is inflated into the container in the host view tree) `→
+  onViewCreated → onStart → onResume`, aligned with the
+  host activity's state; removal reverses (`onPause →
+  onStop → onDestroyView → onDestroy → onDetach`).
+  `findFragmentById` / `findFragmentByTag` consult the
+  live registry; `Replace` expands to remove+add at
+  execution; inverse ops are recorded for the back stack.
+  Faults inside a fragment callback are contained and
+  logged, not fatal to the runtime.
+- **Back**: `AppRuntime::back` dismisses a showing
+  cancelable dialog first; then the AndroidX back stack
+  (the top activity's `getBackStackEntryCount()` > 0 →
+  dispatch its `onBackPressed` chain, which pops in DEX);
+  then the framework back stack (`pop_framework_back_stack`);
+  then the existing activity-finish path.
+- **Dialogs are modal for clicks and text**: `click`,
+  `set_view_text` and `view_text` search a showing plain
+  dialog's tree before the activity's content view; new
+  host APIs `dialog_rows()` and `click_dialog_row(label)`
+  expose the dialog's tappable rows by their rendered
+  first line (what a user sees as the chooser's options).
+
+### DialogFragment materialisation
+
+- **AndroidX path is real DEX**: `DialogFragment.show`
+  runs the AndroidX fragment transaction machinery
+  (its `scheduleCommit` posts `mExecCommit` to the host
+  handler); the dialog's `AppCompatDialog` (a DEX class
+  extending `android.app.Dialog`) is materialised by
+  `fragment_dialog_setup`/`fragment_dialog_show`, with
+  `onCreateDialog` honoured when overridden and
+  `onCreateView` content installed as the dialog's content
+  otherwise. `dismiss()` removes the fragment and its
+  transaction. `getDialog()` answers the materialised
+  dialog.
+- **Plain `android.app.Dialog` model** (`PlainDialogState`):
+  content, title, owner activity, cancelable flag,
+  `OnShow`/`OnCancel`/`OnDismiss` listener deliveries
+  queued as `pending_dialog_events` and drained with the
+  rest of the main-looper work. `dialog_lines` renders a
+  showing dialog's title + content lines into the canvas
+  text, so a chooser's rows are visible and clickable.
+
+### Handler messages + AsyncTask — the looper grows up
+
+The fragment work forced the main looper to become real:
+
+- **`Handler.post`/`postDelayed`/`sendMessage`/`sendEmptyMessage`**
+  now queue instead of dropping: `pending_messages` /
+  `pending_empty_messages` drain in `drain_deferred`,
+  delivering `Runnable` callbacks or the handler's own
+  `handleMessage` (DEX-subclassed handlers resolve; a
+  plain `Handler`'s messages are dropped, as a real looper
+  would deliver them to the base no-op). `removeCallbacks`
+  dequeues; `hasCallbacks`/`hasMessages` answer from the
+  queues. The pre-existing `View.post` already queued;
+  `Handler.post` dropping was the milestone-19 stop point's
+  root cause — `FragmentManager.scheduleCommit` posts
+  `mExecCommit` and it vanished.
+- **`AsyncTask` lifecycle** (`pending_async_tasks`):
+  `execute` / `executeOnExecutor` queue the task; the
+  drain runs `onPreExecute → doInBackground(params) →
+  onPostExecute(result)` (or `onCancelled` when cancelled
+  first), with faults contained — on a real device an
+  exception in `doInBackground` is captured by the task's
+  future and surfaces only through `get()`. `isCancelled`
+  / `cancel` are modelled; `get()` is not (blocking on a
+  result the drain has not produced has no honest
+  single-threaded meaning, and apps that call it on the UI
+  thread deadlock on a real device too).
+
+### Generic bugs the flow exposed (all fixed generically)
+
+1. **`Collections.synchronizedMap/Set/List/...` stubbed to
+   null** — AndroidX's `FragmentManager` constructor stores
+   `Collections.synchronizedMap(new HashMap<>())` for its
+   back-stack/result maps; the stubbed null made the first
+   fragment destroy throw `NullPointerException:
+   Map.values() on a null receiver`. The wrappers now
+   return the delegate (single-threaded interpreter: the
+   mutex is transparent), alongside the existing
+   `unmodifiable*` leniency.
+2. **`Object.equals` on strings answered by identity** —
+   `Intrinsics.areEqual` calls `Object.equals`, whose
+   method reference names `Object`, so the String handler
+   (keyed on the declaring class) never claimed it and the
+   generic handler compared object identity. Two distinct
+   `"id"` strings compared unequal, so uhabits'
+   `Repository.getIdField` threw `RuntimeException: Field
+   not found: id` even though every field and its `@Column`
+   annotation were present. `try_invoke_string` now also
+   answers `Object`-declared `equals`/`hashCode`/`toString`
+   when the receiver is a host string; non-string receivers
+   fall through unchanged.
+3. **`SystemTime::now()` panics on wasm** — uhabits' launch
+   trapped with `RuntimeError: unreachable` in the
+   Node/browser wasm (while the same code passes natively,
+   release, in 8 s). A dev wasm build with named functions
+   showed the trap is a Rust panic in
+   `std::time::SystemTime::now`, called from
+   `hle_calendar::now_millis` — std has no OS clock on
+   wasm32-unknown-unknown, and the `unwrap_or(0)`
+   fallbacks never run because the call panics instead of
+   returning `Err`. All wall-clock reads now route
+   through `now_millis()` / `now_nanos()` in
+   `hle_calendar.rs`, which read `Date.now()` through
+   js_sys on wasm (new `js-sys` dependency) and
+   `SystemTime` elsewhere; the same fix covers the
+   `randomblob`/`CURRENT_TIMESTAMP` seeds in `sqlite.rs`
+   and the `UUID.randomUUID` seed in `hle.rs`. A first
+   suspect — the wasm32 default 1 MiB stack vs the
+   interpreter's deep DEX-dispatch recursion — was ruled
+   out by the named trap, but `.cargo/config.toml` still
+   raises the wasm stack to 8 MiB (`-z
+   stack-size=8388608`, matching the native thread stack)
+   as headroom for those call chains; CI picks it up from
+   the repo.
+
+### The uhabits flow, step by step (verified)
+
+`thirdparty_uhabits_apk_runs_on_sqlite` (extended) asserts
+each step; the earlier probe `tests/uhabits_probe.rs` was
+removed once the regression test covered it:
+
+- Menu → "Add habit" dispatches; the chooser
+  `DialogFragment` materialises with rows **"Yes or No"**
+  (e.g. "Did you wake up early today? …") and
+  **"Measurable"** (e.g. "How many miles did you run
+  today? …").
+- Choosing "Measurable" opens `EditHabitActivity`, which
+  renders the full form (Save / Name / Color / Question /
+  Frequency / Every day / Unit / Target / Target Type /
+  At least / Reminder / Off / Notes).
+- Typing name "Morning run" and target "10" (a measurable
+  habit's `validate()` rejects an empty target — the first
+  save attempt correctly did nothing), then Save: the
+  app's `CreateHabitCommand` runs on an `AsyncTask`, the
+  editor finishes, and `SELECT name FROM Habits` returns
+  `Text("Morning run")` in `uhabits.db`.
+- One honest gap remains in the flow: the list's own
+  refresh after the save does not re-render the new row in
+  the canvas (its refresh task fails on the pre-existing
+  `AutoBackup` NPE — `Context.getFilesDir()` returns
+  null — and the adapter's rows are not rebuilt from the
+  new data). The database row is the assertion; the
+  re-render is milestone-21 work, not a silent pass.
+
+### Demo: built-in APK list (no file picker)
+
+The live demo had only "Load APK" (file picker) + "Run
+APK (HLE)" — the real APKs could not be tried directly.
+Now the APK player section lists 13 built-in APKs as
+buttons (name + size + a tooltip blurb); tapping one
+fetches it and opens it through the same `openApk()`
+the file picker uses.
+
+- **Hosting choice: bundle in the Pages site.** The APKs
+  are already in the repo under `testdata/` (13 files,
+  ~14 MB total; uhabits alone is 10.7 MB). A build step
+  (`scripts/copy-apks.mjs`, run by `npm run build:apks`
+  and by the Pages workflow before `vite build`) copies
+  them into `public/apks/`, which Vite ships verbatim to
+  `dist/apks/`; the list fetches them same-origin as
+  `apks/<file>.apk`. No extra hosting, no CORS, no
+  raw.githubusercontent dependency — and `testdata/`
+  stays the single source of truth (`public/apks/` is
+  generated and gitignored). Fetching from raw GitHub
+  was considered and rejected: same-origin is simpler and
+  the site is already the deployment.
+- **Verification**: `scripts/verify-demo.mjs` serves
+  `dist/` over HTTP and checks the page, the list in the
+  bundle, every APK fetchable at its list path with the
+  exact `testdata` byte size, then launches APKs through
+  the built wasm on the HTTP-fetched bytes. Real-hello
+  launches ("Real APK: sum=14999999921 caught=/ by zero"),
+  real-layout launches ("Enter your name / Greet"),
+  Editor launches, and uhabits launches (see the wasm
+  stack fix above).
+
+Tests: `cargo test --lib` 276 passing (the uhabits test
+grew the full flow; count unchanged — one test extended,
+none added). `npm run build` passes; `node
+scripts/verify-demo.mjs dist real-hello real-layout editor
+uhabits` passes end to end.
+
+### What's real vs not (fragment model)
+
+- Real: framework + AndroidX fragment transactions at
+  drain points, full lifecycle order, `DialogFragment`
+  show/dismiss, back-stack pops via `back()`, plain-dialog
+  modality, `AsyncTask` lifecycle, `Handler` message
+  queues.
+- Not modelled: child fragment managers (a fragment's own
+  `getChildFragmentManager`), fragment results
+  (`setFragmentResult` / listeners), shared-element
+  transitions, `FragmentFactory` / instantiation by class
+  name for fragments the host has never seen, `AsyncTask.
+  get()`, `commitNow` synchrony, `View.post` on detached
+  views, the list's post-save adapter re-render (see
+  above), and `Context.getFilesDir()` (returns null —
+  the `AutoBackup` NPE it causes is caught by the app's
+  task runner and logged as "TaskRunner failed").
+
+### Updated ranked blockers
+
+1. **Native `.so` libraries / JNI** — architectural,
+   unchanged; still the hard wall for most Play-store apps.
+2. **Implicit intents / Storage Access Framework** —
+   file pickers and share flows (Editor's open/save).
+3. **Room** — the codegen+reflection surface over the
+   milestone-19 engine is now a smaller, separate project.
+4. **Canvas/custom-view drawing and the WebView engine** —
+   whole subsystems, deliberately untouched.
+5. **Service fidelity** — binder IPC beyond the `onBind`
+   object, process separation, sticky restart, ordered
+   broadcasts, TileService driving.
+6. **Preference dialogs** — ListPreference/
+   EditTextPreference chooser dialogs; category headers
+   as blank rows.
+7. **The habit list's post-save refresh** — the new row is
+   in the database but the list does not re-render it
+   (adapter refresh + the `getFilesDir` null behind the
+   `AutoBackup` failure).
+8. Fidelity items: layout geometry (measured sizes are
+   0), disk-persisted SharedPreferences and databases,
+   `IntStream`/Spliterator plumbing, animator playback,
+   real time zones (all zones modelled as UTC).
+
+### Next (milestone 21 candidates)
+
+- List adapter refresh after a data change (uhabits'
+  post-save re-render) + `Context.getFilesDir()`.
+- Preference chooser dialogs (ListPreference first).
+- A Room-based app on top of the milestone-19 engine.

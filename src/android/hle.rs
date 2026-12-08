@@ -91,6 +91,98 @@ pub struct HleHost {
     /// (`AppRuntime::drain_runnables`) — the same pattern as
     /// `pending_start` navigation.
     pub pending_runnables: Vec<Value>,
+    /// Messages handed to an HLE `Handler` (fork milestone 20):
+    /// `sendMessage` & friends queue `(handler, message)` here and
+    /// the runtime delivers them between host entry points — the
+    /// `pending_runnables` pattern for the message half of the
+    /// main looper. Before milestone 20, `Handler.post` accepted
+    /// and *dropped* runnables, which silently starved every
+    /// looper-posted commit in the framework (AndroidX
+    /// `FragmentManager.scheduleCommit` posts its
+    /// `executePendingTransactions` runnable exactly there).
+    pub pending_messages: Vec<(Value, Value)>,
+    /// `sendEmptyMessage` & friends (fork milestone 20):
+    /// `(handler, what)` pairs; the runtime materialises the
+    /// `Message` (with its `what` field set) at delivery time,
+    /// because instance fields are keyed by DEX field index and
+    /// only the interpreter can write them.
+    pub pending_empty_messages: Vec<(Value, i32)>,
+    /// State of plain `android.app.Dialog` objects (fork
+    /// milestone 20), keyed by the dialog object's handle. A plain
+    /// dialog (the kind `DialogFragment` creates through
+    /// `onCreateDialog`, or an app dialog that is not an
+    /// `AlertDialog`) keeps its framework state here rather than
+    /// in an `HleObject` variant, because the object itself is a
+    /// DEX `Instance` (often an app subclass like
+    /// `AppCompatDialog`) whose own fields must survive. See
+    /// `PlainDialogState`.
+    pub dialog_states: std::collections::HashMap<u32, PlainDialogState>,
+    /// The dialog each framework `DialogFragment` owns (fork
+    /// milestone 20), keyed by the fragment object's handle:
+    /// materialised by the runtime's fragment executor
+    /// (`fragment_dialog_setup`) and consulted when the fragment
+    /// is removed or its dialog must be found from the fragment.
+    pub fragment_dialogs: std::collections::HashMap<u32, Value>,
+    /// Windows that belong to a dialog rather than an activity
+    /// (fork milestone 20), keyed by the window object's handle:
+    /// `Window.setContentView` on an activity window installs the
+    /// decor as the host's content view, but a dialog's decor
+    /// must never replace the activity's tree — the dialog is
+    /// rendered from its own state while shown.
+    pub dialog_windows: std::collections::HashSet<u32>,
+    /// Dialog listener deliveries waiting for the runtime (fork
+    /// milestone 20): `(dialog, listener, kind)` — a dialog's
+    /// `OnDismiss` / `OnCancel` / `OnShow` listener is DEX code,
+    /// so `dismiss()` / `cancel()` / `show()` queue the delivery
+    /// here and the runtime dispatches it between host entry
+    /// points, like every other callback in this HLE.
+    pub pending_dialog_events: Vec<(Value, Value, DialogEventKind)>,
+    /// Live framework (`android.app`) fragments per activity
+    /// (fork milestone 20), keyed by the activity object's
+    /// handle: the registry `FragmentManager.findFragmentById` /
+    /// `findFragmentByTag` consult, in add order. AndroidX
+    /// fragments are NOT here — that FragmentManager is real DEX
+    /// code with its own store; this registry backs only the
+    /// framework manager the HLE models itself.
+    pub framework_fragments: std::collections::HashMap<u32, Vec<LiveFragment>>,
+    /// Framework fragment transactions waiting to execute (fork
+    /// milestone 20), in commit order: `commit()` records here
+    /// and the runtime executes at the next batch boundary — the
+    /// drain pattern used for navigation. `commitNow()` lands
+    /// here too (documented divergence: execution is at the same
+    /// drain points, not synchronously inside the call, because
+    /// HLE methods cannot run DEX code).
+    pub pending_fragment_transactions: Vec<PendingFragmentTransaction>,
+    /// Framework fragment back-stack pops waiting for the
+    /// runtime (fork milestone 20): the activities whose
+    /// `FragmentManager.popBackStack` was called. Pops execute
+    /// at the same drain points as transactions.
+    pub pending_fragment_pops: Vec<Value>,
+    /// Framework fragment back stack (fork milestone 20), keyed
+    /// by the activity object's handle: one entry per
+    /// `addToBackStack` transaction, each entry the list of
+    /// inverse operations that undoes it. The host Back path
+    /// pops these before finishing the activity.
+    pub framework_back_stack:
+        std::collections::HashMap<u32, Vec<Vec<FragmentOp>>>,
+    /// Which activity each framework `FragmentManager` belongs to
+    /// (fork milestone 20), keyed by the manager object's handle:
+    /// fragment state is per-activity, and a transaction needs to
+    /// know its owning activity when it executes.
+    pub framework_manager_activity: std::collections::HashMap<u32, u32>,
+    /// `AsyncTask`s submitted through `execute` /
+    /// `executeOnExecutor` and not yet run (fork milestone 20):
+    /// `(task, params array)`, in submission order. The runtime
+    /// drains them at batch boundaries, running the task's
+    /// lifecycle phases there — there is no worker thread, so
+    /// "background" work happens between host entry points,
+    /// like posted runnables.
+    pub pending_async_tasks: Vec<(Value, Value)>,
+    /// Per-object `AsyncTask` bookkeeping (fork milestone 20),
+    /// keyed by object slot: the cancellation / completion
+    /// state the task's own DEX code observes through
+    /// `isCancelled` / `cancel`.
+    pub async_task_records: std::collections::HashMap<usize, AsyncTaskRecord>,
     /// Views inflated from compiled layouts whose class is
     /// defined by the app's own DEX (fork milestone 17), paired
     /// with an `AttributeSet` object positioned on their element.
@@ -1413,17 +1505,26 @@ pub enum HleObject {
         referent: Value,
     },
     /// An `android.os.Handler` (fork milestone 16): its looper.
-    /// There is no message loop in this runtime — posted
-    /// runnables/messages are accepted and never delivered
-    /// (documented); what framework code actually *depends* on
-    /// is `getLooper()` identity (`FragmentManager` compares it
+    /// The runtime's drain loop is the message loop (fork
+    /// milestone 20): posted runnables and sent messages queue
+    /// on the host and are delivered between host entry points.
+    /// What framework code additionally *depends* on is
+    /// `getLooper()` identity (`FragmentManager` compares it
     /// against `Looper.myLooper()`).
     Handler {
         looper: Value,
     },
     /// An `android.app.FragmentTransaction` (fork milestone
-    /// 16): fluent no-ops ending in a dummy commit id.
-    FragmentTransaction,
+    /// 16; a real model since milestone 20): the operations
+    /// recorded so far, the activity of the manager that began
+    /// it, and its back-stack state. `commit()` moves the ops
+    /// to the host's pending-transaction queue, which the
+    /// runtime executes at the next batch boundary.
+    FragmentTransaction {
+        activity: Value,
+        ops: Vec<FragmentOp>,
+        back_stack_name: Option<Option<String>>,
+    },
     /// A `java.lang.Package` (fork milestone 16): the package
     /// name, which is all `getName()` (and Kotlin's
     /// `javaClass.package.name` idiom) reads.
@@ -1562,6 +1663,125 @@ pub struct DialogButton {
     pub which: i32,
     pub label: String,
     pub listener: Option<Value>,
+}
+
+/// The framework state of a plain `android.app.Dialog` (fork
+/// milestone 20): everything `DialogFragment` and app code set on
+/// the framework dialog that is not an `AlertDialog` — the
+/// content view installed by `setContentView`, the listeners
+/// whose delivery the runtime drains, the owning activity, and
+/// the dialog's `Window` (allocated lazily by `getWindow`).
+/// Kept in a host side map (see `HleHost::dialog_states`) so the
+/// dialog object itself stays a DEX instance with its fields.
+#[derive(Debug, Clone, Default)]
+pub struct PlainDialogState {
+    /// The `Context` the dialog was constructed with.
+    pub context: Option<Value>,
+    /// The activity from `setOwnerActivity` (or the constructor
+    /// context when it was an activity).
+    pub owner: Option<Value>,
+    pub content: Option<Value>,
+    pub title: Option<String>,
+    pub cancelable: bool,
+    pub canceled_on_touch_outside: bool,
+    pub on_cancel: Option<Value>,
+    pub on_dismiss: Option<Value>,
+    pub on_show: Option<Value>,
+    pub window: Option<Value>,
+}
+
+/// Which dialog listener a queued delivery belongs to (fork
+/// milestone 20). See `HleHost::pending_dialog_events`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DialogEventKind {
+    Show,
+    Cancel,
+    Dismiss,
+}
+
+/// One operation of a framework `FragmentTransaction` (fork
+/// milestone 20), recorded by the HLE transaction object and
+/// executed by the runtime at a batch boundary. The same type
+/// expresses inverse operations for the back stack: the inverse
+/// of `Add` is `Remove`, of `Remove` an `Add` carrying the
+/// fragment's recorded container/tag, of `Show` a `Hide`, and so
+/// on — so a back-stack entry is just a `Vec<FragmentOp>` to
+/// replay in reverse order.
+#[derive(Debug, Clone)]
+pub enum FragmentOp {
+    Add {
+        container_id: i32,
+        fragment: Value,
+        tag: Option<String>,
+    },
+    Remove {
+        fragment: Value,
+    },
+    Show {
+        fragment: Value,
+    },
+    Hide {
+        fragment: Value,
+    },
+    Detach {
+        fragment: Value,
+    },
+    Attach {
+        fragment: Value,
+    },
+    /// `replace(container, fragment, tag)`: expanded by the
+    /// executor against the live registry (remove everything in
+    /// the container, then add) — it cannot be pre-expanded at
+    /// record time because the registry changes between commit
+    /// and execution.
+    Replace {
+        container_id: i32,
+        fragment: Value,
+        tag: Option<String>,
+    },
+    /// A `runOnCommit` runnable: executed by the runtime when
+    /// the transaction executes, in op order. Contributes
+    /// nothing to a back-stack inverse.
+    RunOnCommit(Value),
+}
+
+/// A framework fragment currently added to an activity (fork
+/// milestone 20): the registry entry behind
+/// `findFragmentById` / `findFragmentByTag`. `view` is the view
+/// the fragment's `onCreateView` returned (already attached into
+/// the container); `hidden` / `detached` mirror the fragment
+/// state the transaction ops maintain.
+#[derive(Debug, Clone)]
+pub struct LiveFragment {
+    pub fragment: Value,
+    pub container_id: i32,
+    pub tag: Option<String>,
+    pub view: Option<Value>,
+    pub hidden: bool,
+    pub detached: bool,
+}
+
+/// A committed framework fragment transaction waiting for the
+/// runtime to execute it (fork milestone 20), with the activity
+/// it belongs to and whether it was added to the back stack
+/// (and under what name — the name is recorded for logging;
+/// named pops are not modelled).
+#[derive(Debug, Clone)]
+pub struct PendingFragmentTransaction {
+    pub activity: Value,
+    pub ops: Vec<FragmentOp>,
+    pub back_stack_name: Option<Option<String>>,
+}
+
+/// Host-side state of one `AsyncTask` (fork milestone 20):
+/// whether `cancel` was called and whether the task's
+/// lifecycle has run to completion at a drain point. The
+/// task object itself is a DEX object; this record is the
+/// part the framework class would keep in its own fields.
+#[derive(Debug, Clone, Default)]
+pub struct AsyncTaskRecord {
+    pub cancelled: bool,
+    pub finished: bool,
 }
 
 /// One options-menu item (fork milestone 16). Menus are real HLE
@@ -2158,7 +2378,7 @@ impl HleHost {
             HleObject::Handler { .. } => {
                 Some("Landroid/os/Handler;".to_string())
             }
-            HleObject::FragmentTransaction => {
+            HleObject::FragmentTransaction { .. } => {
                 Some("Landroid/app/FragmentTransaction;".to_string())
             }
             HleObject::Package(_) => Some("Ljava/lang/Package;".to_string()),
@@ -2601,6 +2821,27 @@ impl HleHost {
         let Some(slot) = self.obj_slot(dialog) else {
             return Vec::new();
         };
+        // A plain `android.app.Dialog` (fork milestone 20): its
+        // lines are the `[dialog]` marker (with the title when
+        // one was set) followed by its content view's rendered
+        // lines — the shape a `DialogFragment`'s inflated layout
+        // appears in.
+        if !matches!(self.objects[slot], HleObject::AlertDialog(_)) {
+            if let Value::Obj(key) = dialog {
+                if let Some(st) = self.dialog_states.get(&key) {
+                    let mut out = Vec::new();
+                    match &st.title {
+                        Some(title) => out.push(format!("[dialog] {title}")),
+                        None => out.push("[dialog]".to_string()),
+                    }
+                    if let Some(root) = self.dialog_search_root(dialog) {
+                        out.extend(self.render_view_lines(root));
+                    }
+                    return out;
+                }
+            }
+            return Vec::new();
+        }
         let HleObject::AlertDialog(data) = &self.objects[slot] else {
             return Vec::new();
         };
@@ -2947,6 +3188,73 @@ impl HleHost {
             }
         }
         None
+    }
+
+    /// Attach `child` to the view group `parent` (fork milestone
+    /// 20): the host-side `ViewGroup.addView` the fragment
+    /// transaction executor uses to install a fragment's view into
+    /// its container. False when `parent` is not a view.
+    pub fn attach_view(&mut self, parent: Value, child: Value) -> bool {
+        let Some(slot) = self.obj_slot(parent) else {
+            return false;
+        };
+        match &mut self.objects[slot] {
+            HleObject::View { children, .. } => {
+                if !children.contains(&child) {
+                    children.push(child);
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Detach `view` from wherever it sits in the tree under
+    /// `root` (fork milestone 20): the fragment transaction
+    /// executor's view removal. True when the view was found and
+    /// removed from its parent's children.
+    pub fn detach_view(&mut self, root: Value, view: Value) -> bool {
+        let Some(slot) = self.obj_slot(root) else {
+            return false;
+        };
+        let children = match &self.objects[slot] {
+            HleObject::View { children, .. } => children.clone(),
+            _ => return false,
+        };
+        if children.contains(&view) {
+            if let HleObject::View { children, .. } = &mut self.objects[slot] {
+                children.retain(|c| *c != view);
+            }
+            return true;
+        }
+        for child in children {
+            if self.detach_view(child, view) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Collect, depth-first, every view in the tree under
+    /// `root` that carries a click listener (fork milestone 20):
+    /// the tappable rows of a dialog or screen, in the order a
+    /// user scanning the layout top-to-bottom meets them.
+    pub fn collect_clickable_rows(&self, root: Value, out: &mut Vec<Value>) {
+        let Some(slot) = self.obj_slot(root) else {
+            return;
+        };
+        if let HleObject::View {
+            children, on_click, ..
+        } = &self.objects[slot]
+        {
+            if on_click.is_some() {
+                out.push(root);
+            }
+            let children = children.clone();
+            for child in children {
+                self.collect_clickable_rows(child, out);
+            }
+        }
     }
 
     /// Recompute `canvas_text` from the current content view, after
@@ -3985,7 +4293,7 @@ impl HleHost {
                     HleObject::Handler { .. } => {
                         format!("Handler@{:x}", slot + 1)
                     }
-                    HleObject::FragmentTransaction => {
+                    HleObject::FragmentTransaction { .. } => {
                         format!("FragmentTransaction@{:x}", slot + 1)
                     }
                     HleObject::Package(name) => {
@@ -4335,6 +4643,12 @@ impl HleHost {
         // Framework FragmentManager / FragmentTransaction
         // (fork milestone 16).
         if let Some(v) = self.try_invoke_framework_fragments(method, args) {
+            return Some(v);
+        }
+
+        // android.os.AsyncTask submission / state (fork
+        // milestone 20).
+        if let Some(v) = self.try_invoke_async_task(method, args) {
             return Some(v);
         }
 
@@ -5617,11 +5931,159 @@ impl HleHost {
 
     /// Record `dialog` as the shown dialog and log it (fork
     /// milestone 12). While recorded, `content_view_text` appends
-    /// the dialog's lines to the rendered content.
+    /// the dialog's lines to the rendered content. A plain
+    /// dialog's `OnShowListener` delivery is queued for the
+    /// runtime (fork milestone 20).
     pub fn show_dialog(&mut self, dialog: Value) {
         self.current_dialog = Some(dialog);
         let lines = self.dialog_lines(dialog);
         self.log_line(format!("dialog: show {}", lines.join(" | ")));
+        if let Some(listener) = self
+            .dialog_states
+            .get(&match dialog {
+                Value::Obj(i) => i,
+                _ => 0,
+            })
+            .and_then(|st| st.on_show)
+        {
+            self.pending_dialog_events
+                .push((dialog, listener, DialogEventKind::Show));
+        }
+    }
+
+    /// Create the host state of a plain `android.app.Dialog`
+    /// (fork milestone 20) for the fresh instance `dialog`, whose
+    /// constructor took `context`. Idempotent: a dialog keeps the
+    /// state its first constructor created. The owner starts as
+    /// the context when the context is an activity on the stack,
+    /// matching `PhoneWindow`'s arrangement closely enough for
+    /// `getOwnerActivity` consumers.
+    pub fn init_plain_dialog(&mut self, dialog: Value, context: Option<Value>) {
+        let Value::Obj(key) = dialog else { return };
+        if self.dialog_states.contains_key(&key) {
+            return;
+        }
+        let mut st = PlainDialogState {
+            cancelable: true,
+            ..Default::default()
+        };
+        if let Some(ctx) = context {
+            st.context = Some(ctx);
+            if self.activity_stack.iter().any(|s| s.activity == ctx) {
+                st.owner = Some(ctx);
+            }
+        }
+        self.dialog_states.insert(key, st);
+    }
+
+    /// Allocate a plain `android.app.Dialog` with its host state
+    /// (fork milestone 20): the framework `DialogFragment`
+    /// default path, used by the runtime when a fragment does not
+    /// override `onCreateDialog`.
+    pub fn new_plain_dialog(&mut self, context: Value) -> Value {
+        let dialog = self.alloc_instance("Landroid/app/Dialog;".to_string());
+        self.init_plain_dialog(dialog, Some(context));
+        dialog
+    }
+
+    /// Whether `v` is a plain dialog with host state (fork
+    /// milestone 20).
+    pub fn is_plain_dialog(&self, v: Value) -> bool {
+        match v {
+            Value::Obj(i) => self.dialog_states.contains_key(&i),
+            _ => false,
+        }
+    }
+
+    /// The content view of a plain dialog (fork milestone 20).
+    pub fn dialog_content(&self, dialog: Value) -> Option<Value> {
+        let Value::Obj(key) = dialog else {
+            return None;
+        };
+        self.dialog_states.get(&key).and_then(|st| st.content)
+    }
+
+    /// `Dialog.setContentView` from the host side (fork milestone
+    /// 20): install `view` as the dialog's content.
+    pub fn dialog_set_content(&mut self, dialog: Value, view: Value) {
+        if let Value::Obj(key) = dialog {
+            if let Some(st) = self.dialog_states.get_mut(&key) {
+                st.content = Some(view);
+            }
+        }
+    }
+
+    /// `Dialog.setOwnerActivity` from the host side (fork
+    /// milestone 20).
+    pub fn dialog_set_owner(&mut self, dialog: Value, activity: Value) {
+        if let Value::Obj(key) = dialog {
+            if let Some(st) = self.dialog_states.get_mut(&key) {
+                st.owner = Some(activity);
+            }
+        }
+    }
+
+    /// The materialised decor view of a window, if it was ever
+    /// built (fork milestone 20): the read-only counterpart of
+    /// `window_decor`, for renderers that cannot build it.
+    pub fn window_decor_peek(&self, window: Value) -> Option<Value> {
+        match &self.objects[self.obj_slot(window)?] {
+            HleObject::Window { decor, .. } => *decor,
+            _ => None,
+        }
+    }
+
+    /// The view tree a shown plain dialog is searched and
+    /// rendered through (fork milestone 20): the content view
+    /// installed by `setContentView` when there is one, else the
+    /// dialog window's decor tree — the AppCompat dialog delegate
+    /// installs the fragment's view into the decor's content
+    /// parent, not through `Dialog.setContentView` on the host.
+    pub fn dialog_search_root(&self, dialog: Value) -> Option<Value> {
+        let Value::Obj(key) = dialog else {
+            return None;
+        };
+        let st = self.dialog_states.get(&key)?;
+        if let Some(content) = st.content {
+            return Some(content);
+        }
+        st.window.and_then(|w| self.window_decor_peek(w))
+    }
+
+    /// Whether a plain dialog is cancelable (fork milestone 20);
+    /// `AlertDialog`s read their `DialogData` instead. Defaults
+    /// to Android's `true` for unknown dialogs.
+    pub fn dialog_cancelable(&self, dialog: Value) -> bool {
+        if let Some(data) = self.dialog_data(dialog) {
+            return data.cancelable;
+        }
+        match dialog {
+            Value::Obj(key) => self
+                .dialog_states
+                .get(&key)
+                .map(|st| st.cancelable)
+                .unwrap_or(true),
+            _ => true,
+        }
+    }
+
+    /// Cancel a dialog (fork milestone 20): queue the
+    /// `OnCancelListener` delivery, then dismiss (which queues
+    /// `OnDismiss`) — Android's `Dialog.cancel()` order. A
+    /// non-cancelable dialog ignores the cancel, as on Android.
+    pub fn cancel_dialog(&mut self, dialog: Value) {
+        if !self.dialog_cancelable(dialog) {
+            return;
+        }
+        if let Value::Obj(key) = dialog {
+            if let Some(listener) =
+                self.dialog_states.get(&key).and_then(|st| st.on_cancel)
+            {
+                self.pending_dialog_events
+                    .push((dialog, listener, DialogEventKind::Cancel));
+            }
+        }
+        self.dismiss_dialog(dialog);
     }
 
     /// A snapshot of a dialog object's state, for the runtime and
@@ -5654,11 +6116,26 @@ impl HleHost {
     }
 
     /// Dismiss the shown dialog, if it is `dialog` (or any dialog
-    /// when `dialog` is null). Logs the dismissal.
+    /// when `dialog` is null). Logs the dismissal. A plain
+    /// dialog's `OnDismissListener` delivery is queued for the
+    /// runtime (fork milestone 20) — Android fires it on every
+    /// dismiss of a showing dialog, which is the channel
+    /// `DialogFragment`'s internal bookkeeping hangs off.
     pub fn dismiss_dialog(&mut self, dialog: Value) {
         if self.current_dialog == Some(dialog) || Self::is_null_ref(dialog) {
-            if self.current_dialog.take().is_some() {
+            if let Some(shown) = self.current_dialog.take() {
                 self.log_line("dialog: dismiss".to_string());
+                if let Value::Obj(key) = shown {
+                    if let Some(listener) =
+                        self.dialog_states.get(&key).and_then(|st| st.on_dismiss)
+                    {
+                        self.pending_dialog_events.push((
+                            shown,
+                            listener,
+                            DialogEventKind::Dismiss,
+                        ));
+                    }
+                }
             }
         }
     }
@@ -6008,6 +6485,216 @@ impl HleHost {
         loader
     }
 
+    /// The plain `android.app.Dialog` state machine (fork
+    /// milestone 20): show/dismiss/cancel, content installation,
+    /// listeners, owner, window. This is the dialog a
+    /// `DialogFragment` materialises (through `onCreateDialog`)
+    /// and the superclass half of `AppCompatDialog`.
+    ///
+    /// Fidelity line, stated honestly: methods `AppCompatDialog`
+    /// overrides in DEX (`setContentView`, `findViewById`,
+    /// `addContentView`) are claimed here only when the call is
+    /// referenced through `Dialog`/`DialogInterface` or the
+    /// receiver's class is exactly `android.app.Dialog` — the
+    /// interpreter already gives DEX overrides of
+    /// `setContentView`/`findViewById` priority on virtual calls,
+    /// and the rest of the surface here (`show`, `dismiss`,
+    /// `getWindow`, the listener setters, …) is not overridden
+    /// by AppCompatDialog, so claiming it for any plain-dialog
+    /// receiver matches what the framework would run.
+    fn invoke_plain_dialog(
+        &mut self,
+        method: &MethodId,
+        args: &[Value],
+    ) -> Option<Value> {
+        let recv = *args.first()?;
+        let slot = self.obj_slot(recv)?;
+        // Never steal an AlertDialog (or its builder): those run
+        // through the DialogData path below.
+        if matches!(
+            self.objects[slot],
+            HleObject::AlertDialog(_) | HleObject::DialogBuilder(_)
+        ) {
+            return None;
+        }
+        if !self.is_plain_dialog(recv) {
+            // A dialog whose constructor never reached the HLE
+            // (allocated by a path that skipped <init>): adopt it
+            // now so its state exists.
+            self.init_plain_dialog(recv, None);
+        }
+        let name = method.name.as_str();
+        let key = match recv {
+            Value::Obj(i) => i,
+            _ => return None,
+        };
+        let via_dialog_ref = method.class == "Landroid/app/Dialog;"
+            || method.class == "Landroid/content/DialogInterface;";
+        match name {
+            "show" => {
+                self.show_dialog(recv);
+                Some(Value::Int(0))
+            }
+            "dismiss" => {
+                self.dismiss_dialog(recv);
+                Some(Value::Int(0))
+            }
+            "cancel" => {
+                self.cancel_dialog(recv);
+                Some(Value::Int(0))
+            }
+            "hide" => {
+                if self.current_dialog == Some(recv) {
+                    self.current_dialog = None;
+                    self.log_line("dialog: hide".to_string());
+                }
+                Some(Value::Int(0))
+            }
+            "isShowing" => Some(Value::Int(
+                if self.current_dialog == Some(recv) { 1 } else { 0 },
+            )),
+            "setCancelable" => {
+                let flag = args.get(1).map(|v| v.as_int() != 0).unwrap_or(true);
+                if let Some(st) = self.dialog_states.get_mut(&key) {
+                    st.cancelable = flag;
+                }
+                Some(Value::Int(0))
+            }
+            "setCanceledOnTouchOutside" => {
+                let flag = args.get(1).map(|v| v.as_int() != 0).unwrap_or(false);
+                if let Some(st) = self.dialog_states.get_mut(&key) {
+                    st.canceled_on_touch_outside = flag;
+                }
+                Some(Value::Int(0))
+            }
+            "setOnCancelListener" => {
+                let l = args.get(1).copied().unwrap_or(Value::Obj(0));
+                if let Some(st) = self.dialog_states.get_mut(&key) {
+                    st.on_cancel = if Self::is_null_ref(l) { None } else { Some(l) };
+                }
+                Some(Value::Int(0))
+            }
+            "setOnDismissListener" => {
+                let l = args.get(1).copied().unwrap_or(Value::Obj(0));
+                if let Some(st) = self.dialog_states.get_mut(&key) {
+                    st.on_dismiss = if Self::is_null_ref(l) { None } else { Some(l) };
+                }
+                Some(Value::Int(0))
+            }
+            "setOnShowListener" => {
+                let l = args.get(1).copied().unwrap_or(Value::Obj(0));
+                if let Some(st) = self.dialog_states.get_mut(&key) {
+                    st.on_show = if Self::is_null_ref(l) { None } else { Some(l) };
+                }
+                Some(Value::Int(0))
+            }
+            "setOwnerActivity" => {
+                let a = args.get(1).copied().unwrap_or(Value::Obj(0));
+                if let Some(st) = self.dialog_states.get_mut(&key) {
+                    st.owner = if Self::is_null_ref(a) { None } else { Some(a) };
+                }
+                Some(Value::Int(0))
+            }
+            "getOwnerActivity" => {
+                let owner = self
+                    .dialog_states
+                    .get(&key)
+                    .and_then(|st| st.owner)
+                    .unwrap_or(Value::Obj(0));
+                Some(owner)
+            }
+            "getContext" => {
+                let ctx = self
+                    .dialog_states
+                    .get(&key)
+                    .and_then(|st| st.context.or(st.owner))
+                    .unwrap_or(Value::Obj(0));
+                Some(ctx)
+            }
+            "setTitle" => {
+                let text = self.dialog_text_arg(*args.get(1)?);
+                if let Some(st) = self.dialog_states.get_mut(&key) {
+                    st.title = text;
+                }
+                Some(Value::Int(0))
+            }
+            "getWindow" => {
+                if let Some(w) =
+                    self.dialog_states.get(&key).and_then(|st| st.window)
+                {
+                    return Some(w);
+                }
+                let owner = self
+                    .dialog_states
+                    .get(&key)
+                    .and_then(|st| st.owner.or(st.context))
+                    .unwrap_or(recv);
+                self.objects.push(HleObject::Window {
+                    activity: owner,
+                    callback: Some(recv),
+                    decor: None,
+                });
+                let w = Value::Obj(self.objects.len() as u32);
+                self.dialog_windows.insert(self.objects.len() as u32);
+                if let Some(st) = self.dialog_states.get_mut(&key) {
+                    st.window = Some(w);
+                }
+                Some(w)
+            }
+            "create" => Some(Value::Int(0)),
+            "onSaveInstanceState" => Some(
+                self.alloc_instance("Landroid/os/Bundle;".to_string()),
+            ),
+            "onRestoreInstanceState" => Some(Value::Int(0)),
+            // The content/geometry surface: claimed only for
+            // Dialog-referenced calls or exact-Dialog receivers
+            // (see the fidelity note above).
+            "setContentView" | "addContentView" | "findViewById" => {
+                let exact = self
+                    .class_of(recv)
+                    .map(|c| c == "Landroid/app/Dialog;")
+                    .unwrap_or(false);
+                if !via_dialog_ref && !exact {
+                    return None;
+                }
+                match name {
+                    "setContentView" => {
+                        let view = match args.get(1).copied() {
+                            Some(Value::Int(layout_id)) if layout_id > 0 => {
+                                self.inflate_layout(layout_id as u32)
+                            }
+                            Some(v) if !Self::is_null_ref(v) => Some(v),
+                            _ => None,
+                        };
+                        if let Some(view) = view {
+                            self.dialog_set_content(recv, view);
+                        }
+                        Some(Value::Int(0))
+                    }
+                    "addContentView" => {
+                        let view = args.get(1).copied().unwrap_or(Value::Obj(0));
+                        if !Self::is_null_ref(view)
+                            && self.dialog_content(recv).is_none()
+                        {
+                            self.dialog_set_content(recv, view);
+                        }
+                        Some(Value::Int(0))
+                    }
+                    _ => {
+                        // findViewById
+                        let id = args.get(1).map(|v| v.as_int()).unwrap_or(-1);
+                        let found = self
+                            .dialog_search_root(recv)
+                            .and_then(|root| self.find_view_by_id(root, id))
+                            .unwrap_or(Value::Obj(0));
+                        Some(found)
+                    }
+                }
+            }
+            _ => None,
+        }
+    }
+
     /// `android.app.AlertDialog` + `AlertDialog$Builder` (fork
     /// milestone 12). The builder accumulates title/message/buttons/
     /// items; every setter returns the builder for chaining.
@@ -6164,11 +6851,36 @@ impl HleHost {
             // AlertDialog / Dialog instance methods.
             let recv = *args.first()?;
             if name == "<init>" {
+                if class == "Landroid/app/Dialog;" {
+                    // A plain framework dialog (fork milestone
+                    // 20): record its host state. Subclass
+                    // constructors (`AppCompatDialog`) reach this
+                    // through their `super(...)` call with the
+                    // subclass instance as receiver — the state
+                    // belongs to the object, not the class.
+                    let ctx = args.get(1).copied();
+                    self.init_plain_dialog(recv, ctx);
+                    return Some(Value::Int(0));
+                }
                 if class != "Landroid/app/AlertDialog;" {
                     return None;
                 }
                 let _ = self.as_dialog(recv)?;
                 return Some(Value::Int(0));
+            }
+            // Plain `android.app.Dialog` state machine (fork
+            // milestone 20): the dialog a `DialogFragment` shows,
+            // and any other non-AlertDialog dialog. Calls
+            // referenced through the `DialogInterface` interface
+            // land here too when the receiver is one.
+            if class == "Landroid/app/Dialog;"
+                || (class == "Landroid/content/DialogInterface;"
+                    && self.is_plain_dialog(recv))
+                || self.is_plain_dialog(recv)
+            {
+                if let Some(v) = self.invoke_plain_dialog(method, args) {
+                    return Some(v);
+                }
             }
             let slot = self.as_dialog(recv)?;
             match name {
@@ -9016,7 +9728,13 @@ impl HleHost {
                             }
                         }
                     }
-                    self.install_content_view(decor);
+                    // A dialog's window (fork milestone 20) keeps
+                    // its decor to itself: installing it as the
+                    // host content view would replace the running
+                    // activity's tree.
+                    if !self.dialog_windows.contains(&((slot + 1) as u32)) {
+                        self.install_content_view(decor);
+                    }
                 }
                 Some(Value::Int(0))
             }
@@ -9077,7 +9795,10 @@ impl HleHost {
     }
 
     /// The framework `FragmentManager` belonging to `activity`
-    /// (fork milestone 16), allocated on first request.
+    /// (fork milestone 16), allocated on first request. The
+    /// manager→activity association is recorded (fork milestone
+    /// 20): fragment state is per-activity, and transactions
+    /// need their owning activity when they execute.
     pub fn framework_fragment_manager(
         &mut self,
         activity: Value,
@@ -9089,42 +9810,503 @@ impl HleHost {
         self.objects.push(HleObject::FrameworkFragmentManager);
         let m = Value::Obj(self.objects.len() as u32);
         self.framework_fragment_managers.insert(key, m);
+        if let Value::Obj(mkey) = m {
+            self.framework_manager_activity.insert(mkey, key);
+        }
         Some(m)
     }
 
-    /// Framework `FragmentManager` / `FragmentTransaction`
-    /// (fork milestone 16), dispatched by receiver kind: finds
-    /// answer null (nothing is ever added through the framework
-    /// manager here) and transactions are fluent no-ops.
+    /// The activity a framework `FragmentManager` belongs to
+    /// (fork milestone 20).
+    fn framework_manager_activity_of(&self, manager: Value) -> Option<Value> {
+        let Value::Obj(mkey) = manager else {
+            return None;
+        };
+        self.framework_manager_activity
+            .get(&mkey)
+            .map(|k| Value::Obj(*k))
+    }
+
+    /// The activity whose framework fragment registry contains
+    /// `fragment` (fork milestone 20), if it is added anywhere.
+    fn framework_fragment_activity(&self, fragment: Value) -> Option<Value> {
+        for (key, list) in &self.framework_fragments {
+            if list.iter().any(|l| l.fragment == fragment) {
+                return Some(Value::Obj(*key));
+            }
+        }
+        None
+    }
+
+    /// Framework `FragmentManager` / `FragmentTransaction` /
+    /// `DialogFragment` (fork milestone 16; a real model since
+    /// milestone 20), dispatched by receiver kind and — for the
+    /// framework fragment classes themselves, which are app-side
+    /// `Instance`s — by method class. Transactions record their
+    /// ops on the transaction object; `commit()` moves them to
+    /// the host's pending queue and the runtime executes them at
+    /// the next batch boundary, dispatching the fragment
+    /// lifecycle (see `AppRuntime::execute_fragment_transaction`).
+    /// Finds consult the live registry; the back stack is real.
+    /// `android.os.AsyncTask` (fork milestone 20): submission
+    /// and observable state. `execute` / `executeOnExecutor`
+    /// queue the task on `pending_async_tasks`; the runtime
+    /// runs its lifecycle (`onPreExecute` → `doInBackground` →
+    /// `onPostExecute` / `onCancelled`) at the next batch
+    /// boundary — the executor identity of `executeOnExecutor`
+    /// is not modelled (single-threaded HLE: every executor is
+    /// the drain). `get()` / `get(timeout)` are not modelled:
+    /// blocking on a result the drain has not produced yet has
+    /// no honest single-threaded meaning, and apps that call
+    /// them on the UI thread deadlock on a real device too.
+    fn try_invoke_async_task(
+        &mut self,
+        method: &MethodId,
+        args: &[Value],
+    ) -> Option<Value> {
+        if method.class != "Landroid/os/AsyncTask;" {
+            return None;
+        }
+        let this = *args.first()?;
+        let slot = self.obj_slot(this)?;
+        match method.name.as_str() {
+            "execute" => {
+                let params = args.get(1).copied().unwrap_or(Value::Obj(0));
+                self.pending_async_tasks.push((this, params));
+                Some(this)
+            }
+            "executeOnExecutor" => {
+                let params = args.get(2).copied().unwrap_or(Value::Obj(0));
+                self.pending_async_tasks.push((this, params));
+                Some(this)
+            }
+            "isCancelled" => {
+                let cancelled = self
+                    .async_task_records
+                    .get(&slot)
+                    .map(|r| r.cancelled)
+                    .unwrap_or(false);
+                Some(Value::Int(cancelled as i32))
+            }
+            "cancel" => {
+                let record = self.async_task_records.entry(slot).or_default();
+                if record.finished {
+                    Some(Value::Int(0))
+                } else {
+                    record.cancelled = true;
+                    Some(Value::Int(1))
+                }
+            }
+            _ => None,
+        }
+    }
+
     fn try_invoke_framework_fragments(
         &mut self,
         method: &MethodId,
         args: &[Value],
     ) -> Option<Value> {
         let recv = *args.first()?;
-        let slot = self.obj_slot(recv)?;
         let name = method.name.as_str();
+
+        // Framework DialogFragment / Fragment methods on the
+        // fragment object itself (fork milestone 20): these are
+        // framework implementations (the class is not in the
+        // app's DEX), so the HLE models them directly.
+        if method.class == "Landroid/app/DialogFragment;" {
+            return self.invoke_framework_dialog_fragment(method, args);
+        }
+        if method.class == "Landroid/app/Fragment;" {
+            match name {
+                "getFragmentManager" => {
+                    let activity = self.framework_fragment_activity(recv)?;
+                    return self.framework_fragment_manager(activity);
+                }
+                "getActivity" => {
+                    return Some(
+                        self.framework_fragment_activity(recv)
+                            .unwrap_or(Value::Obj(0)),
+                    );
+                }
+                _ => return None,
+            }
+        }
+
+        let slot = self.obj_slot(recv)?;
         match &self.objects[slot] {
-            HleObject::FrameworkFragmentManager => match name {
-                "findFragmentByTag" | "findFragmentById" => Some(Value::Obj(0)),
-                "beginTransaction" => {
-                    self.objects.push(HleObject::FragmentTransaction);
-                    Some(Value::Obj(self.objects.len() as u32))
+            HleObject::FrameworkFragmentManager => {
+                let activity = self.framework_manager_activity_of(recv);
+                match name {
+                    "findFragmentById" => {
+                        let id = args.get(1).map(|v| v.as_int()).unwrap_or(0);
+                        let found = activity
+                            .and_then(|a| self.obj_key(a))
+                            .and_then(|key| {
+                                self.framework_fragments.get(&key)
+                            })
+                            .and_then(|list| {
+                                list.iter()
+                                    .find(|l| l.container_id == id)
+                                    .map(|l| l.fragment)
+                            })
+                            .unwrap_or(Value::Obj(0));
+                        Some(found)
+                    }
+                    "findFragmentByTag" => {
+                        let tag = args
+                            .get(1)
+                            .and_then(|v| self.string_content(*v));
+                        let found = activity
+                            .and_then(|a| self.obj_key(a))
+                            .and_then(|key| {
+                                self.framework_fragments.get(&key)
+                            })
+                            .and_then(|list| {
+                                list.iter()
+                                    .find(|l| l.tag == tag)
+                                    .map(|l| l.fragment)
+                            })
+                            .unwrap_or(Value::Obj(0));
+                        Some(found)
+                    }
+                    "beginTransaction" => {
+                        let activity = activity?;
+                        self.objects.push(HleObject::FragmentTransaction {
+                            activity,
+                            ops: Vec::new(),
+                            back_stack_name: None,
+                        });
+                        Some(Value::Obj(self.objects.len() as u32))
+                    }
+                    // Execution happens at the runtime's drain
+                    // points; by the time app code can observe
+                    // the result, the queue has been worked
+                    // through at a batch boundary — the same
+                    // contract the rest of the deferred model
+                    // keeps. Answering `true` (there was work,
+                    // now done) matches the post-drain state.
+                    "executePendingTransactions" => Some(Value::Int(1)),
+                    "getBackStackEntryCount" => {
+                        let count = activity
+                            .and_then(|a| self.obj_key(a))
+                            .and_then(|key| {
+                                self.framework_back_stack.get(&key)
+                            })
+                            .map(|s| s.len() as i32)
+                            .unwrap_or(0);
+                        Some(Value::Int(count))
+                    }
+                    "getFragmentCount" => {
+                        let count = activity
+                            .and_then(|a| self.obj_key(a))
+                            .and_then(|key| {
+                                self.framework_fragments.get(&key)
+                            })
+                            .map(|s| s.len() as i32)
+                            .unwrap_or(0);
+                        Some(Value::Int(count))
+                    }
+                    "popBackStack" => {
+                        if let Some(activity) = activity {
+                            self.pending_fragment_pops.push(activity);
+                        }
+                        Some(Value::Int(0))
+                    }
+                    "popBackStackImmediate" => {
+                        let had = activity
+                            .and_then(|a| self.obj_key(a))
+                            .and_then(|key| {
+                                self.framework_back_stack.get(&key)
+                            })
+                            .map(|s| !s.is_empty())
+                            .unwrap_or(false);
+                        if had {
+                            if let Some(activity) = activity {
+                                self.pending_fragment_pops.push(activity);
+                            }
+                        }
+                        Some(Value::Int(if had { 1 } else { 0 }))
+                    }
+                    _ => None,
                 }
-                "executePendingTransactions" => Some(Value::Int(1)),
-                "getBackStackEntryCount" | "getFragmentCount" => {
-                    Some(Value::Int(0))
+            }
+            HleObject::FragmentTransaction { .. } => {
+                self.invoke_framework_transaction(method, args)
+            }
+            _ => None,
+        }
+    }
+
+    /// Framework `FragmentTransaction` methods (fork milestone
+    /// 20): record ops on the transaction object; the fluent
+    /// builders return `this`, as the real API does.
+    fn invoke_framework_transaction(
+        &mut self,
+        method: &MethodId,
+        args: &[Value],
+    ) -> Option<Value> {
+        let recv = *args.first()?;
+        let slot = self.obj_slot(recv)?;
+        if !matches!(
+            self.objects[slot],
+            HleObject::FragmentTransaction { .. }
+        ) {
+            return None;
+        }
+        let name = method.name.as_str();
+        // Parse the add/replace argument shapes once:
+        // (int, Fragment[, String]) or (Fragment, String).
+        let parse_add = |this: &Self| -> Option<(i32, Value, Option<String>)> {
+            let params = &method.proto.parameters;
+            if params.first().map(|p| p.as_str()) == Some("I") {
+                let container = args.get(1)?.as_int();
+                let fragment = *args.get(2)?;
+                let tag = args.get(3).and_then(|v| this.string_content(*v));
+                Some((container, fragment, tag))
+            } else {
+                let fragment = *args.get(1)?;
+                let tag = args.get(2).and_then(|v| this.string_content(*v));
+                Some((0, fragment, tag))
+            }
+        };
+        match name {
+            "add" => {
+                let (container, fragment, tag) = parse_add(self)?;
+                if let HleObject::FragmentTransaction { ops, .. } =
+                    &mut self.objects[slot]
+                {
+                    ops.push(FragmentOp::Add {
+                        container_id: container,
+                        fragment,
+                        tag,
+                    });
                 }
-                "popBackStack" | "popBackStackImmediate" => Some(Value::Int(0)),
-                _ => None,
-            },
-            HleObject::FragmentTransaction => match name {
-                "commit" | "commitAllowingStateLoss" => Some(Value::Int(-1)),
-                "commitNow" | "commitNowAllowingStateLoss" | "runOnCommit"
-                | "disallowAddToBackStack" => Some(Value::Int(0)),
-                // The fluent transaction builders return `this`.
-                _ => Some(recv),
-            },
+                Some(recv)
+            }
+            "replace" => {
+                let (container, fragment, tag) = parse_add(self)?;
+                if let HleObject::FragmentTransaction { ops, .. } =
+                    &mut self.objects[slot]
+                {
+                    ops.push(FragmentOp::Replace {
+                        container_id: container,
+                        fragment,
+                        tag,
+                    });
+                }
+                Some(recv)
+            }
+            "remove" | "show" | "hide" | "detach" | "attach" => {
+                let fragment = *args.get(1)?;
+                let op = match name {
+                    "remove" => FragmentOp::Remove { fragment },
+                    "show" => FragmentOp::Show { fragment },
+                    "hide" => FragmentOp::Hide { fragment },
+                    "detach" => FragmentOp::Detach { fragment },
+                    _ => FragmentOp::Attach { fragment },
+                };
+                if let HleObject::FragmentTransaction { ops, .. } =
+                    &mut self.objects[slot]
+                {
+                    ops.push(op);
+                }
+                Some(recv)
+            }
+            "addToBackStack" => {
+                let tag = args.get(1).and_then(|v| self.string_content(*v));
+                if let HleObject::FragmentTransaction {
+                    back_stack_name, ..
+                } = &mut self.objects[slot]
+                {
+                    *back_stack_name = Some(tag);
+                }
+                Some(recv)
+            }
+            "disallowAddToBackStack" => {
+                if let HleObject::FragmentTransaction {
+                    back_stack_name, ..
+                } = &mut self.objects[slot]
+                {
+                    *back_stack_name = None;
+                }
+                Some(recv)
+            }
+            "runOnCommit" => {
+                let r = *args.get(1)?;
+                if let HleObject::FragmentTransaction { ops, .. } =
+                    &mut self.objects[slot]
+                {
+                    ops.push(FragmentOp::RunOnCommit(r));
+                }
+                Some(recv)
+            }
+            "commit" | "commitAllowingStateLoss" => {
+                let (activity, ops, back_stack_name) =
+                    match &mut self.objects[slot] {
+                        HleObject::FragmentTransaction {
+                            activity,
+                            ops,
+                            back_stack_name,
+                        } => (
+                            *activity,
+                            std::mem::take(ops),
+                            back_stack_name.take(),
+                        ),
+                        _ => return None,
+                    };
+                // Android returns the back-stack entry's index
+                // when the transaction was added to it, else -1.
+                let index = match (&back_stack_name, self.obj_key(activity)) {
+                    (Some(_), Some(key)) => self
+                        .framework_back_stack
+                        .get(&key)
+                        .map(|s| s.len() as i32)
+                        .unwrap_or(0),
+                    _ => -1,
+                };
+                self.pending_fragment_transactions.push(
+                    PendingFragmentTransaction {
+                        activity,
+                        ops,
+                        back_stack_name,
+                    },
+                );
+                Some(Value::Int(index))
+            }
+            "commitNow" | "commitNowAllowingStateLoss" => {
+                let (activity, ops, back_stack_name) =
+                    match &mut self.objects[slot] {
+                        HleObject::FragmentTransaction {
+                            activity,
+                            ops,
+                            back_stack_name,
+                        } => (
+                            *activity,
+                            std::mem::take(ops),
+                            back_stack_name.take(),
+                        ),
+                        _ => return None,
+                    };
+                self.pending_fragment_transactions.push(
+                    PendingFragmentTransaction {
+                        activity,
+                        ops,
+                        back_stack_name,
+                    },
+                );
+                Some(Value::Int(0))
+            }
+            // The remaining fluent builders (animations,
+            // transitions, shared elements, primary navigation)
+            // are accepted and return `this`; they carry no
+            // state this model renders.
+            _ => Some(recv),
+        }
+    }
+
+    /// Framework `android.app.DialogFragment` methods (fork
+    /// milestone 20): `show` is a transaction (add with no
+    /// container + commit) against the given manager; `dismiss`
+    /// dismisses the dialog immediately and queues the removal
+    /// transaction, mirroring AOSP `dismissInternal`. The
+    /// fragment's dialog itself is materialised by the runtime
+    /// when the add executes (`fragment_dialog_setup`).
+    fn invoke_framework_dialog_fragment(
+        &mut self,
+        method: &MethodId,
+        args: &[Value],
+    ) -> Option<Value> {
+        let recv = *args.first()?;
+        let name = method.name.as_str();
+        match name {
+            "show" => {
+                // show(FragmentManager, String) or
+                // show(FragmentTransaction, String): the second
+                // form's transaction already exists — the
+                // fragment adds itself to it and commits.
+                let second = *args.get(1)?;
+                let tag = args.get(2).and_then(|v| self.string_content(*v));
+                if let Some(slot) = self.obj_slot(second) {
+                    if matches!(
+                        self.objects[slot],
+                        HleObject::FragmentTransaction { .. }
+                    ) {
+                        let activity =
+                            match &mut self.objects[slot] {
+                                HleObject::FragmentTransaction {
+                                    activity,
+                                    ops,
+                                    back_stack_name,
+                                } => {
+                                    ops.push(FragmentOp::Add {
+                                        container_id: 0,
+                                        fragment: recv,
+                                        tag,
+                                    });
+                                    (*activity, std::mem::take(ops), back_stack_name.take())
+                                }
+                                _ => return None,
+                            };
+                        let (activity, ops, back_stack_name) = activity;
+                        self.pending_fragment_transactions.push(
+                            PendingFragmentTransaction {
+                                activity,
+                                ops,
+                                back_stack_name,
+                            },
+                        );
+                        return Some(Value::Int(0));
+                    }
+                }
+                let activity = self.framework_manager_activity_of(second)?;
+                self.pending_fragment_transactions.push(
+                    PendingFragmentTransaction {
+                        activity,
+                        ops: vec![FragmentOp::Add {
+                            container_id: 0,
+                            fragment: recv,
+                            tag,
+                        }],
+                        back_stack_name: None,
+                    },
+                );
+                Some(Value::Int(0))
+            }
+            "dismiss" | "dismissAllowingStateLoss" => {
+                if let Some(dialog) = self
+                    .obj_key(recv)
+                    .and_then(|k| self.fragment_dialogs.get(&k).copied())
+                {
+                    self.dismiss_dialog(dialog);
+                }
+                if let Some(activity) = self.framework_fragment_activity(recv) {
+                    self.pending_fragment_transactions.push(
+                        PendingFragmentTransaction {
+                            activity,
+                            ops: vec![FragmentOp::Remove { fragment: recv }],
+                            back_stack_name: None,
+                        },
+                    );
+                }
+                Some(Value::Int(0))
+            }
+            "getDialog" => {
+                let dialog = self
+                    .obj_key(recv)
+                    .and_then(|k| self.fragment_dialogs.get(&k).copied())
+                    .unwrap_or(Value::Obj(0));
+                Some(dialog)
+            }
+            "getShowsDialog" => {
+                let shows = self
+                    .obj_key(recv)
+                    .map(|k| self.fragment_dialogs.contains_key(&k))
+                    .unwrap_or(false);
+                Some(Value::Int(if shows { 1 } else { 0 }))
+            }
+            "setCancelable" | "setShowsDialog" | "setStyle" => {
+                Some(Value::Int(0))
+            }
             _ => None,
         }
     }
@@ -9190,8 +10372,13 @@ impl HleHost {
     /// `android.os.Handler` (fork milestone 16): construction
     /// captures the looper (defaulting to the main looper, as
     /// the deprecated no-arg constructor does on the main
-    /// thread); posts are accepted and dropped — there is no
-    /// message loop to deliver them (see the variant docs).
+    /// thread). Since fork milestone 20, posts and messages are
+    /// NOT dropped: they queue on the host (`pending_runnables` /
+    /// `pending_messages`) and the runtime delivers them between
+    /// host entry points — the main looper of this HLE is the
+    /// drain loop. That is what makes looper-committed work
+    /// execute at all (AndroidX `FragmentManager` commits its
+    /// transactions through exactly this post).
     fn try_invoke_handler(&mut self, method: &MethodId, args: &[Value]) -> Option<Value> {
         if method.class != "Landroid/os/Handler;" {
             return None;
@@ -9232,17 +10419,74 @@ impl HleHost {
                 HleObject::Handler { looper } => Some(*looper),
                 _ => None,
             },
-            "post" | "postDelayed" | "postAtFrontOfQueue" | "sendMessage"
-            | "sendMessageDelayed" | "sendEmptyMessage"
-            | "sendEmptyMessageDelayed" | "sendEmptyMessageAtTime"
-            | "postAtTime" | "sendMessageAtFrontOfQueue" => Some(Value::Int(1)),
+            // Posts queue the runnable for the runtime's drain
+            // (fork milestone 20). The delay forms are delivered
+            // at the same drain points — delays are not modelled,
+            // as with `View.postDelayed`. `postAtTime`'s token
+            // argument is ignored (token-based removal is not
+            // modelled; `removeCallbacks(Runnable)` below is).
+            "post" | "postDelayed" | "postAtTime" => {
+                let r = *args.get(1)?;
+                if !Self::is_null_ref(r) {
+                    self.pending_runnables.push(r);
+                }
+                Some(Value::Int(1))
+            }
+            "postAtFrontOfQueue" => {
+                let r = *args.get(1)?;
+                if !Self::is_null_ref(r) {
+                    self.pending_runnables.insert(0, r);
+                }
+                Some(Value::Int(1))
+            }
+            "sendMessage" | "sendMessageDelayed" | "sendMessageAtTime"
+            | "sendMessageAtFrontOfQueue" => {
+                let msg = *args.get(1)?;
+                if !Self::is_null_ref(msg) {
+                    if method.name == "sendMessageAtFrontOfQueue" {
+                        self.pending_messages.insert(0, (recv, msg));
+                    } else {
+                        self.pending_messages.push((recv, msg));
+                    }
+                }
+                Some(Value::Int(1))
+            }
+            "sendEmptyMessage" | "sendEmptyMessageDelayed"
+            | "sendEmptyMessageAtTime" => {
+                let what = args.get(1).map(|v| v.as_int()).unwrap_or(0);
+                self.pending_empty_messages.push((recv, what));
+                Some(Value::Int(1))
+            }
             "obtainMessage" => Some(
                 self.alloc_instance("Landroid/os/Message;".to_string()),
             ),
-            "removeCallbacks" | "removeMessages" | "removeCallbacksAndMessages" => {
+            "removeCallbacks" => {
+                let r = *args.get(1)?;
+                self.pending_runnables.retain(|q| *q != r);
                 Some(Value::Int(0))
             }
-            "hasMessages" | "hasCallbacks" => Some(Value::Int(0)),
+            // Message removal by `what`/token is not modelled:
+            // the queues are small and drain promptly, so a
+            // removal that arrives late is a no-op either way.
+            "removeMessages" | "removeCallbacksAndMessages" => {
+                Some(Value::Int(0))
+            }
+            "hasCallbacks" => {
+                let r = *args.get(1)?;
+                Some(Value::Int(
+                    if self.pending_runnables.contains(&r) { 1 } else { 0 },
+                ))
+            }
+            "hasMessages" => {
+                let what = args.get(1).map(|v| v.as_int()).unwrap_or(0);
+                Some(Value::Int(
+                    if self.pending_empty_messages.iter().any(|(_, w)| *w == what) {
+                        1
+                    } else {
+                        0
+                    },
+                ))
+            }
             _ => None,
         }
     }
@@ -10606,10 +11850,7 @@ impl HleHost {
     /// use. Only `UUID.randomUUID` consumes it today.
     fn next_random_u64(&mut self) -> u64 {
         if self.rng_state == 0 {
-            let nanos = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos() as u64)
-                .unwrap_or(0x9e37_79b9_7f4a_7c15);
+            let nanos = crate::android::hle_calendar::now_nanos();
             self.rng_state = nanos ^ 0x9e37_79b9_7f4a_7c15;
         }
         let mut x = self.rng_state;
@@ -11464,6 +12705,16 @@ impl HleHost {
                     .get(&desc)
                     .cloned()
                     .unwrap_or_default();
+                if std::env::var_os("NEKO_TRACE_REFL").is_some() {
+                    eprintln!(
+                        "[refl-trace] getDeclaredFields({desc}) -> {} fields: {:?}",
+                        infos.len(),
+                        infos
+                            .iter()
+                            .map(|i| (i.name.clone(), i.annotations.len()))
+                            .collect::<Vec<_>>()
+                    );
+                }
                 let mut elems = Vec::with_capacity(infos.len());
                 for info in &infos {
                     elems.push(self.reflect_field(&desc, info));
@@ -12978,7 +14229,12 @@ impl HleHost {
                     }
                     Some(Value::Int(0))
                 }
-                "getName" => Some(self.alloc_string(name.clone())),
+                "getName" => {
+                    if std::env::var_os("NEKO_TRACE_REFL").is_some() {
+                        eprintln!("[refl-trace] Field({class}).getName -> {name:?}");
+                    }
+                    Some(self.alloc_string(name.clone()))
+                }
                 "getDeclaringClass" => Some(self.alloc_class(class.clone())),
                 "getType" | "getGenericType" => {
                     Some(self.alloc_class(type_desc.clone()))
@@ -13003,6 +14259,12 @@ impl HleHost {
                 }
                 "getAnnotations" | "getDeclaredAnnotations" => {
                     let anns = self.dex_field_annotations(&class, field_idx);
+                    if std::env::var_os("NEKO_TRACE_REFL").is_some() {
+                        eprintln!(
+                            "[refl-trace] Field({class}.{name}).getAnnotations -> {:?}",
+                            anns.iter().map(|a| a.type_desc.clone()).collect::<Vec<_>>()
+                        );
+                    }
                     let mut elems = Vec::with_capacity(anns.len());
                     for a in &anns {
                         elems.push(self.reflect_annotation(a));
@@ -15763,7 +17025,24 @@ impl HleHost {
     /// `java.lang.String` HLE: `valueOf` overloads, constructors, and the
     /// core instance methods real code chains on strings.
     fn try_invoke_string(&mut self, method: &MethodId, args: &[Value]) -> Option<Value> {
-        if method.class != "Ljava/lang/String;" {
+        // `Object.equals` / `hashCode` / `toString` invoked on a
+        // String receiver through an `Object` method reference
+        // (fork milestone 20): the reference names the declaring
+        // class, not the receiver's, so the String handler must
+        // claim these by receiver. Without this, the generic
+        // Object handler answered with identity semantics and
+        // two equal-but-distinct strings compared unequal —
+        // Kotlin's `Intrinsics.areEqual(field.name, "id")` in
+        // uhabits' `Repository` missed every field that way.
+        // Non-string receivers fall through (`get_string`
+        // returns None below), so this claims nothing else.
+        let via_object = method.class == "Ljava/lang/Object;"
+            && matches!(method.name.as_str(), "equals" | "hashCode" | "toString")
+            && args
+                .first()
+                .map(|r| self.get_string(*r).is_some())
+                .unwrap_or(false);
+        if method.class != "Ljava/lang/String;" && !via_object {
             return None;
         }
         let name = method.name.as_str();
@@ -16854,6 +18133,23 @@ impl HleHost {
                 | "unmodifiableCollection" | "unmodifiableSortedMap"
                 | "unmodifiableSortedSet" | "unmodifiableNavigableMap"
                 | "unmodifiableNavigableSet" => {
+                    return Some(*args.first()?);
+                }
+                // The `synchronized*` wrappers (fork milestone
+                // 20): the JDK wraps the collection in a
+                // mutex-guarded view. This interpreter is
+                // single-threaded, so the wrapper is transparent
+                // and the delegate itself is returned — every
+                // operation behaves identically. AndroidX's
+                // FragmentManager constructor stores three of
+                // these (`Collections.synchronizedMap(new
+                // HashMap<>())` for its back-stack / result
+                // maps); the stubbed null return was fatal the
+                // first time a fragment was destroyed.
+                "synchronizedMap" | "synchronizedSet" | "synchronizedList"
+                | "synchronizedCollection" | "synchronizedSortedMap"
+                | "synchronizedSortedSet" | "synchronizedNavigableMap"
+                | "synchronizedNavigableSet" => {
                     return Some(*args.first()?);
                 }
                 _ => return None,

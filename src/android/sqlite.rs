@@ -2160,10 +2160,7 @@ fn random_bytes(n: usize) -> Vec<u8> {
     use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let tick = COUNTER.fetch_add(1, AtomicOrdering::Relaxed);
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos() as u64)
-        .unwrap_or(0);
+    let nanos = crate::android::hle_calendar::now_nanos();
     let mut state = nanos ^ tick.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0x2545_F491_4F6C_DD1D;
     let mut out = Vec::with_capacity(n);
     while out.len() < n {
@@ -2182,10 +2179,7 @@ fn random_bytes(n: usize) -> Vec<u8> {
 /// format. Falls back to the epoch on platforms without a clock
 /// (the value only feeds `DEFAULT CURRENT_TIMESTAMP` columns).
 fn now_text(kind: &str) -> String {
-    let secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
+    let secs = crate::android::hle_calendar::now_millis() / 1000;
     // Civil-from-days (Howard Hinnant's algorithm).
     let days = secs.div_euclid(86_400);
     let tod = secs.rem_euclid(86_400);

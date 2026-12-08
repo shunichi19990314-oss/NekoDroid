@@ -37,6 +37,7 @@ jobs:
         run: |
           npm run build:wasm
           npx tsc
+          npm run build:apks
           npx vite build --base=/NekoDroid/
       - uses: actions/upload-pages-artifact@v3
         with:

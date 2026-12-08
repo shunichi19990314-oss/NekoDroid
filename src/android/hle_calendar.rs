@@ -8,11 +8,45 @@
 pub const DAY_MS: i64 = 86_400_000;
 
 /// Current wall-clock time as epoch milliseconds.
+/// Wall-clock milliseconds since the Unix epoch, on every
+/// target this crate builds for (fork milestone 20):
+/// `std::time::SystemTime::now()` *panics* on
+/// wasm32-unknown-unknown — std has no OS clock there — so
+/// wasm reads `Date.now()` through js_sys instead. Every
+/// wall-clock read in the crate routes through here (and
+/// `now_nanos`); a direct `SystemTime::now()` anywhere else
+/// is a latent wasm trap (uhabits' launch died on exactly
+/// that, at its first clock read).
 pub fn now_millis() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
+    #[cfg(target_arch = "wasm32")]
+    {
+        js_sys::Date::now() as i64
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0)
+    }
+}
+
+/// Wall-clock nanoseconds (fork milestone 20): millisecond
+/// precision on wasm — `Date.now()` has no finer grain —
+/// which is fine, because every caller uses this only as a
+/// random seed.
+pub fn now_nanos() -> u64 {
+    #[cfg(target_arch = "wasm32")]
+    {
+        (js_sys::Date::now() as u64).wrapping_mul(1_000_000)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0)
+    }
 }
 
 /// Days since 1970-01-01 for a proleptic Gregorian date

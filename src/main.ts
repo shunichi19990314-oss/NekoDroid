@@ -239,6 +239,8 @@ app.innerHTML = `
           <button id="btn-run-apk" class="debug-btn hex-upload-btn" style="margin-top: 8px; background: linear-gradient(135deg, #1e3a8a, #2563eb); border-color: #60a5fa;">
             <span class="btn-icon" aria-hidden="true">▶️</span> Run APK (HLE)
           </button>
+          <div style="margin-top: 12px; font-family: var(--font-mono); font-size: 0.65rem; color: var(--text-muted);">BUILT-IN APKS — TAP TO RUN, NO UPLOAD</div>
+          <div id="builtin-apks" style="margin-top: 6px; display: flex; flex-direction: column; gap: 6px;"></div>
           <pre id="apk-logcat" style="margin-top: 8px; max-height: 120px; overflow: auto; font-size: 0.65rem; white-space: pre-wrap;"></pre>
         </div>
       </div>
@@ -1655,6 +1657,51 @@ async function main() {
         addLog(`APK run error: ${e}`, 'system');
       }
     });
+
+    // ── Built-in APKs (fork milestone 20) ───────────────────────
+    // The real APKs from testdata/ are copied into public/apks/ by
+    // `npm run build:apks` and shipped with the Pages site, so they
+    // load from the same origin with a plain fetch — no file picker,
+    // no upload. Sizes are the testdata file sizes; uhabits (10 MB)
+    // downloads only when tapped. The list's launch path is the
+    // same openApk() the file picker uses.
+    const BUILTIN_APKS: { name: string; file: string; size: string; blurb: string }[] = [
+      { name: 'real-hello', file: 'real-hello.apk', size: '13 KB', blurb: 'First real SDK-built APK — sum + divide-by-zero catch' },
+      { name: 'real-layout', file: 'real-layout.apk', size: '13 KB', blurb: 'Layout inflation + click delivery ("Tapped!")' },
+      { name: 'real-modern', file: 'real-modern.apk', size: '13 KB', blurb: 'Lambdas, <clinit>, multidex' },
+      { name: 'real-nav', file: 'real-nav.apk', size: '13 KB', blurb: 'Intent navigation + back (visits counter)' },
+      { name: 'real-flow', file: 'real-flow.apk', size: '13 KB', blurb: 'startActivityForResult, Toast, lifecycle order' },
+      { name: 'real-data', file: 'real-data.apk', size: '13 KB', blurb: 'Collections, String breadth, regex-lite' },
+      { name: 'real-list', file: 'real-list.apk', size: '13 KB', blurb: 'ListView + ArrayAdapter + AlertDialog' },
+      { name: 'real-custom', file: 'real-custom.apk', size: '13 KB', blurb: 'Custom BaseAdapter rows, invoke-polymorphic' },
+      { name: 'real-binop', file: 'real-binop.apk', size: '13 KB', blurb: 'True 23x binops (dexdump-verified)' },
+      { name: 'Editor 1.98 (F-Droid)', file: 'editor.apk', size: '269 KB', blurb: 'Third-party: word counter, TextWatcher' },
+      { name: 'Diary 1.105 (F-Droid)', file: 'diary.apk', size: '239 KB', blurb: 'Third-party: options menus, fragments' },
+      { name: 'Coffee 2.27 (F-Droid)', file: 'coffee.apk', size: '2.8 MB', blurb: 'Third-party Kotlin: themes, AppCompat, service toggle' },
+      { name: 'uhabits 2.3.2 (F-Droid)', file: 'uhabits.apk', size: '10.7 MB', blurb: 'Third-party: real SQLite, Dagger, add-habit flow' },
+    ];
+    const builtinBox = document.getElementById('builtin-apks')!;
+    for (const entry of BUILTIN_APKS) {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'debug-btn hex-upload-btn';
+      b.style.cssText = 'text-align: left; padding: 6px 10px; font-size: 0.75rem;';
+      b.textContent = `${entry.name} — ${entry.size}`;
+      b.title = entry.blurb;
+      b.addEventListener('click', async () => {
+        addLog(`Loading built-in ${entry.name} (${entry.size})…`, 'info');
+        try {
+          const res = await fetch(`apks/${entry.file}`);
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          const bytes = new Uint8Array(await res.arrayBuffer());
+          addLog(`Downloaded ${entry.name}: ${bytes.length} bytes`, 'info');
+          openApk(bytes, entry.file);
+        } catch (e) {
+          addLog(`Built-in ${entry.name} failed to load: ${e}`, 'system');
+        }
+      });
+      builtinBox.appendChild(b);
+    }
     document.getElementById('apk-back')!.addEventListener('click', () => refresh(() => apk_back()));
     apkStage.addEventListener('dragover', (ev) => ev.preventDefault());
     apkStage.addEventListener('drop', (ev) => {

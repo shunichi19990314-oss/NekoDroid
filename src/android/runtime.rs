@@ -1273,6 +1273,61 @@ impl AppRuntime {
     /// sequence as a `finish()` (a Back press delivers
     /// `RESULT_CANCELED` unless the activity called `setResult`).
     pub fn back(&mut self) -> bool {
+        // A showing dialog takes the Back press first (fork
+        // milestone 20): a cancelable dialog is cancelled (its
+        // OnCancel/OnDismiss listeners are delivered at the
+        // drain), a non-cancelable one swallows the press — the
+        // activity underneath is untouched either way.
+        if let Some(dialog) = self.vm.host.current_dialog {
+            if self.vm.host.dialog_cancelable(dialog) {
+                self.vm.host.log_line(
+                    "back: cancelling the shown dialog".to_string(),
+                );
+                self.vm.host.cancel_dialog(dialog);
+            } else {
+                self.vm.host.log_line(
+                    "back: the shown dialog is not cancelable".to_string(),
+                );
+            }
+            self.drain_deferred();
+            self.refresh();
+            return true;
+        }
+        // Fragment back stacks pop before the activity finishes
+        // (fork milestone 20). AndroidX first: when the top
+        // activity's support FragmentManager reports entries,
+        // the press belongs to the app's own `onBackPressed`
+        // chain (ComponentActivity's dispatcher → the fragment
+        // manager's callback → a synchronous pop in DEX code).
+        if let Some(top) = self
+            .vm
+            .host
+            .activity_stack
+            .last()
+            .map(|s| s.activity)
+        {
+            if self.support_fragment_back_stack_count(top) > 0 {
+                use crate::android::interp::CallbackOutcome;
+                self.vm.halted = false;
+                match self.vm.call_callback(top, "onBackPressed", &[], "V", &[top]) {
+                    CallbackOutcome::NotOverridden => {}
+                    CallbackOutcome::Returned(_) | CallbackOutcome::Faulted(_) => {
+                        self.drain_navigation();
+                        self.drain_deferred();
+                        self.drain_services();
+                        self.refresh();
+                        return true;
+                    }
+                }
+            }
+            // The framework manager's back stack is host state:
+            // pop it directly.
+            if self.pop_framework_back_stack(top) {
+                self.drain_deferred();
+                self.refresh();
+                return true;
+            }
+        }
         if self.vm.host.activity_stack.len() <= 1 {
             self.vm
                 .host
@@ -1353,6 +1408,24 @@ impl AppRuntime {
     /// rendered content text is refreshed afterwards. Returns true
     /// when a listener was actually invoked.
     pub fn click(&mut self, view_id: i32) -> bool {
+        // A showing plain dialog is modal (fork milestone 20):
+        // its content tree takes clicks before the activity's —
+        // a `DialogFragment`'s rows live there, not in the
+        // activity's content view.
+        if let Some(dialog) = self.vm.host.current_dialog {
+            if self.vm.host.is_plain_dialog(dialog) {
+                if let Some(root) = self.vm.host.dialog_search_root(dialog) {
+                    let target = if view_id == -1 {
+                        self.vm.host.find_first_clickable(root)
+                    } else {
+                        self.vm.host.find_view_by_id(root, view_id)
+                    };
+                    if let Some(view) = target {
+                        return self.click_view(view);
+                    }
+                }
+            }
+        }
         let Some(root) = self.vm.host.content_view else {
             self.vm
                 .host
@@ -1373,6 +1446,81 @@ impl AppRuntime {
                 .log_line(format!("click: no view with id {view_id}"));
             return false;
         };
+        self.click_view(view)
+    }
+
+    /// The clickable rows of the currently shown plain dialog
+    /// (fork milestone 20): the first rendered line of every
+    /// click-listening view in the dialog's tree, depth-first —
+    /// what a user sees as the dialog's tappable options (a
+    /// `DialogFragment` chooser's rows). Empty when no plain
+    /// dialog is shown.
+    pub fn dialog_rows(&self) -> Vec<String> {
+        let Some(dialog) = self.vm.host.current_dialog else {
+            return Vec::new();
+        };
+        if !self.vm.host.is_plain_dialog(dialog) {
+            return Vec::new();
+        }
+        let Some(root) = self.vm.host.dialog_search_root(dialog) else {
+            return Vec::new();
+        };
+        let mut rows = Vec::new();
+        self.vm.host.collect_clickable_rows(root, &mut rows);
+        rows.iter()
+            .map(|v| {
+                self.vm
+                    .host
+                    .render_view_lines(*v)
+                    .into_iter()
+                    .next()
+                    .unwrap_or_default()
+            })
+            .collect()
+    }
+
+    /// Click a row of the currently shown plain dialog by its
+    /// label (fork milestone 20): the first click-listening view
+    /// whose rendered first line equals `label` — the host-side
+    /// counterpart of tapping a `DialogFragment` chooser row.
+    /// False when no such row exists.
+    pub fn click_dialog_row(&mut self, label: &str) -> bool {
+        let Some(dialog) = self.vm.host.current_dialog else {
+            return false;
+        };
+        if !self.vm.host.is_plain_dialog(dialog) {
+            return false;
+        }
+        let Some(root) = self.vm.host.dialog_search_root(dialog) else {
+            return false;
+        };
+        let mut rows = Vec::new();
+        self.vm.host.collect_clickable_rows(root, &mut rows);
+        for view in rows {
+            let first = self
+                .vm
+                .host
+                .render_view_lines(view)
+                .into_iter()
+                .next()
+                .unwrap_or_default();
+            if first == label {
+                return self.click_view(view);
+            }
+        }
+        self.vm.host.log_line(format!(
+            "click_dialog_row: no row labelled {label:?}"
+        ));
+        false
+    }
+
+    /// Dispatch a click to a specific view (fork milestone 20,
+    /// factored out of `click`): the view's `OnClickListener`
+    /// runs through the VM, then navigation / services /
+    /// deferred work drain and the content re-renders, exactly
+    /// as after an activity-view click.
+    fn click_view(&mut self, view: Value) -> bool {
+        let view_id = self.vm.host.view_id(view).unwrap_or(-1);
         let Some(listener) = self.vm.host.view_on_click(view) else {
             self.vm
                 .host
@@ -1855,10 +2003,7 @@ impl AppRuntime {
     /// text of the view with the given resource ID and refresh the
     /// rendered content text. False when no such view exists.
     pub fn set_view_text(&mut self, view_id: i32, text: &str) -> bool {
-        let Some(root) = self.vm.host.content_view else {
-            return false;
-        };
-        let Some(view) = self.vm.host.find_view_by_id(root, view_id) else {
+        let Some(view) = self.find_host_view(view_id) else {
             return false;
         };
         let ok = self.vm.host.set_view_text_value(view, text);
@@ -1868,11 +2013,58 @@ impl AppRuntime {
         ok
     }
 
+    /// The back-stack entry count of `activity`'s AndroidX
+    /// support FragmentManager (fork milestone 20), read through
+    /// the manager's own DEX methods; 0 when the activity has no
+    /// support manager (plain framework activities) or the query
+    /// faults. Used by `back()` to decide whether the press
+    /// belongs to the fragment back stack.
+    fn support_fragment_back_stack_count(&mut self, activity: Value) -> i32 {
+        if self.vm.halt_reason.is_some() {
+            return 0;
+        }
+        self.vm.halted = false;
+        let Some(fm) = self.vm.call_dex_method_result(
+            activity,
+            "getSupportFragmentManager",
+            &[],
+            "Landroidx/fragment/app/FragmentManager;",
+            &[activity],
+        ) else {
+            return 0;
+        };
+        if fm == Value::Obj(0) {
+            return 0;
+        }
+        self.vm.halted = false;
+        self.vm
+            .call_dex_method_result(fm, "getBackStackEntryCount", &[], "I", &[fm])
+            .map(|v| v.as_int())
+            .unwrap_or(0)
+    }
+
     /// The current text of the view with the given resource ID.
     pub fn view_text(&self, view_id: i32) -> Option<String> {
-        let root = self.vm.host.content_view?;
-        let view = self.vm.host.find_view_by_id(root, view_id)?;
+        let view = self.find_host_view(view_id)?;
         self.vm.host.view_text(view)
+    }
+
+    /// Find a view by resource ID across the trees the user can
+    /// currently see (fork milestone 20): a showing plain
+    /// dialog's tree first (it is modal), then the top activity's
+    /// content view.
+    fn find_host_view(&self, view_id: i32) -> Option<Value> {
+        if let Some(dialog) = self.vm.host.current_dialog {
+            if self.vm.host.is_plain_dialog(dialog) {
+                if let Some(root) = self.vm.host.dialog_search_root(dialog) {
+                    if let Some(view) = self.vm.host.find_view_by_id(root, view_id) {
+                        return Some(view);
+                    }
+                }
+            }
+        }
+        let root = self.vm.host.content_view?;
+        self.vm.host.find_view_by_id(root, view_id)
     }
 
     pub fn step(&mut self) -> Result<bool> {
@@ -1891,11 +2083,16 @@ impl AppRuntime {
         Ok(ran)
     }
 
-    /// Drain the deferred-work queues until both are empty (fork
+    /// Drain the deferred-work queues until all are empty (fork
     /// milestone 15): executor/posted runnables and TextWatcher
     /// notifications feed each other (a watcher posts a runnable;
     /// a runnable sets text), so they drain in alternation, bounded
-    /// like the individual drains.
+    /// like the individual drains. Milestone 20 added the rest of
+    /// the main looper's work to the same loop — Handler messages,
+    /// dialog listener deliveries, and framework fragment
+    /// transactions — because they feed each other the same way
+    /// (a fragment transaction shows a dialog; its dismiss
+    /// listener posts a runnable; …).
     fn drain_deferred(&mut self) {
         for _ in 0..32 {
             if self.vm.halt_reason.is_some() {
@@ -1903,13 +2100,813 @@ impl AppRuntime {
             }
             if self.vm.host.pending_runnables.is_empty()
                 && self.vm.host.pending_text_changes.is_empty()
+                && self.vm.host.pending_messages.is_empty()
+                && self.vm.host.pending_empty_messages.is_empty()
+                && self.vm.host.pending_dialog_events.is_empty()
+                && self.vm.host.pending_fragment_transactions.is_empty()
+                && self.vm.host.pending_fragment_pops.is_empty()
+                && self.vm.host.pending_async_tasks.is_empty()
             {
                 return;
             }
             self.drain_runnables();
+            self.drain_messages();
+            self.drain_dialog_events();
+            self.drain_fragment_transactions();
+            self.drain_async_tasks();
             self.drain_text_changes();
             self.drain_navigation();
         }
+    }
+
+    /// Run queued `AsyncTask`s (fork milestone 20): each task's
+    /// lifecycle runs in submission order — `onPreExecute`,
+    /// then `doInBackground(params)`, then `onPostExecute` with
+    /// the result (or `onCancelled` when the task was cancelled
+    /// first). Faults in any phase are contained and logged: on
+    /// a real device an exception in `doInBackground` is
+    /// captured by the task's future and surfaces only through
+    /// `get()`, so it must not halt the UI-side runtime here.
+    fn drain_async_tasks(&mut self) {
+        for _ in 0..32 {
+            if self.vm.halt_reason.is_some() {
+                return;
+            }
+            let Some((task, params)) =
+                self.vm.host.pending_async_tasks.first().copied()
+            else {
+                return;
+            };
+            self.vm.host.pending_async_tasks.remove(0);
+            self.run_async_phase(task, "onPreExecute", &[], "V", &[task]);
+            self.vm.halted = false;
+            let result = self.vm.call_dex_method_result(
+                task,
+                "doInBackground",
+                &["[Ljava/lang/Object;"],
+                "Ljava/lang/Object;",
+                &[task, params],
+            );
+            let faulted = self.contain_callback_fault("AsyncTask.doInBackground");
+            let slot = self.vm.host.obj_slot(task);
+            let cancelled = slot
+                .and_then(|s| self.vm.host.async_task_records.get(&s))
+                .map(|r| r.cancelled)
+                .unwrap_or(false);
+            if let Some(s) = slot {
+                self.vm
+                    .host
+                    .async_task_records
+                    .entry(s)
+                    .or_default()
+                    .finished = true;
+            }
+            if faulted {
+                continue;
+            }
+            if cancelled {
+                let result = result.unwrap_or(Value::Obj(0));
+                self.vm.halted = false;
+                if self
+                    .vm
+                    .call_dex_method_result(
+                        task,
+                        "onCancelled",
+                        &["Ljava/lang/Object;"],
+                        "V",
+                        &[task, result],
+                    )
+                    .is_none()
+                {
+                    self.vm.halted = false;
+                    let _ = self.vm.call_dex_method_result(
+                        task,
+                        "onCancelled",
+                        &[],
+                        "V",
+                        &[task],
+                    );
+                }
+                self.contain_callback_fault("AsyncTask.onCancelled");
+            } else if let Some(result) = result {
+                self.run_async_phase(
+                    task,
+                    "onPostExecute",
+                    &["Ljava/lang/Object;"],
+                    "V",
+                    &[task, result],
+                );
+            }
+            self.drain_navigation();
+        }
+    }
+
+    /// One fault-contained `AsyncTask` lifecycle phase (fork
+    /// milestone 20).
+    fn run_async_phase(
+        &mut self,
+        task: Value,
+        name: &str,
+        params: &[&str],
+        ret: &str,
+        args: &[Value],
+    ) {
+        self.vm.halted = false;
+        let _ = self
+            .vm
+            .call_dex_method_result(task, name, params, ret, args);
+        self.contain_callback_fault("AsyncTask lifecycle");
+    }
+
+    /// Clear a halt raised inside a callback the runtime
+    /// dispatched, logging it as contained (fork milestone 20,
+    /// factored out of the fragment dispatcher): background and
+    /// framework callbacks must not take the whole runtime down
+    /// with them. Returns whether a halt was contained.
+    fn contain_callback_fault(&mut self, what: &str) -> bool {
+        if let Some(reason) = self.vm.halt_reason.take() {
+            self.vm.halted = false;
+            self.vm.host.log_line(format!(
+                "{what}: callback fault (contained): {reason}"
+            ));
+            true
+        } else {
+            self.vm.halted = false;
+            false
+        }
+    }
+
+    /// Deliver queued Handler messages (fork milestone 20): a
+    /// message carrying a `Runnable` callback runs it (that is
+    /// what `post` compiles to inside Android); otherwise the
+    /// handler's own `handleMessage` runs when its class
+    /// overrides it in the DEX (a `Handler` subclass — e.g.
+    /// `FragmentActivity$1`). A handler with neither is a plain
+    /// `Handler` whose messages nobody consumes: dropped, as a
+    /// real looper would deliver them to the base no-op.
+    /// `sendEmptyMessage` deliveries materialise their `Message`
+    /// here (see `Vm::new_empty_message`).
+    fn drain_messages(&mut self) {
+        for _ in 0..64 {
+            if self.vm.halt_reason.is_some() {
+                return;
+            }
+            if let Some((handler, msg)) = self.vm.host.pending_messages.first().copied() {
+                self.vm.host.pending_messages.remove(0);
+                self.deliver_message(handler, msg);
+                continue;
+            }
+            if let Some((handler, what)) =
+                self.vm.host.pending_empty_messages.first().copied()
+            {
+                self.vm.host.pending_empty_messages.remove(0);
+                let msg = self.vm.new_empty_message(what);
+                self.deliver_message(handler, msg);
+                continue;
+            }
+            return;
+        }
+    }
+
+    fn deliver_message(&mut self, handler: Value, msg: Value) {
+        self.vm.halted = false;
+        if let Some(callback) = self.vm.message_callback(msg) {
+            let dispatched = self
+                .vm
+                .call_object_method(callback, "run", &[], "V", &[callback]);
+            if dispatched.is_ok() {
+                let _ = self.vm.run_batch(100_000);
+            }
+            self.drain_navigation();
+            return;
+        }
+        if self.vm.call_if_overridden(
+            handler,
+            "handleMessage",
+            &["Landroid/os/Message;"],
+            "V",
+            &[handler, msg],
+        ) {
+            let _ = self.vm.run_batch(100_000);
+        }
+        self.drain_navigation();
+    }
+
+    /// Deliver queued dialog listener callbacks (fork milestone
+    /// 20): `Dialog.dismiss()` / `cancel()` / `show()` record the
+    /// delivery on the host (HLE methods cannot run DEX code),
+    /// and it is dispatched here — `onDismiss(dialog)`,
+    /// `onCancel(dialog)` or `onShow(dialog)` through virtual
+    /// dispatch, so a `DialogFragment`'s internal listener (and
+    /// any app override behind it) runs exactly as on Android.
+    fn drain_dialog_events(&mut self) {
+        for _ in 0..32 {
+            if self.vm.halt_reason.is_some() {
+                return;
+            }
+            let Some((dialog, listener, kind)) =
+                self.vm.host.pending_dialog_events.first().copied()
+            else {
+                return;
+            };
+            self.vm.host.pending_dialog_events.remove(0);
+            let name = match kind {
+                crate::android::hle::DialogEventKind::Show => "onShow",
+                crate::android::hle::DialogEventKind::Cancel => "onCancel",
+                crate::android::hle::DialogEventKind::Dismiss => "onDismiss",
+            };
+            self.vm.halted = false;
+            let dispatched = self.vm.call_object_method(
+                listener,
+                name,
+                &["Landroid/content/DialogInterface;"],
+                "V",
+                &[listener, dialog],
+            );
+            if dispatched.is_ok() {
+                let _ = self.vm.run_batch(100_000);
+            }
+            self.drain_navigation();
+        }
+    }
+
+    /// Execute queued framework fragment transactions (fork
+    /// milestone 20). Filled in with the framework fragment model
+    /// below (see `execute_fragment_transaction`).
+    fn drain_fragment_transactions(&mut self) {
+        for _ in 0..32 {
+            if self.vm.halt_reason.is_some() {
+                return;
+            }
+            if let Some(tx) =
+                self.vm.host.pending_fragment_transactions.first().cloned()
+            {
+                self.vm.host.pending_fragment_transactions.remove(0);
+                self.execute_fragment_transaction(&tx);
+                self.drain_navigation();
+                continue;
+            }
+            if let Some(activity) =
+                self.vm.host.pending_fragment_pops.first().copied()
+            {
+                self.vm.host.pending_fragment_pops.remove(0);
+                self.pop_framework_back_stack(activity);
+                self.drain_navigation();
+                continue;
+            }
+            return;
+        }
+    }
+
+    /// Execute one framework fragment transaction (fork milestone
+    /// 20): apply its ops in order, dispatching the fragment
+    /// lifecycle in Android's order for each, and — when the
+    /// transaction was added to the back stack — record the
+    /// inverse ops so the host Back path can pop it. This is the
+    /// framework (`android.app`) manager's executor; AndroidX
+    /// transactions are real DEX code and execute themselves
+    /// through the (now-delivered) Handler post in
+    /// `FragmentManager.scheduleCommit`.
+    fn execute_fragment_transaction(
+        &mut self,
+        tx: &crate::android::hle::PendingFragmentTransaction,
+    ) {
+        use crate::android::hle::FragmentOp;
+        let activity = tx.activity;
+        let mut inverse: Vec<FragmentOp> = Vec::new();
+        for op in &tx.ops {
+            match op {
+                FragmentOp::Add {
+                    container_id,
+                    fragment,
+                    tag,
+                } => {
+                    self.fragment_add(activity, *container_id, *fragment, tag.clone());
+                    inverse.push(FragmentOp::Remove { fragment: *fragment });
+                }
+                FragmentOp::Remove { fragment } => {
+                    if let Some(inv) = self.fragment_remove(activity, *fragment) {
+                        inverse.push(inv);
+                    }
+                }
+                FragmentOp::Show { fragment } => {
+                    self.fragment_set_hidden(activity, *fragment, false);
+                    inverse.push(FragmentOp::Hide { fragment: *fragment });
+                }
+                FragmentOp::Hide { fragment } => {
+                    self.fragment_set_hidden(activity, *fragment, true);
+                    inverse.push(FragmentOp::Show { fragment: *fragment });
+                }
+                FragmentOp::Detach { fragment } => {
+                    self.fragment_detach(activity, *fragment, true);
+                    inverse.push(FragmentOp::Attach { fragment: *fragment });
+                }
+                FragmentOp::Attach { fragment } => {
+                    self.fragment_detach(activity, *fragment, false);
+                    inverse.push(FragmentOp::Detach { fragment: *fragment });
+                }
+                FragmentOp::Replace {
+                    container_id,
+                    fragment,
+                    tag,
+                } => {
+                    // Remove everything currently in the
+                    // container, then add — expanded now, at
+                    // execution time, against the live registry.
+                    let Value::Obj(key) = activity else { continue };
+                    let evicted: Vec<Value> = self
+                        .vm
+                        .host
+                        .framework_fragments
+                        .get(&key)
+                        .map(|list| {
+                            list.iter()
+                                .filter(|l| l.container_id == *container_id)
+                                .map(|l| l.fragment)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    for old in evicted {
+                        if let Some(inv) = self.fragment_remove(activity, old) {
+                            inverse.push(inv);
+                        }
+                    }
+                    self.fragment_add(activity, *container_id, *fragment, tag.clone());
+                    inverse.push(FragmentOp::Remove { fragment: *fragment });
+                }
+                FragmentOp::RunOnCommit(runnable) => {
+                    let r = *runnable;
+                    self.vm.halted = false;
+                    if self
+                        .vm
+                        .call_object_method(r, "run", &[], "V", &[r])
+                        .is_ok()
+                    {
+                        let _ = self.vm.run_batch(100_000);
+                    }
+                }
+            }
+            if self.vm.halt_reason.is_some() {
+                break;
+            }
+        }
+        if tx.back_stack_name.is_some() {
+            inverse.reverse();
+            if let Value::Obj(key) = activity {
+                self.vm
+                    .host
+                    .framework_back_stack
+                    .entry(key)
+                    .or_default()
+                    .push(inverse);
+            }
+        }
+        self.refresh();
+    }
+
+    /// The content root of `activity` — the live content view when
+    /// it is on top, its parked tree when covered (fork milestone
+    /// 20, for fragment container lookups).
+    fn fragment_content_root(&self, activity: Value) -> Option<Value> {
+        if self
+            .vm
+            .host
+            .activity_stack
+            .last()
+            .map(|s| s.activity)
+            == Some(activity)
+        {
+            return self.vm.host.content_view;
+        }
+        self.vm
+            .host
+            .activity_stack
+            .iter()
+            .find(|s| s.activity == activity)
+            .and_then(|s| s.content_view)
+    }
+
+    /// Dispatch one void fragment lifecycle callback when the
+    /// fragment's class overrides it in the DEX (fork milestone
+    /// 20), containing faults the way menu callbacks are
+    /// contained: a throwing fragment callback is logged, and the
+    /// halt is cleared so the transaction can continue.
+    fn dispatch_fragment_callback(
+        &mut self,
+        fragment: Value,
+        name: &str,
+        params: &[&str],
+        extra_args: &[Value],
+    ) {
+        use crate::android::interp::CallbackOutcome;
+        if self.vm.halt_reason.is_some() {
+            return;
+        }
+        let mut args = vec![fragment];
+        args.extend_from_slice(extra_args);
+        self.vm.halted = false;
+        match self.vm.call_callback(fragment, name, params, "V", &args) {
+            CallbackOutcome::Faulted(reason) => {
+                self.vm.host.log_line(format!(
+                    "fragment: {name} faulted: {reason}"
+                ));
+                self.vm.halt_reason = None;
+                self.vm.halted = true;
+            }
+            CallbackOutcome::Returned(_) | CallbackOutcome::NotOverridden => {}
+        }
+    }
+
+    /// Add a framework fragment (fork milestone 20): register it,
+    /// then run the add lifecycle in Android's order —
+    /// onAttach → onCreate → onCreateView (the returned view is
+    /// attached into the container in the activity's tree) →
+    /// onViewCreated → onActivityCreated → onStart → onResume.
+    /// A fragment that is a framework `DialogFragment` gets its
+    /// dialog materialised between onActivityCreated and onStart
+    /// (see `fragment_dialog_setup`).
+    fn fragment_add(
+        &mut self,
+        activity: Value,
+        container_id: i32,
+        fragment: Value,
+        tag: Option<String>,
+    ) {
+        let Value::Obj(key) = activity else { return };
+        let fname = self
+            .vm
+            .host
+            .class_of(fragment)
+            .map(|c| crate::android::hle::dotted_name(&c))
+            .unwrap_or_else(|| "?".to_string());
+        self.vm.host.log_line(format!(
+            "fragment: add {fname} (container={container_id:#x}, tag={tag:?})"
+        ));
+        self.vm
+            .host
+            .framework_fragments
+            .entry(key)
+            .or_default()
+            .push(crate::android::hle::LiveFragment {
+                fragment,
+                container_id,
+                tag: tag.clone(),
+                view: None,
+                hidden: false,
+                detached: false,
+            });
+        let null = Value::Obj(0);
+        self.dispatch_fragment_callback(
+            fragment,
+            "onAttach",
+            &["Landroid/app/Activity;"],
+            &[activity],
+        );
+        self.dispatch_fragment_callback(fragment, "onCreate", &["Landroid/os/Bundle;"], &[null]);
+        // onCreateView needs its result: call it through the
+        // result-returning path. The inflater is the activity's
+        // layout inflater service; the container is the view the
+        // fragment's view will be attached into (null when the
+        // add named no container, e.g. a DialogFragment).
+        let inflater = self.vm.host.system_service("layout_inflater");
+        let container = if container_id != 0 {
+            self.fragment_content_root(activity)
+                .and_then(|root| self.vm.host.find_view_by_id(root, container_id))
+                .unwrap_or(null)
+        } else {
+            null
+        };
+        let view = if self.vm.halt_reason.is_some() {
+            None
+        } else {
+            self.vm.halted = false;
+            self.vm.call_dex_method_result(
+                fragment,
+                "onCreateView",
+                &[
+                    "Landroid/view/LayoutInflater;",
+                    "Landroid/view/ViewGroup;",
+                    "Landroid/os/Bundle;",
+                ],
+                "Landroid/view/View;",
+                &[fragment, inflater, container, null],
+            )
+        };
+        if let Some(view) = view {
+            if view != null {
+                if container != null {
+                    self.vm.host.attach_view(container, view);
+                }
+                if let Some(list) = self.vm.host.framework_fragments.get_mut(&key) {
+                    if let Some(live) = list.iter_mut().find(|l| l.fragment == fragment) {
+                        live.view = Some(view);
+                    }
+                }
+                self.dispatch_fragment_callback(
+                    fragment,
+                    "onViewCreated",
+                    &["Landroid/view/View;", "Landroid/os/Bundle;"],
+                    &[view, null],
+                );
+            }
+        }
+        self.dispatch_fragment_callback(
+            fragment,
+            "onActivityCreated",
+            &["Landroid/os/Bundle;"],
+            &[null],
+        );
+        self.fragment_dialog_setup(activity, fragment);
+        self.dispatch_fragment_callback(fragment, "onStart", &[], &[]);
+        self.fragment_dialog_show(activity, fragment);
+        self.dispatch_fragment_callback(fragment, "onResume", &[], &[]);
+    }
+
+    /// Whether `fragment`'s class is a framework
+    /// `android.app.DialogFragment` (fork milestone 20).
+    fn is_framework_dialog_fragment(&self, fragment: Value) -> bool {
+        let Some(class) = self.vm.host.class_of(fragment) else {
+            return false;
+        };
+        class == "Landroid/app/DialogFragment;"
+            || self
+                .vm
+                .class_is_a(&class, "Landroid/app/DialogFragment;")
+    }
+
+    /// The dialog a framework DialogFragment owns, if the host
+    /// has materialised one for it (fork milestone 20): dialogs
+    /// are recorded in the fragment's host-side association.
+    fn fragment_dialog(&self, fragment: Value) -> Option<Value> {
+        let Value::Obj(key) = fragment else {
+            return None;
+        };
+        self.vm.host.fragment_dialogs.get(&key).copied()
+    }
+
+    /// Materialise a framework DialogFragment's dialog (fork
+    /// milestone 20), mirroring AOSP `DialogFragment`: the dialog
+    /// comes from the fragment's `onCreateDialog(Bundle)` when it
+    /// overrides it in the DEX, else a plain `Dialog` is created;
+    /// the fragment's view (if any) becomes the dialog's content,
+    /// and the dialog takes the activity as owner. The dialog is
+    /// only *shown* at `fragment_dialog_show` (onStart), as in
+    /// AOSP.
+    fn fragment_dialog_setup(&mut self, activity: Value, fragment: Value) {
+        if !self.is_framework_dialog_fragment(fragment) {
+            return;
+        }
+        if self.fragment_dialog(fragment).is_some() {
+            return;
+        }
+        let null = Value::Obj(0);
+        self.vm.halted = false;
+        let dialog = self
+            .vm
+            .call_dex_method_result(
+                fragment,
+                "onCreateDialog",
+                &["Landroid/os/Bundle;"],
+                "Landroid/app/Dialog;",
+                &[fragment, null],
+            )
+            .filter(|d| *d != null)
+            .unwrap_or_else(|| self.vm.host.new_plain_dialog(activity));
+        // The fragment's view becomes the dialog's content.
+        let view = self
+            .vm
+            .host
+            .framework_fragments
+            .get(&match activity {
+                Value::Obj(k) => k,
+                _ => 0,
+            })
+            .and_then(|list| list.iter().find(|l| l.fragment == fragment))
+            .and_then(|l| l.view);
+        if let Some(view) = view {
+            self.vm.host.dialog_set_content(dialog, view);
+        }
+        self.vm.host.dialog_set_owner(dialog, activity);
+        if let Value::Obj(key) = fragment {
+            self.vm.host.fragment_dialogs.insert(key, dialog);
+        }
+        self.vm.host.log_line(format!(
+            "fragment: DialogFragment {} dialog created",
+            self.vm
+                .host
+                .class_of(fragment)
+                .map(|c| crate::android::hle::dotted_name(&c))
+                .unwrap_or_default()
+        ));
+    }
+
+    /// Show a framework DialogFragment's dialog at onStart (fork
+    /// milestone 20).
+    fn fragment_dialog_show(&mut self, _activity: Value, fragment: Value) {
+        if let Some(dialog) = self.fragment_dialog(fragment) {
+            self.vm.host.show_dialog(dialog);
+        }
+    }
+
+    /// Remove a framework fragment (fork milestone 20): run the
+    /// removal lifecycle in Android's order (onPause → onStop →
+    /// onDestroyView → onDestroy → onDetach), detach its view,
+    /// dismiss its dialog if it is a DialogFragment, and drop the
+    /// registry entry. Returns the inverse `Add` op for the back
+    /// stack when the fragment was live.
+    fn fragment_remove(
+        &mut self,
+        activity: Value,
+        fragment: Value,
+    ) -> Option<crate::android::hle::FragmentOp> {
+        let Value::Obj(key) = activity else {
+            return None;
+        };
+        let live = self
+            .vm
+            .host
+            .framework_fragments
+            .get_mut(&key)
+            .and_then(|list| {
+                list.iter()
+                    .position(|l| l.fragment == fragment)
+                    .map(|pos| list.remove(pos))
+            })?;
+        self.dispatch_fragment_callback(fragment, "onPause", &[], &[]);
+        self.dispatch_fragment_callback(fragment, "onStop", &[], &[]);
+        if let Some(dialog) = self.fragment_dialog(fragment) {
+            self.vm.host.dismiss_dialog(dialog);
+            if let Value::Obj(fkey) = fragment {
+                self.vm.host.fragment_dialogs.remove(&fkey);
+            }
+        }
+        self.dispatch_fragment_callback(fragment, "onDestroyView", &[], &[]);
+        if let Some(view) = live.view {
+            if let Some(root) = self.fragment_content_root(activity) {
+                self.vm.host.detach_view(root, view);
+            }
+        }
+        self.dispatch_fragment_callback(fragment, "onDestroy", &[], &[]);
+        self.dispatch_fragment_callback(fragment, "onDetach", &[], &[]);
+        Some(crate::android::hle::FragmentOp::Add {
+            container_id: live.container_id,
+            fragment,
+            tag: live.tag,
+        })
+    }
+
+    /// Show/hide a framework fragment (fork milestone 20): the
+    /// fragment's view leaves / re-enters its container, which is
+    /// what hidden means for the text renderer.
+    fn fragment_set_hidden(&mut self, activity: Value, fragment: Value, hidden: bool) {
+        let Value::Obj(key) = activity else { return };
+        let view = {
+            let Some(list) = self.vm.host.framework_fragments.get_mut(&key) else {
+                return;
+            };
+            let Some(live) = list.iter_mut().find(|l| l.fragment == fragment) else {
+                return;
+            };
+            live.hidden = hidden;
+            live.view
+        };
+        if let Some(view) = view {
+            if hidden {
+                if let Some(root) = self.fragment_content_root(activity) {
+                    self.vm.host.detach_view(root, view);
+                }
+            } else if let Some(root) = self.fragment_content_root(activity) {
+                let container_id = self
+                    .vm
+                    .host
+                    .framework_fragments
+                    .get(&key)
+                    .and_then(|list| list.iter().find(|l| l.fragment == fragment))
+                    .map(|l| l.container_id)
+                    .unwrap_or(0);
+                if container_id != 0 {
+                    if let Some(container) =
+                        self.vm.host.find_view_by_id(root, container_id)
+                    {
+                        self.vm.host.attach_view(container, view);
+                    }
+                }
+            }
+        }
+        self.dispatch_fragment_callback(
+            fragment,
+            "onHiddenChanged",
+            &["Z"],
+            &[Value::Int(if hidden { 1 } else { 0 })],
+        );
+    }
+
+    /// Detach/attach a framework fragment (fork milestone 20):
+    /// detach runs onDestroyView and removes the view but keeps
+    /// the fragment registered; attach re-creates the view
+    /// through onCreateView and resumes the fragment.
+    fn fragment_detach(&mut self, activity: Value, fragment: Value, detach: bool) {
+        let Value::Obj(key) = activity else { return };
+        if detach {
+            self.dispatch_fragment_callback(fragment, "onPause", &[], &[]);
+            self.dispatch_fragment_callback(fragment, "onStop", &[], &[]);
+            self.dispatch_fragment_callback(fragment, "onDestroyView", &[], &[]);
+            let view = {
+                let Some(list) = self.vm.host.framework_fragments.get_mut(&key) else {
+                    return;
+                };
+                let Some(live) = list.iter_mut().find(|l| l.fragment == fragment)
+                else {
+                    return;
+                };
+                live.detached = true;
+                live.view.take()
+            };
+            if let Some(view) = view {
+                if let Some(root) = self.fragment_content_root(activity) {
+                    self.vm.host.detach_view(root, view);
+                }
+            }
+        } else {
+            let null = Value::Obj(0);
+            let inflater = self.vm.host.system_service("layout_inflater");
+            let container_id = {
+                let Some(list) = self.vm.host.framework_fragments.get_mut(&key)
+                else {
+                    return;
+                };
+                let Some(live) = list.iter_mut().find(|l| l.fragment == fragment)
+                else {
+                    return;
+                };
+                live.detached = false;
+                live.container_id
+            };
+            let container = if container_id != 0 {
+                self.fragment_content_root(activity)
+                    .and_then(|root| self.vm.host.find_view_by_id(root, container_id))
+                    .unwrap_or(null)
+            } else {
+                null
+            };
+            self.vm.halted = false;
+            let view = self.vm.call_dex_method_result(
+                fragment,
+                "onCreateView",
+                &[
+                    "Landroid/view/LayoutInflater;",
+                    "Landroid/view/ViewGroup;",
+                    "Landroid/os/Bundle;",
+                ],
+                "Landroid/view/View;",
+                &[fragment, inflater, container, null],
+            );
+            if let Some(view) = view {
+                if view != null && container != null {
+                    self.vm.host.attach_view(container, view);
+                }
+                if view != null {
+                    if let Some(list) = self.vm.host.framework_fragments.get_mut(&key) {
+                        if let Some(live) =
+                            list.iter_mut().find(|l| l.fragment == fragment)
+                        {
+                            live.view = Some(view);
+                        }
+                    }
+                }
+            }
+            self.dispatch_fragment_callback(fragment, "onStart", &[], &[]);
+            self.dispatch_fragment_callback(fragment, "onResume", &[], &[]);
+        }
+    }
+
+    /// Pop one framework fragment back-stack entry for
+    /// `activity` (fork milestone 20): replay its inverse ops.
+    /// True when an entry was popped.
+    fn pop_framework_back_stack(&mut self, activity: Value) -> bool {
+        let Value::Obj(key) = activity else {
+            return false;
+        };
+        let Some(inverse) = self
+            .vm
+            .host
+            .framework_back_stack
+            .get_mut(&key)
+            .and_then(|stack| stack.pop())
+        else {
+            return false;
+        };
+        self.vm.host.log_line(format!(
+            "fragment: popping back-stack entry ({} op(s))",
+            inverse.len()
+        ));
+        let tx = crate::android::hle::PendingFragmentTransaction {
+            activity,
+            ops: inverse,
+            back_stack_name: None,
+        };
+        self.execute_fragment_transaction(&tx);
+        true
     }
 
     /// Deliver queued `TextWatcher` callbacks (fork milestone 15):
@@ -3898,5 +4895,111 @@ mod tests {
             format!("{out:?}"),
             "Query { columns: [\"count(*)\"], rows: [[Int(0)]] }"
         );
+
+        // Milestone 20: the full add-habit flow. The habit-type
+        // chooser is an AndroidX DialogFragment whose transaction
+        // now executes (its `Handler.post` is queued, the
+        // fragment's dialog materialises through the plain-dialog
+        // model), the measurable editor opens, and Save runs the
+        // app's command on an AsyncTask (milestone 20's task
+        // lifecycle) into the same SQLite store. The habit must
+        // land in the database — the row is the assertion the
+        // list re-render cannot fake.
+        let add = items
+            .iter()
+            .find(|m| m.title == "Add habit")
+            .expect("Add habit item")
+            .id;
+        assert!(rt.select_menu_item(add), "select Add habit");
+        let mut shown = false;
+        for _ in 0..80 {
+            if rt.current_dialog().is_some() {
+                shown = true;
+                break;
+            }
+            let _ = rt.run_batch(20_000).expect("run");
+            if rt.vm.halted {
+                break;
+            }
+        }
+        assert!(
+            shown,
+            "the habit-type chooser dialog appears; logs: {}",
+            rt.logs_text()
+        );
+        let rows = rt.dialog_rows();
+        assert!(
+            rows.contains(&"Yes or No".to_string())
+                && rows.contains(&"Measurable".to_string()),
+            "the chooser offers both habit types; rows: {rows:?}"
+        );
+        assert!(rt.click_dialog_row("Measurable"), "choose Measurable");
+        let mut editor = false;
+        for _ in 0..80 {
+            if rt.vm.host.activity_stack.len() == 2 {
+                editor = true;
+                break;
+            }
+            let _ = rt.run_batch(20_000).expect("run");
+            if rt.vm.halted {
+                break;
+            }
+        }
+        assert!(
+            editor,
+            "choosing a type opens the editor activity; logs: {}",
+            rt.logs_text()
+        );
+        let top = rt.vm.host.activity_stack.last().unwrap().activity;
+        assert_eq!(
+            rt.vm.host.class_of(top).as_deref(),
+            Some("Lorg/isoron/uhabits/activities/habits/edit/EditHabitActivity;")
+        );
+        // The name field (R.id.nameInput, 0x7f09018f) and the
+        // target field (0x7f090249): a measurable habit's
+        // validate() rejects an empty target, so both are set.
+        assert!(
+            rt.set_view_text(0x7f09_018f, "Morning run"),
+            "type the habit name"
+        );
+        assert!(
+            rt.set_view_text(0x7f09_0249, "10"),
+            "type the target value"
+        );
+        assert_eq!(rt.view_text(0x7f09_018f).as_deref(), Some("Morning run"));
+        assert!(rt.click(0x7f09_0086), "Save button in the toolbar");
+        let mut saved = false;
+        for _ in 0..120 {
+            if rt.vm.host.activity_stack.len() == 1 {
+                let db = rt.vm.host.databases.get_mut("uhabits.db").unwrap();
+                if let Ok(out) = crate::android::sqlite::execute(
+                    db,
+                    "SELECT name FROM Habits",
+                    &[],
+                ) {
+                    if format!("{out:?}").contains("Morning run") {
+                        saved = true;
+                        break;
+                    }
+                }
+            }
+            let _ = rt.run_batch(20_000).expect("run");
+            if rt.vm.halted {
+                break;
+            }
+        }
+        assert!(
+            rt.vm.halt_reason.is_none(),
+            "the save completes without an uncaught exception, got: {:?}; logs: {}",
+            rt.vm.halt_reason,
+            rt.logs_text()
+        );
+        assert!(
+            saved,
+            "the new habit is in the database after Save; logs: {}",
+            rt.logs_text()
+        );
+        // The editor finished and the list is on top again.
+        assert_eq!(rt.vm.host.activity_stack.len(), 1);
     }
 }

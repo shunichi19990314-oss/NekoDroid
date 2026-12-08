@@ -16,6 +16,7 @@ dist-ssr/
 /pkg/
 /testapps/out/
 pkg-*/
+/public/apks/
 
 # Editor / local agent
 .vscode/*
@@ -54,6 +55,7 @@ handoff-devlog.md
 *.bak
 *.orig
 *~
+*.idsig
 .cache/
 coverage/
 .wasm-pack/

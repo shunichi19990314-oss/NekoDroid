@@ -1260,6 +1260,14 @@ impl Vm {
                     .cloned()
                     .unwrap_or_default();
                 let hit = self.value_is_instance(v, &target);
+                if std::env::var_os("NEKO_TRACE_REFL").is_some()
+                    && target.contains("database/Column")
+                {
+                    eprintln!(
+                        "[refl-trace] instance-of {target}: value class = {:?} -> {hit}",
+                        self.host.class_of(v)
+                    );
+                }
                 self.set_reg(frame_idx, insn.a, Value::Int(if hit { 1 } else { 0 }))?;
                 self.stack[frame_idx].pc += insn.size;
             }
@@ -1928,7 +1936,11 @@ impl Vm {
         // print the throw-site stack before handler search pops
         // the frames — third-party halt diagnosis needs it.
         if std::env::var_os("NEKO_TRACE_EXC").is_some() {
-            eprintln!("[exc-trace] throw {}:", crate::android::hle::dotted_name(&exc_class));
+            eprintln!(
+                "[exc-trace] throw {}: {:?}",
+                crate::android::hle::dotted_name(&exc_class),
+                self.host.exception_message(exc)
+            );
             for f in self.stack.iter().rev() {
                 if let Some(m) = self.dex.methods.get(f.method_idx as usize) {
                     eprintln!(
@@ -3757,6 +3769,51 @@ impl Vm {
             return None;
         }
         Some(self.result)
+    }
+
+    /// The DEX field index of `class.field`, scanned from the
+    /// field table (fork milestone 20). Framework classes are not
+    /// defined in the DEX, but their fields are *referenced* from
+    /// it (every `iget`/`iput` on a framework object names one),
+    /// so the index exists whenever app code touches the field.
+    /// The host needs this to read/write framework-object fields
+    /// whose storage is the DEX-indexed instance field map (the
+    /// `Message.callback` / `Message.what` pair behind Handler
+    /// message delivery).
+    pub fn field_index_of(&self, class: &str, name: &str) -> Option<u32> {
+        self.dex
+            .fields
+            .iter()
+            .position(|f| f.class == class && f.name == name)
+            .map(|i| i as u32)
+    }
+
+    /// The `Runnable` a `Message` carries, if any (fork milestone
+    /// 20): `Message.callback`, read through the DEX-indexed
+    /// field store. `None` when the field was never referenced by
+    /// the app's DEX (so nothing could have set it) or is null.
+    pub fn message_callback(&self, msg: Value) -> Option<Value> {
+        let idx = self.field_index_of("Landroid/os/Message;", "callback")?;
+        let cb = self.host.get_field(msg, idx);
+        if cb == Value::Obj(0) || cb == Value::Int(0) {
+            None
+        } else {
+            Some(cb)
+        }
+    }
+
+    /// Materialise a `Message` for a queued `sendEmptyMessage`
+    /// (fork milestone 20): a fresh instance with its `what`
+    /// field set, exactly what `Handler.obtainMessage(what)`
+    /// would hand the delivery path.
+    pub fn new_empty_message(&mut self, what: i32) -> Value {
+        let msg = self
+            .host
+            .alloc_instance("Landroid/os/Message;".to_string());
+        if let Some(idx) = self.field_index_of("Landroid/os/Message;", "what") {
+            self.host.set_field(msg, idx, Value::Int(what));
+        }
+        msg
     }
 
     /// Call a framework callback the host drives (fork milestone

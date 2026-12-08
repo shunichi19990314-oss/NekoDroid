@@ -1,0 +1,12 @@
+# The interpreter recurses deeply (DEX dispatch nested through
+# run_batch for callbacks: Dagger/AppCompat/FragmentManager
+# chains during a third-party launch), and the wasm32 default
+# 1 MiB stack is too small for that — 8 MiB matches the
+# native thread stack; the wasm linear memory grows to
+# accommodate it. (Added in milestone 20 while diagnosing
+# uhabits' wasm launch trap; the trap itself turned out to
+# be the `SystemTime::now()` panic — see `now_millis` in
+# hle_calendar.rs — but the deeper stack is still the
+# right headroom for these call chains.)
+[target.wasm32-unknown-unknown]
+rustflags = ["-C", "link-arg=-z", "-C", "link-arg=stack-size=8388608"]

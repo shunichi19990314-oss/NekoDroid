@@ -6,7 +6,8 @@
   "scripts": {
     "dev": "vite",
     "build:wasm": "wasm-pack build --target web",
-    "build": "npm run build:wasm && tsc && vite build",
+    "build:apks": "node scripts/copy-apks.mjs",
+    "build": "npm run build:wasm && tsc && npm run build:apks && vite build",
     "preview": "vite preview",
     "test": "cargo test --lib"
   },

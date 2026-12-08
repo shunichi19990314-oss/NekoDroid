@@ -963,9 +963,15 @@ reflection/stream gaps a database-backed Kotlin app forced
   chain v9→25 replays in-app, the habit list renders its
   DB-driven empty state behind the intro. Pinned by
   `thirdparty_uhabits_apk_runs_on_sqlite`.
+- [x] **uhabits add-habit flow** (milestone 20): FragmentManager
+  pending transactions execute at batch boundaries (add/
+  replace/remove/show/hide/detach/attach, back stack,
+  `commit`/`commitNow`), `DialogFragment.show` materialises
+  the dialog, and the measurable editor saves through an
+  `AsyncTask` into the real SQLite store. Pinned by the
+  extended `thirdparty_uhabits_apk_runs_on_sqlite`.
 - [ ] **Walls hit, honestly**: native `.so` libraries
-  (architectural); FragmentManager pending transactions
-  never execute (DialogFragment dialogs — uhabits'
-  add-habit chooser); implicit intents / SAF; Room;
+  (architectural); implicit intents / SAF; Room;
   canvas/WebView engines; service fidelity; preference
-  dialogs. Ranked list in MILESTONE.md.
+  dialogs; the habit list's post-save refresh does not
+  re-render the new row yet. Ranked list in MILESTONE.md.
