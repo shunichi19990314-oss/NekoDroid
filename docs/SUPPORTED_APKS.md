@@ -2,7 +2,37 @@
 
 NekoDroid's browser APK path is a constrained HLE Dalvik runner. It is not full Android.
 
-## Supported now (Milestone 10)
+## Supported now (Milestone 11)
+
+| APK | Notes |
+|-----|-------|
+| `testdata/real-data.apk` | **A sixth real APK built with the Android SDK toolchain** (sources in `examples/real-data/`; javac at `-source 8`, stated in its README). A word counter whose screen is built entirely from core-library calls: `ArrayList` seeded with duplicates and walked with the enhanced-for iterator pattern, `HashMap<String, Integer>` counting with autoboxed `Integer`s, `new ArrayList<>(counts.keySet())`, `Collections.sort`, and a `String.format("%s:%d", …)` summary. The button `trim()`s an EditText, runs `Integer.parseInt` and doubles the value; bad input is caught by the app's own `catch (NumberFormatException)` and shown as a Toast. Launch renders `ant:3 bee:2 cat:1` / `Double it`; type `21`, click → `21 x2 = 42`; type `abc`, click → Toast `Not a number: abc`, summary unchanged. Verified by the Rust test `real_data_apk_counts_words_and_doubles_numbers` |
+
+Milestone 11 adds the **core Java library** the earlier milestones
+stubbed out: `java.util.ArrayList` / `HashMap` / `HashSet` as real
+objects with live `keySet`/`values`/`entrySet` views and
+`Iterator`s (catchable `NoSuchElementException` on exhaustion);
+all eight boxed wrappers with real `valueOf`/`parse*` (catchable
+`NumberFormatException`), `equals`/`hashCode`/`compareTo` and
+Java-shaped `Double.toString` (`1.0`, `1.0E7`); `java.lang.Math`
+(abs/max/min with Java NaN rules, floor/ceil/round/sqrt/pow, and a
+deterministic `random()`); a broad `String` surface (trim,
+contains, indexOf, compareTo, replace, `format`, `join`, `split`);
+and `Collections.sort`/`reverse`. Honest limits: element
+equality is identity + String content + boxed value — an app
+class's own DEX `equals()` override is *not* consulted (HLE
+cannot run DEX synchronously); `split`/`replaceAll` run on a
+documented regex-lite subset (literals, single chars, character
+classes, `\d \w \s`, `.`, `+`/`*`) with literal fallback for
+richer patterns; the `Comparator` overloads of
+`Collections.sort` still fall through to the stub; `HashMap`
+iteration is insertion-ordered. Building this APK also exposed
+and fixed a latent **23x decode bug**: `aget`/`aput` were decoded
+as three code units instead of the real two-unit packed form —
+the hand-built fixtures matched the wrong form, so only real d8
+output caught it.
+
+## Supported before (Milestone 10)
 
 | APK | Notes |
 |-----|--------|

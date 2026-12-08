@@ -882,13 +882,19 @@ mod tests {
         assert_eq!((insn.a, insn.b as i32), (4, 86));
         assert_eq!(insn.size, 3);
 
-        // aget-wide / aput-object (23x)
-        let insn = decode::decode(&[0x0845, 10, 5], 0).unwrap();
+        // aget-wide / aput-object (23x): two code units, the
+        // second packing array (low byte) and index (high byte) —
+        // the form real d8 emits (milestone 11 corrected this test;
+        // it previously asserted a three-unit layout no real DEX
+        // uses, which the hand-built fixtures also matched).
+        let insn = decode::decode(&[0x0845, 0x050a], 0).unwrap();
         assert_eq!(insn.op, opcodes::AGET_WIDE);
         assert_eq!((insn.a, insn.b, insn.c), (8, 10, 5));
-        let insn = decode::decode(&[0x0c4d, 11, 5], 0).unwrap();
+        assert_eq!(insn.size, 2);
+        let insn = decode::decode(&[0x0c4d, 0x050b], 0).unwrap();
         assert_eq!(insn.op, opcodes::APUT_OBJECT);
         assert_eq!((insn.a, insn.b, insn.c), (12, 11, 5));
+        assert_eq!(insn.size, 2);
     }
 
     #[test]
@@ -1469,6 +1475,87 @@ mod tests {
             logs.contains("lifecycle: com.nekodroid.realflow.MainActivity.onActivityResult"),
             "logs were: {logs}"
         );
+    }
+
+    #[test]
+    fn real_data_apk_counts_words_and_doubles_numbers() {
+        // Milestone 11: a sixth real-toolchain APK
+        // (examples/real-data/) whose single screen is built
+        // entirely from core-library calls — ArrayList seeding,
+        // HashMap counting with autoboxed Integers, an ArrayList
+        // copy-constructed from keySet, Collections.sort,
+        // String.format — and whose button runs Integer.parseInt
+        // under a real try/catch (NumberFormatException) that ends
+        // in a Toast.
+        let bytes = std::fs::read("testdata/real-data.apk")
+            .expect("testdata/real-data.apk (rebuild: examples/real-data/build.sh)");
+        let mut rt = AppRuntime::load(&bytes).expect("load real data apk");
+        assert_eq!(rt.apk.package_name, "com.nekodroid.realdata");
+        assert_eq!(
+            rt.apk.launcher_activity.as_deref(),
+            Some("Lcom/nekodroid/realdata/MainActivity;")
+        );
+
+        let res = rt.apk.resources.as_ref().expect("resources.arsc parsed");
+        let summary_id = res.id_of("id", "summary").expect("R.id.summary") as i32;
+        let input_id = res.id_of("id", "number_input").expect("R.id.number_input") as i32;
+        let button_id = res
+            .id_of("id", "double_button")
+            .expect("R.id.double_button") as i32;
+
+        // 1. Launch: the summary is the sorted word-count table —
+        //    ant appears 3 times, bee 2, cat 1.
+        rt.launch().expect("launch");
+        let _ = rt.run_batch(100_000).expect("run");
+        assert_eq!(
+            rt.vm.halt_reason,
+            None,
+            "onCreate returns normally; logs: {}",
+            rt.logs_text()
+        );
+        assert_eq!(
+            rt.view_text(summary_id).as_deref(),
+            Some("ant:3 bee:2 cat:1"),
+            "logs were: {}",
+            rt.logs_text()
+        );
+        assert_eq!(
+            rt.vm.host.content_view_text().as_deref(),
+            Some("ant:3 bee:2 cat:1\nDouble it")
+        );
+        assert_eq!(rt.last_toast(), None);
+
+        // 2. Type a number and tap: parseInt succeeds, the summary
+        //    is replaced by the formatted doubling result.
+        assert!(rt.set_view_text(input_id, "21"), "type into EditText");
+        assert!(rt.click(button_id), "button click; logs: {}", rt.logs_text());
+        assert_eq!(rt.vm.halt_reason, None, "logs: {}", rt.logs_text());
+        assert_eq!(
+            rt.view_text(summary_id).as_deref(),
+            Some("21 x2 = 42"),
+            "logs were: {}",
+            rt.logs_text()
+        );
+        assert_eq!(rt.last_toast(), None);
+
+        // 3. Type a non-number and tap: parseInt throws, the app's
+        //    own catch shows the Toast, and the summary is left
+        //    untouched (the VM did not halt).
+        assert!(rt.set_view_text(input_id, "abc"), "type letters");
+        assert!(rt.click(button_id), "button click; logs: {}", rt.logs_text());
+        assert_eq!(
+            rt.vm.halt_reason, None,
+            "the NumberFormatException must be caught by the app; logs: {}",
+            rt.logs_text()
+        );
+        assert_eq!(rt.last_toast(), Some("Not a number: abc"));
+        assert_eq!(
+            rt.view_text(summary_id).as_deref(),
+            Some("21 x2 = 42"),
+            "summary survives the failed parse"
+        );
+        let logs = rt.logs_text();
+        assert!(logs.contains("toast: Not a number: abc"), "logs were: {logs}");
     }
 
     #[test]

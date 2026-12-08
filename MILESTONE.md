@@ -689,3 +689,120 @@ passes.
   `CLEAR_TOP`) if a real app needs the fidelity.
 - Layout geometry/hints if a visual renderer ever replaces the
   text one.
+
+## Milestone 11 — core Java library: collections, wrappers, Math, String breadth
+
+Milestones 1–10 built the machine (opcodes, dispatch, navigation);
+this one builds the library ordinary app code actually spends its
+time in. Before it, every `ArrayList.add`, `Integer.parseInt` and
+`String.format` fell through to stub-success and silently returned
+0/null — a hello-world with a counter was already beyond the
+runner.
+
+- **Collections as real HLE objects** (`HleObject::ArrayList` /
+  `HashMap` / `HashSet`), storing VM `Value`s so app-defined
+  objects live in them unchanged. ArrayList: the full everyday
+  surface (add/get/set/remove in both forms, addAll, contains,
+  indexOf/lastIndexOf, size/isEmpty/clear, toArray, clone, the
+  `(Collection)` copy constructor) with catchable
+  `IndexOutOfBoundsException` on bad indexes. HashMap:
+  insertion-ordered pairs (real HashMap order is unspecified;
+  deterministic order is the LinkedHashMap shape), put/get/
+  getOrDefault/putIfAbsent/containsKey/containsValue/remove/
+  replace/putAll, and **live views** — `keySet` / `values` /
+  `entrySet` delegate to the map, and entry-set iteration yields
+  live `Map.Entry` handles whose `setValue` writes through.
+  HashSet with content-based dedup. Dispatch is by receiver
+  object, gated on collection reference classes, so calls through
+  `List` / `Map` / `Collection` references (what javac emits)
+  work, and app objects are never intercepted.
+- **Iterators** over all of them: `hasNext` / `next` / `remove`
+  against the live backing store; exhaustion raises a catchable
+  `NoSuchElementException`, `remove` before `next` an
+  `IllegalStateException`. The enhanced-for pattern javac emits
+  is exactly this.
+- **Equality, honestly**: strings compare by content, boxed
+  values by wrapper class + value (`Integer(5)` ≠ `Long(5)`,
+  `Double` by bits so NaN equals NaN and 0.0 ≠ -0.0), everything
+  else by identity; collection `equals`/`hashCode` implement the
+  real AbstractList/Map/Set contracts. **Limit**: an app class's
+  DEX `equals()`/`compareTo()` override is not consulted — HLE
+  methods cannot run DEX code synchronously — so app-defined
+  element types match by identity. Documented in code and here.
+- **Boxed primitives**: all eight wrappers as real objects
+  (constructors, `valueOf`, `Number` accessors, `equals`,
+  `hashCode`, `compareTo`, radix `toString` forms). The
+  `parse*` statics implement the real grammars and raise
+  catchable `NumberFormatException`s. `Double.toString` /
+  `Float.toString` now produce Java notation (`1.0`, `1.0E7`,
+  `5.0E-4`) — and `String.valueOf`, builder `append` and
+  `println` for float/double use it too (they previously printed
+  Rust's shape, e.g. `1` for 1.0).
+- **`java.lang.Math`**: abs/max/min for all four types with
+  Java's NaN-propagation and ±0 rules (Rust's `f64::max` differs
+  on both), floor/ceil/rint, `round` by the floor(a+0.5) rule,
+  sqrt, pow, toIntExact. `random()` is a deterministic splitmix64
+  sequence — valid [0, 1) doubles, reproducible in tests;
+  documented as such.
+- **`String` breadth**: trim/strip family, contains, startsWith/
+  endsWith, indexOf/lastIndexOf (char + String, UTF-16 units),
+  compareTo/compareToIgnoreCase, case conversion, replace (both
+  forms), repeat, toCharArray, `join` (varargs + Iterable), and
+  `format` — the printf engine supports `%s %d %f %e %g %x %o %c
+  %b %h %% %n`, argument indexes, the `<` flag, `- 0 + space ,`
+  flags, width and precision, raising `IllegalFormatException`
+  for the rest (`%a`, `%t*`, missing args). `java.util.Formatter`
+  accumulates on the same engine. `split` / `replaceAll` /
+  `replaceFirst` run on a documented **regex-lite** subset
+  (literals, single chars, classes with `\d \w \s`, `.`, `+`/`*`
+  quantifiers); richer patterns fall back to literal matching,
+  never a silent partial match.
+- **`java.util.Collections`**: natural-order `sort(List)` and
+  `reverse`. The `Comparator` overloads still fall through to
+  the stub (they need DEX dispatch).
+- **Bug found and fixed — the 23x decode**: `aget`/`aput` were
+  decoded as *three* code units with the array and index
+  registers in separate units. The real 23x format is two units
+  with both registers packed into the second. The hand-built
+  fixtures (and one decode test) encoded the wrong form, so the
+  bug survived ten milestones of green tests; the first real
+  `aput-object` in d8 output (real-data's varargs array) exposed
+  it as a `bad reg v1798`. Decoder, fixtures and test now use
+  the true format — the same latent-bug family as milestone 3's
+  field renumbering and milestone 4's `CMP_LONG`.
+- **The sixth real APK** (`examples/real-data/` →
+  `testdata/real-data.apk`, 12,780 bytes; javac `-source 8`): a
+  word counter whose screen is built entirely from the new
+  surface — ArrayList seeding with duplicates, HashMap counting
+  with autoboxed Integers, `new ArrayList<>(counts.keySet())`,
+  `Collections.sort`, `String.format` summary — plus a button
+  that `trim()`s an EditText, `Integer.parseInt`s it and
+  doubles it, catching `NumberFormatException` into a Toast.
+  The test `real_data_apk_counts_words_and_doubles_numbers`
+  asserts: launch → summary `ant:3 bee:2 cat:1`, content
+  `ant:3 bee:2 cat:1\nDouble it`; type `21`, click → summary
+  `21 x2 = 42`, no toast; type `abc`, click → toast
+  `Not a number: abc`, summary unchanged, no halt. Six new HLE
+  unit tests cover the collections, iterators, views, boxed
+  parsing/equality, Math, split/format/join and Formatter. The
+  five existing real-APK tests pass unchanged.
+
+Tests: `cargo test --lib` **222 → 229 passing**; `npm run build`
+passes (one overlapping background rerun failed inside
+wasm-pack's metadata step while the first build was still
+finishing; the clean rerun passes — noted for honesty).
+
+### Next (milestone 12 candidates)
+
+- `ListView` + `ArrayAdapter` with item-click delivery, and
+  `AlertDialog` — the next framework layer list-shaped apps hit.
+- Array component-type tracking for `instance-of`/`check-cast`.
+- `java.util.LinkedList` / `TreeMap` / `TreeSet`,
+  `StringBuilder` insert/delete/reverse, if a real APK demands
+  them.
+- `invoke-polymorphic` and `const-method-handle`/
+  `const-method-type` execution, if a real APK ever demands
+  them here.
+- Implicit-intent resolution, launch modes, `onStart`/`onStop`/
+  `onDestroy`, disk-persisted SharedPreferences, layout
+  geometry — unchanged from the milestone-10 list.

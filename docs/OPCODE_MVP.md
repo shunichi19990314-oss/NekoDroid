@@ -224,14 +224,150 @@ navigation, SharedPreferences):
   type `Neko`, Done → title `Hello, Neko`, toast `Saved: Neko`,
   life log `…result;resume;`.
 
-Still missing (milestone 11 candidates): array component-type
-tracking for `instance-of`/`check-cast`, `invoke-polymorphic`,
-`const-method-handle`/`const-method-type` execution, layout
-geometry (the inflater is text-only: no measurement, no
-`layout_weight`, hints not rendered), implicit-intent resolution,
-launch modes (`singleTop`, `CLEAR_TOP`), `onStart`/`onStop`/
-`onDestroy`, persistent (disk-backed) SharedPreferences, and the
-broader framework surface real apps touch (dialogs,
-`getSystemService`, menus, `ListView` adapters, …).
+## Milestone 11 — core Java library: collections, wrappers, Math, String breadth
+
+Not opcode work but the library surface ordinary DEX code calls
+constantly; previously all of it fell through to stub-success
+(silently returning 0/null).
+
+- [x] **`java.util.ArrayList`**: real element storage (VM
+  `Value`s, so app objects live in lists). `<init>` in the `()`,
+  `(int)` and `(Collection)` forms; `add` (both forms), `addAll`
+  (both forms), `get`, `set`, `remove` (index and Object forms),
+  `clear`, `size`, `isEmpty`, `contains`, `indexOf`,
+  `lastIndexOf`, `iterator`, `listIterator` (returns the plain
+  iterator), `toArray` (both forms), `clone`,
+  `ensureCapacity`/`trimToSize` (no-ops). Out-of-range access
+  raises a catchable `IndexOutOfBoundsException`. Dispatch works
+  through `List` / `Collection` / `Iterable` references, which is
+  what javac emits for interface-typed variables.
+- [x] **`java.util.HashMap`**: insertion-ordered pair storage
+  (real `HashMap` order is unspecified; this is the
+  `LinkedHashMap` shape and keeps iteration deterministic).
+  `put`, `get`, `getOrDefault`, `putIfAbsent`, `containsKey`,
+  `containsValue`, `remove` (both forms), `replace`, `putAll`,
+  `clear`, `size`, `isEmpty`, `clone`, and the live views:
+  `keySet` / `values` / `entrySet` answer `size` / `isEmpty` /
+  `contains` / `iterator` / `toArray` / `clear` / `remove` by
+  delegating to the map, and entry-set iteration yields live
+  `Map.Entry` handles (`getKey` / `getValue` / `setValue` write
+  through). `<init>` in the `()`, `(int)`, `(int, float)` and
+  `(Map)` forms.
+- [x] **`java.util.HashSet`**: `add` (false on duplicate),
+  `contains`, `remove`, `clear`, `size`, `isEmpty`, `iterator`,
+  `toArray`, `clone`; `<init>` in the `()`, `(int)`, `(int, float)`
+  and `(Collection)` forms.
+- [x] **`java.util.Iterator`** over all of the above: `hasNext`,
+  `next` (exhaustion raises a catchable
+  `NoSuchElementException`), `remove` (deletes the last returned
+  element; before any `next` it raises `IllegalStateException`).
+  Iteration observes the live backing store; no
+  concurrent-modification check is modelled.
+- [x] **Element equality** (`HleHost::values_equal`): identity,
+  plus `String` content equality, plus boxed equality by wrapper
+  class *and* value (`Integer(5)` ≠ `Long(5)`; `Double`/`Float`
+  by bit pattern, so `NaN` equals `NaN` and `0.0` ≠ `-0.0`).
+  Collection `equals`/`hashCode` implement the real
+  `AbstractList` / `AbstractMap` / `AbstractSet` contracts.
+  **Documented limit**: an app class's DEX `equals()` /
+  `compareTo()` overrides are *not* consulted (HLE cannot run DEX
+  synchronously); app-defined element types match by identity.
+- [x] **Boxed primitives**: `Integer`, `Long`, `Double`, `Float`,
+  `Boolean`, `Character`, `Byte`, `Short` as real objects —
+  constructors, `valueOf` (primitive and String forms), the
+  `Number` accessors (`intValue` … `doubleValue`, `byteValue`,
+  `shortValue`, `charValue`, `booleanValue`), `equals`,
+  `hashCode` (real wrapper hashes), `compareTo` (including
+  `Double.compare`'s NaN/±0 rules), instance and static
+  `toString` (with radix forms and `toHexString` /
+  `toOctalString` / `toBinaryString`). `Double.toString` /
+  `Float.toString` produce the Java notation (`1.0`, `1.0E7`,
+  `5.0E-4`), and `String.valueOf(float/double)` /
+  `StringBuilder.append(float/double)` / `println(float/double)`
+  now use it too.
+- [x] **Parsing**: `Integer.parseInt`, `Long.parseLong`,
+  `Double.parseDouble`, `Float.parseFloat`, `Boolean.parseBoolean`,
+  `Byte.parseByte`, `Short.parseShort` (radix forms included)
+  with real grammars and catchable `NumberFormatException`
+  (`For input string: "…"`). `Double.parseDouble` trims and
+  accepts `NaN` / `Infinity` / a trailing `f`/`d` suffix;
+  hexadecimal float literals are rejected (documented).
+- [x] **`java.lang.Math`**: `abs` / `max` / `min` (all four types,
+  with Java's NaN-propagation and ±0 rules, not Rust's), `floor`,
+  `ceil`, `rint`, `round` (Java's floor(a+0.5) rule), `sqrt`,
+  `pow`, `toIntExact`, and `random()` — a deterministic splitmix64
+  sequence (valid [0, 1) doubles, reproducible across runs;
+  documented, since a browser HLE has no entropy contract to
+  honour here).
+- [x] **`String` breadth**: `trim`, `strip` / `stripLeading` /
+  `stripTrailing`, `isBlank`, `contains`, `startsWith` (both
+  forms), `endsWith`, `indexOf` / `lastIndexOf` (char and String
+  forms, with fromIndex), `compareTo` / `compareToIgnoreCase`
+  (UTF-16 unit order), `toLowerCase` / `toUpperCase`,
+  `replace` (char and CharSequence forms), `repeat`, `intern`,
+  `toCharArray`, `subSequence`, plus the statics `format` and
+  `join` (varargs and `Iterable` forms). Case mapping uses Rust's
+  Unicode mapping (Java's is locale-sensitive; the ROOT-locale
+  result agrees except for special-casing like Turkish i —
+  documented).
+- [x] **`String.format` / `java.util.Formatter`**: conversions
+  `%s %d %f %e %g %x %o %c %b %h %% %n`, argument indexes
+  (`%2$s`), the `<` reuse flag, `- 0 + space ,` flags, width and
+  precision; unsupported conversions (`%a`, `%t*`) and missing
+  arguments raise `IllegalFormatException`. `%f` rounds through
+  Rust's formatter (round-half-even on the exact binary value;
+  Java rounds half-up on the decimal digits — they can differ in
+  the last printed digit for exact halfway cases; documented).
+  `Formatter` materialises the `()` and `(Locale)` constructors
+  and accumulates `format(...)` output for `toString()`.
+- [x] **`String.split` / `replaceAll` / `replaceFirst`** over a
+  documented **regex-lite** subset: literal strings, single
+  characters, character classes with ranges and the `\d \w \s`
+  families (and negations), `.`, each optionally quantified with
+  `+` / `*` (`*` is clamped to consume at least one char; `?`
+  counts as exactly-one). Anything richer (groups, alternation,
+  backreferences) falls back to matching the pattern *literally*
+  — never a silent partial match. Split honours the Java limit
+  rules (limit 0 drops trailing empties). Replacements are
+  literal (no group references; `\\` and `\$` unescape).
+- [x] **`java.util.Collections` statics**: `sort(List)` with
+  natural ordering (strings lexicographic, boxed by `compareTo`,
+  numbers numeric, other objects by identity) and `reverse`.
+  The `Comparator` overloads are not handled (they need DEX
+  dispatch) and fall through to the stub.
+- [x] **Bug fix — 23x decode**: the `aget`/`aput` family was
+  decoded as three code units (array and index in separate
+  units, size 3). The real format 23x is two units with both
+  registers packed in the second (`BB` low, `CC` high). The
+  hand-built fixtures (and one decode test) matched the wrong
+  form, so only real d8 output — `aput-object` in
+  `real-data`'s varargs array — exposed it. Decoder, fixtures
+  and the decode test now all use the true format. Same family
+  of latent upstream bug as the milestone-3 field renumbering
+  and the milestone-4 `CMP_LONG` correction.
+- [x] **Sixth real-toolchain proof**: `testdata/real-data.apk`
+  (sources in `examples/real-data/`, javac at `-source 8`). A
+  word counter: `onCreate` seeds an `ArrayList` with duplicates,
+  counts into a `HashMap` with autoboxed `Integer`s, builds
+  `new ArrayList<>(counts.keySet())`, `Collections.sort`s it and
+  renders `String.format("%s:%d", …)` pieces into the summary —
+  `ant:3 bee:2 cat:1`. The button `trim()`s the EditText,
+  `Integer.parseInt`s it and doubles it; bad input is caught by
+  the app's own `catch (NumberFormatException)` and shown as a
+  Toast. The Rust test `real_data_apk_counts_words_and_doubles_numbers`
+  asserts: launch → summary `ant:3 bee:2 cat:1`, content
+  `ant:3 bee:2 cat:1\nDouble it`; type `21`, click → summary
+  `21 x2 = 42`, no toast; type `abc`, click → toast
+  `Not a number: abc`, summary unchanged, no halt.
+
+Still missing (milestone 12 candidates): `ListView` +
+`ArrayAdapter` with item-click delivery, `AlertDialog`, array
+component-type tracking for `instance-of`/`check-cast`,
+`invoke-polymorphic`, `const-method-handle`/`const-method-type`
+execution, `java.util.LinkedList` / `TreeMap` / `TreeSet`,
+`StringBuilder` insert/delete/reverse, layout geometry (the
+inflater is text-only), implicit-intent resolution, launch modes
+(`singleTop`, `CLEAR_TOP`), `onStart`/`onStop`/`onDestroy`,
+persistent (disk-backed) SharedPreferences.
 
 Unimplemented opcodes log op+pc and halt the VM cleanly.

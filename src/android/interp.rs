@@ -2519,7 +2519,36 @@ fn builtin_parent(class: &str) -> Option<&'static str> {
         "Ljava/lang/NumberFormatException;" => "Ljava/lang/IllegalArgumentException;",
         "Ljava/lang/IllegalStateException;" => "Ljava/lang/RuntimeException;",
         "Ljava/lang/UnsupportedOperationException;" => "Ljava/lang/RuntimeException;",
+        "Ljava/util/NoSuchElementException;" => "Ljava/lang/RuntimeException;",
+        "Ljava/util/InputMismatchException;" => "Ljava/util/NoSuchElementException;",
+        "Ljava/util/IllegalFormatException;" => "Ljava/lang/IllegalArgumentException;",
         "Ljava/io/IOException;" => "Ljava/lang/Exception;",
+        // Core library chain (milestone 11): wrappers, collections.
+        "Ljava/lang/Number;" => "Ljava/lang/Object;",
+        "Ljava/lang/Integer;" => "Ljava/lang/Number;",
+        "Ljava/lang/Long;" => "Ljava/lang/Number;",
+        "Ljava/lang/Double;" => "Ljava/lang/Number;",
+        "Ljava/lang/Float;" => "Ljava/lang/Number;",
+        "Ljava/lang/Byte;" => "Ljava/lang/Number;",
+        "Ljava/lang/Short;" => "Ljava/lang/Number;",
+        "Ljava/lang/Boolean;" => "Ljava/lang/Object;",
+        "Ljava/lang/Character;" => "Ljava/lang/Object;",
+        "Ljava/util/AbstractCollection;" => "Ljava/lang/Object;",
+        "Ljava/util/AbstractList;" => "Ljava/util/AbstractCollection;",
+        "Ljava/util/AbstractSet;" => "Ljava/util/AbstractCollection;",
+        "Ljava/util/ArrayList;" => "Ljava/util/AbstractList;",
+        "Ljava/util/HashSet;" => "Ljava/util/AbstractSet;",
+        "Ljava/util/AbstractMap;" => "Ljava/lang/Object;",
+        "Ljava/util/HashMap;" => "Ljava/util/AbstractMap;",
+        "Ljava/util/HashMap$KeySet;" => "Ljava/util/AbstractSet;",
+        "Ljava/util/HashMap$Values;" => "Ljava/util/AbstractCollection;",
+        "Ljava/util/HashMap$EntrySet;" => "Ljava/util/AbstractSet;",
+        "Ljava/util/HashMap$Node;" => "Ljava/lang/Object;",
+        "Ljava/util/ArrayList$Itr;" => "Ljava/lang/Object;",
+        "Ljava/util/HashMap$KeyIterator;" => "Ljava/lang/Object;",
+        "Ljava/util/HashMap$ValueIterator;" => "Ljava/lang/Object;",
+        "Ljava/util/HashMap$EntryIterator;" => "Ljava/lang/Object;",
+        "Ljava/util/Formatter;" => "Ljava/lang/Object;",
         "Ljava/lang/String;" => "Ljava/lang/Object;",
         "Ljava/lang/StringBuilder;" => "Ljava/lang/Object;",
         "Ljava/lang/StringBuffer;" => "Ljava/lang/Object;",
@@ -2553,6 +2582,54 @@ fn builtin_interfaces(class: &str) -> &'static [&'static str] {
         "Ljava/lang/StringBuilder;" | "Ljava/lang/StringBuffer;" => {
             &["Ljava/lang/CharSequence;", "Ljava/io/Serializable;"]
         }
+        "Ljava/lang/Integer;"
+        | "Ljava/lang/Long;"
+        | "Ljava/lang/Double;"
+        | "Ljava/lang/Float;"
+        | "Ljava/lang/Byte;"
+        | "Ljava/lang/Short;" => {
+            &["Ljava/lang/Comparable;", "Ljava/io/Serializable;"]
+        }
+        "Ljava/lang/Boolean;" | "Ljava/lang/Character;" => {
+            &["Ljava/lang/Comparable;", "Ljava/io/Serializable;"]
+        }
+        "Ljava/util/ArrayList;" => &[
+            "Ljava/util/List;",
+            "Ljava/util/RandomAccess;",
+            "Ljava/lang/Cloneable;",
+            "Ljava/io/Serializable;",
+        ],
+        "Ljava/util/HashMap;" => &[
+            "Ljava/util/Map;",
+            "Ljava/lang/Cloneable;",
+            "Ljava/io/Serializable;",
+        ],
+        "Ljava/util/HashSet;" => &[
+            "Ljava/util/Set;",
+            "Ljava/lang/Cloneable;",
+            "Ljava/io/Serializable;",
+        ],
+        "Ljava/util/HashMap$KeySet;" | "Ljava/util/HashMap$EntrySet;" => {
+            &["Ljava/util/Set;", "Ljava/io/Serializable;"]
+        }
+        "Ljava/util/HashMap$Values;" => {
+            &["Ljava/util/Collection;", "Ljava/io/Serializable;"]
+        }
+        "Ljava/util/HashMap$Node;" => &["Ljava/util/Map$Entry;"],
+        "Ljava/util/ArrayList$Itr;" => &["Ljava/util/ListIterator;"],
+        "Ljava/util/HashMap$KeyIterator;"
+        | "Ljava/util/HashMap$ValueIterator;"
+        | "Ljava/util/HashMap$EntryIterator;" => &["Ljava/util/Iterator;"],
+        // The collection interfaces' own superinterfaces, so
+        // `instanceof Collection` resolves through List/Set.
+        "Ljava/util/List;" => &["Ljava/util/Collection;"],
+        "Ljava/util/Set;" => &["Ljava/util/Collection;"],
+        "Ljava/util/Collection;" => &["Ljava/util/Iterable;"],
+        "Ljava/util/ListIterator;" => &["Ljava/util/Iterator;"],
+        "Ljava/util/AbstractList;" => &["Ljava/util/List;"],
+        "Ljava/util/AbstractCollection;" => &["Ljava/util/Collection;"],
+        "Ljava/util/AbstractSet;" => &["Ljava/util/Set;"],
+        "Ljava/util/AbstractMap;" => &["Ljava/util/Map;"],
         _ => &[],
     }
 }
@@ -2567,6 +2644,15 @@ fn builtin_is_interface(class: &str) -> bool {
             | "Ljava/lang/Comparable;"
             | "Ljava/lang/Cloneable;"
             | "Landroid/view/View$OnClickListener;"
+            | "Ljava/util/List;"
+            | "Ljava/util/Collection;"
+            | "Ljava/util/Set;"
+            | "Ljava/util/Map;"
+            | "Ljava/util/Map$Entry;"
+            | "Ljava/util/Iterator;"
+            | "Ljava/util/ListIterator;"
+            | "Ljava/util/Iterable;"
+            | "Ljava/util/RandomAccess;"
     )
 }
 

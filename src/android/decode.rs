@@ -201,11 +201,18 @@ pub fn decode(insns: &[u16], pc: usize) -> Option<Insn> {
         | opcodes::APUT_BYTE
         | opcodes::APUT_CHAR
         | opcodes::APUT_SHORT => {
-            // 23x: AA|op BBBB CCCC — vAA value, vBB array, vCC index
+            // 23x: AA|op BBCC — two code units; the second packs the
+            // array register (low byte) and the index register (high
+            // byte). vAA is the value (aget dest / aput source).
+            // (This decoder previously read three units with BB and
+            // CC in separate units — a form no real DEX uses; the
+            // hand-built fixtures matched it, so only real d8 output
+            // exposed the bug, in milestone 11.)
+            let packed = *insns.get(pc + 1)?;
             insn.a = ((raw0 >> 8) & 0xff) as u32;
-            insn.b = *insns.get(pc + 1)? as u32;
-            insn.c = *insns.get(pc + 2)? as u32;
-            insn.size = 3;
+            insn.b = (packed & 0xff) as u32;
+            insn.c = ((packed >> 8) & 0xff) as u32;
+            insn.size = 2;
         }
         opcodes::FILLED_NEW_ARRAY => {
             // 35c: A|G|op BBBB F|E|D|C — same layout as invoke, but

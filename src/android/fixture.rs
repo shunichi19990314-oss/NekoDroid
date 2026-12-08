@@ -457,7 +457,7 @@ pub fn build_wide_dex() -> Result<Vec<u8>> {
     insns.push(0x0512); // const/4 v5, #0 (i)
     insns.push(0x0612); // const/4 v6, #0 (sum)
     let loop_pc = insns.len();
-    insns.extend([0x0744, 4, 5]); // aget v7, v4, v5
+    insns.extend([0x0744, 0x0504]); // aget v7, v4, v5 (23x: BB|CC packed)
     insns.push(0x76b0); // add-int/2addr v6, v7
     insns.extend([0x05d8, 0x0105]); // add-int/lit8 v5, v5, #1
     insns.push(0x4721); // array-length v7, v4
@@ -470,9 +470,9 @@ pub fn build_wide_dex() -> Result<Vec<u8>> {
     insns.extend([0x0225, t_int_arr as u16, 5]); // filled-new-array/range {v5..v6}, [I
     insns.push(0x040c); // move-result-object v4
     insns.push(0x0512); // const/4 v5, #0
-    insns.extend([0x0644, 4, 5]); // aget v6, v4, v5
+    insns.extend([0x0644, 0x0504]); // aget v6, v4, v5 (23x)
     insns.push(0x1512); // const/4 v5, #1
-    insns.extend([0x0744, 4, 5]); // aget v7, v4, v5
+    insns.extend([0x0744, 0x0504]); // aget v7, v4, v5 (23x: BB|CC packed)
     insns.extend([0x0690, 6, 7]); // add-int v6, v6, v7
     insns.extend([0x1071, m_print_int as u16, 0x0006]); // printInt {v6} -> 7
     // long[] la = {5000000000, 100} via wide fill-array-data; la[1] = 7
@@ -482,11 +482,11 @@ pub fn build_wide_dex() -> Result<Vec<u8>> {
     insns.extend([0x0a26, 0, 0]); // fill-array-data v10, +off (patched below)
     insns.extend([0x0818, 7, 0, 0, 0]); // const-wide v8, #7
     insns.push(0x1512); // const/4 v5, #1
-    insns.extend([0x084c, 10, 5]); // aput-wide v8, v10, v5
+    insns.extend([0x084c, 0x050a]); // aput-wide v8, v10, v5 (23x)
     insns.push(0x0512); // const/4 v5, #0
-    insns.extend([0x0845, 10, 5]); // aget-wide v8, v10, v5
+    insns.extend([0x0845, 0x050a]); // aget-wide v8, v10, v5 (23x)
     insns.push(0x1512); // const/4 v5, #1
-    insns.extend([0x0245, 10, 5]); // aget-wide v2, v10, v5
+    insns.extend([0x0245, 0x050a]); // aget-wide v2, v10, v5 (23x)
     insns.extend([0x089b, 8, 2]); // add-long v8, v8, v2
     insns.extend([0x2071, m_print_long as u16, 0x0098]); // printLong {v8, v9}
     // String[] sa = filled-new-array {"alpha", "beta"}
@@ -495,7 +495,7 @@ pub fn build_wide_dex() -> Result<Vec<u8>> {
     insns.extend([0x2024, t_string_arr as u16, 0x00cb]); // filled-new-array {v11, v12}
     insns.push(0x0b0c); // move-result-object v11
     insns.push(0x1512); // const/4 v5, #1
-    insns.extend([0x0c46, 11, 5]); // aget-object v12, v11, v5
+    insns.extend([0x0c46, 0x050b]); // aget-object v12, v11, v5 (23x)
     insns.extend([0x1071, m_println as u16, 0x000c]); // println {v12} -> beta
     insns.push(0xb521); // array-length v5, v11
     insns.extend([0x1071, m_print_int as u16, 0x0005]); // printInt {v5} -> 2
