@@ -869,6 +869,470 @@ pub fn build_exceptions_dex() -> Result<Vec<u8>> {
     Ok(b.finish())
 }
 
+/// Milestone-5 fixture: a small "ordinary APK" shape.
+///
+/// - `Lcom/nekodroid/app/BaseActivity;` extends `android.app.Activity`
+///   and declares two *virtual* methods: `label()` (only defined here)
+///   and `title()` (overridden by the subclass).
+/// - `Lcom/nekodroid/app/MainActivity;` extends BaseActivity,
+///   overrides `title()` and `onCreate(Bundle)`. onCreate calls
+///   `super.onCreate`, composes `"Activity: " + title() + " / " +
+///   label()` with a StringBuilder, puts it in a TextView, adds the
+///   TextView to a LinearLayout, and calls `setContentView(layout)`.
+///   The expected rendered text is therefore
+///   `Activity: main-title / from-base` — `main-title` proves the
+///   override won, `from-base` proves superclass resolution worked.
+/// - `Lcom/nekodroid/app/Greeter;` is an interface;
+///   `Lcom/nekodroid/app/Dog;` implements it.
+/// - `Lcom/nekodroid/app/CastChecks;.main` prints instance-of results
+///   (Activity 1, BaseActivity 1, TextView 0, CharSequence 1,
+///   Greeter 1, null 0), then a check-cast to TextView inside a try
+///   whose ClassCastException handler prints `cast-caught`, then
+///   `done`.
+pub fn build_activity_dex() -> Result<Vec<u8>> {
+    let mut b = DexBuilder::new();
+    let s_main = b.string("main");
+    let s_init = b.string("<init>");
+    let s_oncreate = b.string("onCreate");
+    let s_label = b.string("label");
+    let s_title = b.string("title");
+    let s_append = b.string("append");
+    let s_tostring = b.string("toString");
+    let s_settext = b.string("setText");
+    let s_addview = b.string("addView");
+    let s_setcontent = b.string("setContentView");
+    let s_println = b.string("println");
+    let s_printint = b.string("printInt");
+    let s_from_base = b.string("from-base");
+    let s_base_title = b.string("base-title");
+    let s_main_title = b.string("main-title");
+    let s_prefix = b.string("Activity: ");
+    let s_sep = b.string(" / ");
+    let s_x = b.string("x");
+    let s_caught = b.string("cast-caught");
+    let s_done = b.string("done");
+    let sh_v = b.string("V");
+    let sh_vl = b.string("VL");
+    let sh_l = b.string("L");
+    let sh_ll = b.string("LL");
+    let sh_vi = b.string("VI");
+    let sh_va = b.string("V[L");
+
+    let t_base = b.type_of("Lcom/nekodroid/app/BaseActivity;");
+    let t_main_act = b.type_of("Lcom/nekodroid/app/MainActivity;");
+    let t_casts = b.type_of("Lcom/nekodroid/app/CastChecks;");
+    let t_greeter = b.type_of("Lcom/nekodroid/app/Greeter;");
+    let t_dog = b.type_of("Lcom/nekodroid/app/Dog;");
+    let t_activity = b.type_of("Landroid/app/Activity;");
+    let t_bundle = b.type_of("Landroid/os/Bundle;");
+    let t_context = b.type_of("Landroid/content/Context;");
+    let t_view = b.type_of("Landroid/view/View;");
+    let t_viewgroup = b.type_of("Landroid/view/ViewGroup;");
+    let t_textview = b.type_of("Landroid/widget/TextView;");
+    let t_linear = b.type_of("Landroid/widget/LinearLayout;");
+    let t_object = b.type_of("Ljava/lang/Object;");
+    let t_string = b.type_of("Ljava/lang/String;");
+    let t_sb = b.type_of("Ljava/lang/StringBuilder;");
+    let t_charseq = b.type_of("Ljava/lang/CharSequence;");
+    let t_cce = b.type_of("Ljava/lang/ClassCastException;");
+    let t_hle = b.type_of("Lnekodroid/Hle;");
+    let t_void = b.type_of("V");
+    let t_int = b.type_of("I");
+    let t_string_arr = b.type_of("[Ljava/lang/String;");
+
+    let p_void = b.proto(sh_v, t_void, &[]);
+    let p_oncreate = b.proto(sh_vl, t_void, &[t_bundle]);
+    let p_str = b.proto(sh_l, t_string, &[]);
+    let p_append = b.proto(sh_ll, t_sb, &[t_string]);
+    let p_ctx_init = b.proto(sh_vl, t_void, &[t_context]);
+    let p_settext = b.proto(sh_vl, t_void, &[t_charseq]);
+    let p_addview = b.proto(sh_vl, t_void, &[t_view]);
+    let p_setcontent = b.proto(sh_vl, t_void, &[t_view]);
+    let p_println = b.proto(sh_vl, t_void, &[t_string]);
+    let p_printint = b.proto(sh_vi, t_void, &[t_int]);
+    let p_main = b.proto(sh_va, t_void, &[t_string_arr]);
+
+    let m_base_init = b.method(t_base, p_void, s_init);
+    let m_base_label = b.method(t_base, p_str, s_label);
+    let m_base_title = b.method(t_base, p_str, s_title);
+    let m_main_init = b.method(t_main_act, p_void, s_init);
+    let m_main_title = b.method(t_main_act, p_str, s_title);
+    let m_main_oncreate = b.method(t_main_act, p_oncreate, s_oncreate);
+    let m_act_oncreate = b.method(t_activity, p_oncreate, s_oncreate);
+    let m_sb_init = b.method(t_sb, p_void, s_init);
+    let m_sb_append = b.method(t_sb, p_append, s_append);
+    let m_sb_tostring = b.method(t_sb, p_str, s_tostring);
+    let m_tv_init = b.method(t_textview, p_ctx_init, s_init);
+    let m_tv_settext = b.method(t_textview, p_settext, s_settext);
+    let m_ll_init = b.method(t_linear, p_ctx_init, s_init);
+    let m_vg_addview = b.method(t_viewgroup, p_addview, s_addview);
+    let m_act_setcontent = b.method(t_activity, p_setcontent, s_setcontent);
+    let m_println = b.method(t_hle, p_println, s_println);
+    let m_printint = b.method(t_hle, p_printint, s_printint);
+    let m_casts_init = b.method(t_casts, p_void, s_init);
+    let m_casts_main = b.method(t_casts, p_main, s_main);
+    let m_dog_init = b.method(t_dog, p_void, s_init);
+
+    let init_code = || CodeBlob {
+        registers_size: 1,
+        ins_size: 1,
+        outs_size: 0,
+        insns: vec![0x000e], // return-void
+    };
+    let label_code = CodeBlob {
+        registers_size: 2,
+        ins_size: 1,
+        outs_size: 0,
+        insns: vec![0x001a, s_from_base as u16, 0x0011],
+    };
+    let base_title_code = CodeBlob {
+        registers_size: 2,
+        ins_size: 1,
+        outs_size: 0,
+        insns: vec![0x001a, s_base_title as u16, 0x0011],
+    };
+    let main_title_code = CodeBlob {
+        registers_size: 2,
+        ins_size: 1,
+        outs_size: 0,
+        insns: vec![0x001a, s_main_title as u16, 0x0011],
+    };
+
+    // MainActivity.onCreate(Bundle): v6 = this, v7 = bundle.
+    // v0 = TextView, v1 = StringBuilder, v2 = string temp, v3 = layout.
+    let oncreate_code = CodeBlob {
+        registers_size: 8,
+        ins_size: 2,
+        outs_size: 2,
+        insns: vec![
+            0x206f, m_act_oncreate as u16, 0x0076, // invoke-super {v6, v7}, Activity.onCreate
+            0x0022, t_textview as u16, // new-instance v0, TextView
+            0x2070, m_tv_init as u16, 0x0060, // invoke-direct {v0, v6}, TextView.<init>(Context)
+            0x0122, t_sb as u16, // new-instance v1, StringBuilder
+            0x1070, m_sb_init as u16, 0x0001, // invoke-direct {v1}, StringBuilder.<init>
+            0x021a, s_prefix as u16, // const-string v2, "Activity: "
+            0x206e, m_sb_append as u16, 0x0021, // invoke-virtual {v1, v2}, append
+            0x010c, // move-result-object v1
+            0x106e, m_main_title as u16, 0x0006, // invoke-virtual {v6}, title()  -> override
+            0x020c, // move-result-object v2
+            0x206e, m_sb_append as u16, 0x0021, // append {v1, v2}
+            0x010c, // move-result-object v1
+            0x021a, s_sep as u16, // const-string v2, " / "
+            0x206e, m_sb_append as u16, 0x0021, // append {v1, v2}
+            0x010c, // move-result-object v1
+            0x106e, m_base_label as u16, 0x0006, // invoke-virtual {v6}, label() -> base class
+            0x020c, // move-result-object v2
+            0x206e, m_sb_append as u16, 0x0021, // append {v1, v2}
+            0x010c, // move-result-object v1
+            0x106e, m_sb_tostring as u16, 0x0001, // invoke-virtual {v1}, toString
+            0x020c, // move-result-object v2
+            0x206e, m_tv_settext as u16, 0x0020, // invoke-virtual {v0, v2}, TextView.setText
+            0x0322, t_linear as u16, // new-instance v3, LinearLayout
+            0x2070, m_ll_init as u16, 0x0063, // invoke-direct {v3, v6}, LinearLayout.<init>(Context)
+            0x206e, m_vg_addview as u16, 0x0003, // invoke-virtual {v3, v0}, ViewGroup.addView
+            0x206e, m_act_setcontent as u16, 0x0036, // invoke-virtual {v6, v3}, Activity.setContentView
+            0x000e, // return-void
+        ],
+    };
+
+    // CastChecks.main(String[]): v6 = args. v0 = MainActivity,
+    // v1 = instance-of result, v2 = scratch ref, v3 = null, v4 = text.
+    let mut cins: Vec<u16> = Vec::new();
+    cins.extend([0x0022, t_main_act as u16]); // new-instance v0, MainActivity
+    cins.extend([0x1070, m_main_init as u16, 0x0000]); // invoke-direct {v0}, <init>
+    for ty in [t_activity, t_base, t_textview] {
+        cins.extend([0x0120, ty as u16]); // instance-of v1, v0, ty
+        cins.extend([0x1071, m_printint as u16, 0x0001]); // printInt {v1}
+    }
+    cins.extend([0x021a, s_x as u16]); // const-string v2, "x"
+    cins.extend([0x2120, t_charseq as u16]); // instance-of v1, v2, CharSequence
+    cins.extend([0x1071, m_printint as u16, 0x0001]); // printInt {v1}
+    cins.extend([0x0222, t_dog as u16]); // new-instance v2, Dog
+    cins.extend([0x1070, m_dog_init as u16, 0x0002]); // invoke-direct {v2}, <init>
+    cins.extend([0x2120, t_greeter as u16]); // instance-of v1, v2, Greeter
+    cins.extend([0x1071, m_printint as u16, 0x0001]); // printInt {v1}
+    cins.extend([0x0312]); // const/4 v3, #0 (null)
+    cins.extend([0x3120, t_activity as u16]); // instance-of v1, v3, Activity
+    cins.extend([0x1071, m_printint as u16, 0x0001]); // printInt {v1}
+    cins.extend([0x001f, t_activity as u16]); // check-cast v0, Activity (ok)
+    let try_start = cins.len() as u32;
+    cins.extend([0x001f, t_textview as u16]); // check-cast v0, TextView (throws)
+    let try_end = cins.len() as u32;
+    let goto_after = cins.len();
+    cins.push(0x28); // goto -> after (patched below)
+    let handler = cins.len() as u32;
+    cins.extend([0x040d]); // move-exception v4
+    cins.extend([0x041a, s_caught as u16]); // const-string v4, "cast-caught"
+    cins.extend([0x1071, m_println as u16, 0x0004]); // println {v4}
+    let after = cins.len();
+    patch_goto(&mut cins, goto_after, after);
+    cins.extend([0x021a, s_x as u16]); // const-string v2, "x"
+    cins.extend([0x021f, t_charseq as u16]); // check-cast v2, CharSequence (ok)
+    cins.extend([0x041a, s_done as u16]); // const-string v4, "done"
+    cins.extend([0x1071, m_println as u16, 0x0004]); // println {v4}
+    cins.push(0x000e); // return-void
+    let casts_main_code = CodeBlob {
+        registers_size: 7,
+        ins_size: 1,
+        outs_size: 2,
+        insns: cins,
+    };
+    b.set_tries(
+        m_casts_main,
+        vec![TryBlob {
+            start_addr: try_start,
+            insn_count: (try_end - try_start) as u16,
+            typed: vec![(t_cce, handler)],
+            catch_all: None,
+        }],
+    );
+
+    b.add_class_full(
+        t_greeter,
+        t_object,
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        0x0601, // public | interface | abstract
+    );
+    b.add_class_full(
+        t_dog,
+        t_object,
+        vec![EncodedMeth {
+            method_idx: m_dog_init,
+            access_flags: 0x10001,
+            code: Some(init_code()),
+        }],
+        Vec::new(),
+        vec![t_greeter],
+        0x0001,
+    );
+    b.add_class_full(
+        t_base,
+        t_activity,
+        vec![EncodedMeth {
+            method_idx: m_base_init,
+            access_flags: 0x10001,
+            code: Some(init_code()),
+        }],
+        vec![
+            EncodedMeth {
+                method_idx: m_base_label,
+                access_flags: 0x0001,
+                code: Some(label_code),
+            },
+            EncodedMeth {
+                method_idx: m_base_title,
+                access_flags: 0x0001,
+                code: Some(base_title_code),
+            },
+        ],
+        Vec::new(),
+        0x0001,
+    );
+    b.add_class_full(
+        t_main_act,
+        t_base,
+        vec![EncodedMeth {
+            method_idx: m_main_init,
+            access_flags: 0x10001,
+            code: Some(init_code()),
+        }],
+        vec![
+            EncodedMeth {
+                method_idx: m_main_title,
+                access_flags: 0x0001,
+                code: Some(main_title_code),
+            },
+            EncodedMeth {
+                method_idx: m_main_oncreate,
+                access_flags: 0x0001,
+                code: Some(oncreate_code),
+            },
+        ],
+        Vec::new(),
+        0x0001,
+    );
+    b.add_class_full(
+        t_casts,
+        t_object,
+        vec![
+            EncodedMeth {
+                method_idx: m_casts_init,
+                access_flags: 0x10001,
+                code: Some(init_code()),
+            },
+            EncodedMeth {
+                method_idx: m_casts_main,
+                access_flags: 0x0009,
+                code: Some(casts_main_code),
+            },
+        ],
+        Vec::new(),
+        Vec::new(),
+        0x0001,
+    );
+
+    Ok(b.finish())
+}
+
+/// APK wrapper for the milestone-5 activity fixture: the manifest is
+/// real binary AXML (see `build_binary_manifest`), like an APK built
+/// with the Android SDK would carry.
+pub fn build_activity_apk() -> Result<Vec<u8>> {
+    let dex = build_activity_dex()?;
+    let manifest = build_binary_manifest();
+    let mut cursor = std::io::Cursor::new(Vec::new());
+    {
+        let mut zip = ZipWriter::new(&mut cursor);
+        let opts = SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        zip.start_file("classes.dex", opts)
+            .map_err(|e| crate::android::error::AndroidError::Runtime(e.to_string()))?;
+        zip.write_all(&dex)
+            .map_err(|e| crate::android::error::AndroidError::Runtime(e.to_string()))?;
+        zip.start_file("AndroidManifest.xml", opts)
+            .map_err(|e| crate::android::error::AndroidError::Runtime(e.to_string()))?;
+        zip.write_all(&manifest)
+            .map_err(|e| crate::android::error::AndroidError::Runtime(e.to_string()))?;
+        zip.finish()
+            .map_err(|e| crate::android::error::AndroidError::Runtime(e.to_string()))?;
+    }
+    Ok(cursor.into_inner())
+}
+
+/// Build a minimal but structurally real binary AXML manifest:
+/// package `com.nekodroid.app`, one activity `.MainActivity` with a
+/// MAIN/LAUNCHER intent-filter. UTF-16 string pool, start/end element
+/// chunks, and an android namespace declaration — the same shape
+/// aapt2 emits (minus the resource map, which readers don't need).
+pub fn build_binary_manifest() -> Vec<u8> {
+    // String pool (indices are positional).
+    let strings: Vec<&str> = vec![
+        "http://schemas.android.com/apk/res/android", // 0
+        "manifest",                                   // 1
+        "package",                                    // 2
+        "com.nekodroid.app",                          // 3
+        "application",                                // 4
+        "activity",                                   // 5
+        "name",                                       // 6
+        ".MainActivity",                              // 7
+        "intent-filter",                              // 8
+        "action",                                     // 9
+        "android.intent.action.MAIN",                 // 10
+        "category",                                   // 11
+        "android.intent.category.LAUNCHER",           // 12
+        "android",                                    // 13
+    ];
+    let mut pool: Vec<u8> = Vec::new();
+    let header_size = 28usize;
+    let strings_start = header_size + strings.len() * 4;
+    let mut offsets: Vec<u32> = Vec::new();
+    let mut data: Vec<u8> = Vec::new();
+    for s in &strings {
+        offsets.push(data.len() as u32);
+        let units: Vec<u16> = s.encode_utf16().collect();
+        data.extend_from_slice(&(units.len() as u16).to_le_bytes());
+        for u in units {
+            data.extend_from_slice(&u.to_le_bytes());
+        }
+        data.extend_from_slice(&0u16.to_le_bytes());
+    }
+    let pool_size = strings_start + data.len();
+    let pool_size = (pool_size + 3) & !3;
+    pool.extend_from_slice(&0x0001u16.to_le_bytes()); // RES_STRING_POOL_TYPE
+    pool.extend_from_slice(&(header_size as u16).to_le_bytes());
+    pool.extend_from_slice(&(pool_size as u32).to_le_bytes());
+    pool.extend_from_slice(&(strings.len() as u32).to_le_bytes());
+    pool.extend_from_slice(&0u32.to_le_bytes()); // styleCount
+    pool.extend_from_slice(&0u32.to_le_bytes()); // flags: UTF-16
+    pool.extend_from_slice(&(strings_start as u32).to_le_bytes());
+    pool.extend_from_slice(&0u32.to_le_bytes()); // stylesStart
+    for o in &offsets {
+        pool.extend_from_slice(&o.to_le_bytes());
+    }
+    pool.extend_from_slice(&data);
+    pool.resize(pool_size, 0);
+
+    const NO_IDX: u32 = 0xffff_ffff;
+    fn start_element(name: u32, attrs: &[(u32, u32, u32)]) -> Vec<u8> {
+        // (ns, name, rawValue) triples; typed value mirrors rawValue
+        // as a TYPE_STRING reference.
+        let size = 36 + attrs.len() * 20;
+        let mut c = Vec::with_capacity(size);
+        c.extend_from_slice(&0x0102u16.to_le_bytes());
+        c.extend_from_slice(&16u16.to_le_bytes()); // headerSize
+        c.extend_from_slice(&(size as u32).to_le_bytes());
+        c.extend_from_slice(&0u32.to_le_bytes()); // lineNumber
+        c.extend_from_slice(&NO_IDX.to_le_bytes()); // comment
+        c.extend_from_slice(&NO_IDX.to_le_bytes()); // ns
+        c.extend_from_slice(&name.to_le_bytes());
+        c.extend_from_slice(&20u16.to_le_bytes()); // attributeStart
+        c.extend_from_slice(&20u16.to_le_bytes()); // attributeSize
+        c.extend_from_slice(&(attrs.len() as u16).to_le_bytes());
+        c.extend_from_slice(&0u16.to_le_bytes()); // idIndex
+        c.extend_from_slice(&0u16.to_le_bytes()); // classIndex
+        c.extend_from_slice(&0u16.to_le_bytes()); // styleIndex
+        for (ns, aname, raw) in attrs {
+            c.extend_from_slice(&ns.to_le_bytes());
+            c.extend_from_slice(&aname.to_le_bytes());
+            c.extend_from_slice(&raw.to_le_bytes());
+            c.extend_from_slice(&8u16.to_le_bytes()); // typed value size
+            c.push(0); // res0
+            c.push(0x03); // TYPE_STRING
+            c.extend_from_slice(&raw.to_le_bytes());
+        }
+        c
+    }
+    fn end_element(name: u32) -> Vec<u8> {
+        let mut c = Vec::with_capacity(24);
+        c.extend_from_slice(&0x0103u16.to_le_bytes());
+        c.extend_from_slice(&16u16.to_le_bytes());
+        c.extend_from_slice(&24u32.to_le_bytes());
+        c.extend_from_slice(&0u32.to_le_bytes());
+        c.extend_from_slice(&NO_IDX.to_le_bytes());
+        c.extend_from_slice(&NO_IDX.to_le_bytes());
+        c.extend_from_slice(&name.to_le_bytes());
+        c
+    }
+    fn namespace(chunk_type: u16, prefix: u32, uri: u32) -> Vec<u8> {
+        let mut c = Vec::with_capacity(24);
+        c.extend_from_slice(&chunk_type.to_le_bytes());
+        c.extend_from_slice(&16u16.to_le_bytes());
+        c.extend_from_slice(&24u32.to_le_bytes());
+        c.extend_from_slice(&0u32.to_le_bytes());
+        c.extend_from_slice(&NO_IDX.to_le_bytes());
+        c.extend_from_slice(&uri.to_le_bytes());
+        c.extend_from_slice(&prefix.to_le_bytes());
+        c
+    }
+
+    let mut body: Vec<u8> = Vec::new();
+    body.extend_from_slice(&pool);
+    body.extend_from_slice(&namespace(0x0100, 13, 0)); // start namespace android
+    body.extend_from_slice(&start_element(1, &[(NO_IDX, 2, 3)])); // <manifest package=...>
+    body.extend_from_slice(&start_element(4, &[])); // <application>
+    body.extend_from_slice(&start_element(5, &[(0, 6, 7)])); // <activity android:name=".MainActivity">
+    body.extend_from_slice(&start_element(8, &[])); // <intent-filter>
+    body.extend_from_slice(&start_element(9, &[(0, 6, 10)])); // <action android:name="...MAIN">
+    body.extend_from_slice(&end_element(9));
+    body.extend_from_slice(&start_element(11, &[(0, 6, 12)])); // <category ...LAUNCHER>
+    body.extend_from_slice(&end_element(11));
+    body.extend_from_slice(&end_element(8));
+    body.extend_from_slice(&end_element(5));
+    body.extend_from_slice(&end_element(4));
+    body.extend_from_slice(&end_element(1));
+    body.extend_from_slice(&namespace(0x0101, 13, 0)); // end namespace
+
+    let total = 8 + body.len();
+    let mut out = Vec::with_capacity(total);
+    out.extend_from_slice(&0x0003u16.to_le_bytes()); // RES_XML_TYPE
+    out.extend_from_slice(&8u16.to_le_bytes());
+    out.extend_from_slice(&(total as u32).to_le_bytes());
+    out.extend_from_slice(&body);
+    out
+}
+
 /// Patch a 10x `goto` placeholder at `at` to jump to `target`
 /// (both in code units; the offset is relative to the goto itself).
 fn patch_goto(insns: &mut [u16], at: usize, target: usize) {
@@ -942,6 +1406,16 @@ struct ClassBuild {
     methods: Vec<EncodedMeth>,
     static_fields: Vec<u32>,
     instance_fields: Vec<u32>,
+    /// True virtual methods (milestone 5): written into class_data's
+    /// virtual_methods section instead of the direct section, so the
+    /// DEX looks like compiler output and virtual dispatch is
+    /// exercised against real virtual tables.
+    virtual_methods: Vec<EncodedMeth>,
+    /// Interface type idxs, written as the class def's type_list.
+    interfaces: Vec<u32>,
+    /// Class access flags (0x1 public by default; interfaces use
+    /// 0x0601 public|interface|abstract).
+    access_flags: u32,
 }
 
 impl DexBuilder {
@@ -1028,6 +1502,33 @@ impl DexBuilder {
             methods,
             static_fields,
             instance_fields,
+            virtual_methods: Vec::new(),
+            interfaces: Vec::new(),
+            access_flags: 0x0001,
+        });
+    }
+
+    /// Full form (milestone 5): direct + virtual methods, declared
+    /// interfaces, and explicit class access flags.
+    #[allow(clippy::too_many_arguments)]
+    fn add_class_full(
+        &mut self,
+        class_idx: u32,
+        superclass_idx: u32,
+        direct_methods: Vec<EncodedMeth>,
+        virtual_methods: Vec<EncodedMeth>,
+        interfaces: Vec<u32>,
+        access_flags: u32,
+    ) {
+        self.classes.push(ClassBuild {
+            class_idx,
+            superclass_idx,
+            methods: direct_methods,
+            static_fields: Vec::new(),
+            instance_fields: Vec::new(),
+            virtual_methods,
+            interfaces,
+            access_flags,
         });
     }
 
@@ -1153,7 +1654,7 @@ impl DexBuilder {
         }
         let mut code_offs: BTreeMap<u32, u32> = BTreeMap::new();
         for c in &self.classes {
-            for m in &c.methods {
+            for m in c.methods.iter().chain(c.virtual_methods.iter()) {
                 if let Some(code) = &m.code {
                     align4(&mut data_section);
                     let off = data_off + data_section.len() as u32;
@@ -1167,6 +1668,22 @@ impl DexBuilder {
                 }
             }
         }
+        // Interface type_lists (u32 count + u16 type idxs), one per
+        // class that declares interfaces (milestone 5).
+        let mut interfaces_offs: Vec<u32> = Vec::new();
+        for c in &self.classes {
+            if c.interfaces.is_empty() {
+                interfaces_offs.push(0);
+            } else {
+                align4(&mut data_section);
+                interfaces_offs.push(data_off + data_section.len() as u32);
+                data_section
+                    .extend_from_slice(&(c.interfaces.len() as u32).to_le_bytes());
+                for t in &c.interfaces {
+                    data_section.extend_from_slice(&(*t as u16).to_le_bytes());
+                }
+            }
+        }
         let mut class_data_offs = Vec::new();
         for c in &self.classes {
             align4(&mut data_section);
@@ -1174,12 +1691,24 @@ impl DexBuilder {
             write_uleb128(&mut data_section, c.static_fields.len() as u32);
             write_uleb128(&mut data_section, c.instance_fields.len() as u32);
             write_uleb128(&mut data_section, c.methods.len() as u32);
-            write_uleb128(&mut data_section, 0);
+            write_uleb128(&mut data_section, c.virtual_methods.len() as u32);
             write_class_field_entries(&mut data_section, c);
             let mut methods = c.methods.clone();
             methods.sort_by_key(|m| m.method_idx);
             let mut last = 0u32;
             for m in methods {
+                let diff = m.method_idx - last;
+                last = m.method_idx;
+                write_uleb128(&mut data_section, diff);
+                write_uleb128(&mut data_section, m.access_flags);
+                let code_off = code_offs.get(&m.method_idx).copied().unwrap_or(0);
+                write_uleb128(&mut data_section, code_off);
+            }
+            // Virtual methods: the diff encoding restarts from 0.
+            let mut virtuals = c.virtual_methods.clone();
+            virtuals.sort_by_key(|m| m.method_idx);
+            let mut last = 0u32;
+            for m in virtuals {
                 let diff = m.method_idx - last;
                 last = m.method_idx;
                 write_uleb128(&mut data_section, diff);
@@ -1243,9 +1772,9 @@ impl DexBuilder {
         for (i, c) in self.classes.iter().enumerate() {
             let base = class_defs_off as usize + i * 32;
             write_u32(&mut out, base, c.class_idx);
-            write_u32(&mut out, base + 4, 0x0001); // public
+            write_u32(&mut out, base + 4, c.access_flags);
             write_u32(&mut out, base + 8, c.superclass_idx);
-            write_u32(&mut out, base + 12, 0); // interfaces
+            write_u32(&mut out, base + 12, interfaces_offs[i]); // interfaces
             write_u32(&mut out, base + 16, 0xffff_ffff); // source file
             write_u32(&mut out, base + 20, 0); // annotations
             write_u32(&mut out, base + 24, class_data_offs[i]);

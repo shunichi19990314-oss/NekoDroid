@@ -177,8 +177,9 @@ pub fn decode(insns: &[u16], pc: usize) -> Option<Insn> {
             insn.b = *insns.get(pc + 1)? as u32;
             insn.size = 2;
         }
-        opcodes::NEW_ARRAY => {
-            // 22c: B|A|op CCCC — vA = dest, vB = size, CCCC = type
+        opcodes::NEW_ARRAY | opcodes::INSTANCE_OF => {
+            // 22c: B|A|op CCCC — NEW_ARRAY: vA = dest, vB = size, CCCC = type.
+            // INSTANCE_OF shares the layout: vA = dest, vB = object, CCCC = type.
             insn.a = ((raw0 >> 8) & 0xf) as u32;
             insn.b = ((raw0 >> 12) & 0xf) as u32;
             insn.c = *insns.get(pc + 1)? as u32;

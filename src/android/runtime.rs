@@ -56,6 +56,19 @@ impl AppRuntime {
             })
             .ok_or_else(|| AndroidError::Runtime("no activity/class".into()))?;
 
+        // Milestone 5: the Activity launch path. When the manifest's
+        // launcher activity is an `android.app.Activity` subclass
+        // defined in the DEX, instantiate it and call
+        // `onCreate(android.os.Bundle)` resolved through the class
+        // hierarchy, so the subclass override runs — exactly what the
+        // "Run APK (HLE)" flow should do for an ordinary APK.
+        if self.apk.launcher_activity.is_some()
+            && self.apk.dex.class_def(&class).is_some()
+            && self.vm.class_is_a(&class, "Landroid/app/Activity;")
+        {
+            return self.launch_activity(&class);
+        }
+
         // Prefer main(String[]), then onCreate.
         if self.apk.dex.find_method(&class, "main").is_some() {
             let args = [Value::Obj(0)]; // null String[] is fine for our fixture
@@ -69,6 +82,36 @@ impl AppRuntime {
             )));
         }
         Ok(())
+    }
+
+    /// Instantiate the launcher Activity and dispatch `onCreate`.
+    /// Logs logcat-style lines so the web UI shows what happened.
+    fn launch_activity(&mut self, class: &str) -> Result<()> {
+        let dotted = crate::android::hle::dotted_name(class);
+        self.vm.host.log_line(format!(
+            "launch: package={} activity={}",
+            self.apk.package_name, dotted
+        ));
+        let this = self.vm.host.alloc_instance(class.to_string());
+        // A Bundle stub object: a plain instance of android.os.Bundle;
+        // its HLE surface (getString etc.) is stubbed for now.
+        let bundle = self.vm.host.alloc_instance("Landroid/os/Bundle;".to_string());
+        self.vm.host.log_line(format!(
+            "launch: calling {dotted}.onCreate(Bundle)"
+        ));
+        match self.vm.call_resolved(
+            class,
+            "onCreate",
+            &["Landroid/os/Bundle;"],
+            "V",
+            &[this, bundle],
+        ) {
+            Ok(()) => Ok(()),
+            Err(_) => {
+                // Tolerate a no-arg onCreate (some hand-written code).
+                self.vm.call_resolved(class, "onCreate", &[], "V", &[this])
+            }
+        }
     }
 
     pub fn step(&mut self) -> Result<bool> {
@@ -412,6 +455,95 @@ mod tests {
         let insn = decode::decode(&[0x023d, 5], 0).unwrap();
         assert_eq!(insn.op, opcodes::IF_LEZ);
         assert_eq!((insn.a, insn.b as i32), (2, 5));
+    }
+
+    #[test]
+    fn activity_apk_launches_oncreate_and_renders_text() {
+        use crate::android::fixture;
+
+        let bytes = fixture::build_activity_apk().expect("activity apk");
+        let mut rt = AppRuntime::load(&bytes).expect("load");
+        // The binary AXML manifest was parsed for real.
+        assert_eq!(rt.apk.package_name, "com.nekodroid.app");
+        assert_eq!(
+            rt.apk.launcher_activity.as_deref(),
+            Some("Lcom/nekodroid/app/MainActivity;")
+        );
+        rt.launch().expect("launch");
+        let _ = rt.run_batch(10_000).expect("run");
+        assert!(rt.vm.halted, "halt reason: {:?}", rt.vm.halt_reason);
+        assert_eq!(rt.vm.halt_reason, None, "onCreate returns normally");
+
+        // Logcat-style launch lines.
+        let logs = rt.logs_text();
+        assert!(
+            logs.contains(
+                "launch: package=com.nekodroid.app activity=com.nekodroid.app.MainActivity"
+            ),
+            "logs were: {logs}"
+        );
+        assert!(
+            logs.contains("onCreate(Bundle)"),
+            "logs were: {logs}"
+        );
+        // "main-title" comes from the subclass override of title();
+        // "from-base" from BaseActivity.label(), defined only on the
+        // base class. Both prove hierarchy dispatch worked.
+        assert_eq!(
+            rt.vm.host.content_view_text().as_deref(),
+            Some("Activity: main-title / from-base")
+        );
+        assert_eq!(rt.canvas_text(), "Activity: main-title / from-base");
+    }
+
+    #[test]
+    fn cast_checks_dex_exercises_instanceof_and_checkcast() {
+        use crate::android::dex::DexFile;
+        use crate::android::fixture;
+        use crate::android::hle::Value;
+        use crate::android::interp::Vm;
+
+        let bytes = fixture::build_activity_dex().expect("activity dex");
+        let dex = DexFile::parse(&bytes).expect("parse");
+        // The interface list survived the DEX round trip.
+        let dog = dex
+            .class_def("Lcom/nekodroid/app/Dog;")
+            .expect("Dog class def");
+        assert_eq!(dog.interfaces, vec!["Lcom/nekodroid/app/Greeter;".to_string()]);
+        let greeter = dex
+            .class_def("Lcom/nekodroid/app/Greeter;")
+            .expect("Greeter class def");
+        assert!(greeter.access_flags & 0x0200 != 0, "ACC_INTERFACE set");
+        // onCreate / label / title are true virtual methods.
+        let main_act = dex
+            .class_def("Lcom/nekodroid/app/MainActivity;")
+            .expect("MainActivity class def");
+        assert_eq!(main_act.virtual_methods.len(), 2);
+        assert_eq!(
+            main_act.superclass.as_deref(),
+            Some("Lcom/nekodroid/app/BaseActivity;")
+        );
+
+        let mut vm = Vm::new(dex);
+        vm.call_method("Lcom/nekodroid/app/CastChecks;", "main", &[Value::Obj(0)])
+            .expect("call");
+        let _ = vm.run_batch(10_000).expect("run");
+        assert!(vm.halted, "halt reason: {:?}", vm.halt_reason);
+        assert_eq!(vm.halt_reason, None);
+        assert_eq!(
+            vm.host.logs,
+            vec![
+                "1".to_string(), // MainActivity instanceof Activity
+                "1".to_string(), // MainActivity instanceof BaseActivity
+                "0".to_string(), // MainActivity instanceof TextView
+                "1".to_string(), // String instanceof CharSequence (interface)
+                "1".to_string(), // Dog instanceof Greeter (DEX interface)
+                "0".to_string(), // null instanceof Activity
+                "cast-caught".to_string(), // check-cast to TextView caught
+                "done".to_string(),
+            ],
+            "instance-of positive/negative, interface matches, caught ClassCastException"
+        );
     }
 
     #[test]

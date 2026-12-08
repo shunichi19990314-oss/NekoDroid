@@ -1,36 +1,328 @@
-//! Minimal Android binary XML helpers.
-//! Full AXML is complex; for fixtures we also accept a tiny text manifest fallback
-//! and otherwise return an error so callers can use DEX heuristics.
+//! AndroidManifest.xml parsing.
+//!
+//! Two formats are supported:
+//! - The tiny text manifest used by this project's own fixtures
+//!   (`package=...` / `activity=...` lines).
+//! - Real binary AXML, as produced by aapt2 in every APK built with
+//!   the Android SDK (fork milestone 5): a string pool plus a chunk
+//!   walk over start/end element events, extracting the package name
+//!   and the activity carrying a MAIN + LAUNCHER intent-filter.
+//!
+//! The binary parser is deliberately read-only and bounds-checked; on
+//! any structural surprise it returns an error and the caller falls
+//! back to the old ASCII scan / DEX heuristics.
 
 use crate::android::error::{AndroidError, Result};
 
-/// Returns (package_name, launcher activity descriptor-ish name).
+/// What the launcher logic needs from a manifest.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ManifestInfo {
+    pub package: String,
+    /// Launcher activity as a DEX type descriptor
+    /// (`Lcom/example/MainActivity;`), when one is declared.
+    pub launcher_activity: Option<String>,
+}
+
+/// Returns (package_name, launcher activity descriptor).
 pub fn parse_package_and_launcher(data: &[u8]) -> Result<(String, Option<String>)> {
+    let info = parse_manifest(data)?;
+    Ok((info.package, info.launcher_activity))
+}
+
+pub fn parse_manifest(data: &[u8]) -> Result<ManifestInfo> {
     if data.is_empty() {
         return Err(AndroidError::Manifest("empty".into()));
     }
 
     // Text fallback used by our own fixtures: "package=com.foo\nactivity=Lcom/foo/Hello;\n"
     if data.starts_with(b"package=") || data.starts_with(b"#nekodroid-manifest") {
-        return parse_text_manifest(data);
+        let (package, launcher_activity) = parse_text_manifest(data)?;
+        return Ok(ManifestInfo {
+            package,
+            launcher_activity,
+        });
     }
 
-    // Binary AXML magic 0x00080003
-    if data.len() >= 8 {
-        let magic = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-        if magic == 0x0008_0003 {
-            // Best-effort: scan UTF-16LE / ASCII-ish strings for package-looking tokens.
-            if let Some(pkg) = scan_package_ascii(data) {
-                return Ok((pkg, None));
+    // Binary AXML: file chunk type 0x0003 (RES_XML_TYPE).
+    if data.len() >= 8 && u16_at(data, 0) == Some(0x0003) {
+        match parse_binary_axml(data) {
+            Ok(info) => return Ok(info),
+            Err(e) => {
+                // Keep the old best-effort behaviour for unusual
+                // files: an ASCII scan sometimes still finds the
+                // package name.
+                if let Some(pkg) = scan_package_ascii(data) {
+                    return Ok(ManifestInfo {
+                        package: pkg,
+                        launcher_activity: None,
+                    });
+                }
+                return Err(e);
             }
-            return Err(AndroidError::Manifest(
-                "binary AXML present but package not extracted; using DEX heuristics".into(),
-            ));
         }
     }
 
     Err(AndroidError::Manifest("unrecognized manifest format".into()))
 }
+
+// ---------------------------------------------------------------------------
+// Binary AXML
+// ---------------------------------------------------------------------------
+
+const CHUNK_STRING_POOL: u16 = 0x0001;
+const CHUNK_START_ELEMENT: u16 = 0x0102;
+const CHUNK_END_ELEMENT: u16 = 0x0103;
+
+const TYPE_STRING: u8 = 0x03;
+const TYPE_INT_DEC: u8 = 0x10;
+const TYPE_INT_BOOLEAN: u8 = 0x12;
+
+const NO_INDEX: u32 = 0xFFFF_FFFF;
+
+fn u16_at(data: &[u8], off: usize) -> Option<u16> {
+    data.get(off..off + 2)
+        .map(|b| u16::from_le_bytes([b[0], b[1]]))
+}
+
+fn u32_at(data: &[u8], off: usize) -> Option<u32> {
+    data.get(off..off + 4)
+        .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+}
+
+fn parse_binary_axml(data: &[u8]) -> Result<ManifestInfo> {
+    let header_size = u16_at(data, 2).unwrap_or(8) as usize;
+    let file_size = u32_at(data, 4).unwrap_or(data.len() as u32) as usize;
+    let end = file_size.min(data.len());
+
+    let mut strings: Vec<String> = Vec::new();
+    let mut package: Option<String> = None;
+    let mut launcher: Option<String> = None;
+
+    // Activity currently being read: (name attr, saw MAIN, saw LAUNCHER).
+    let mut activity: Option<(Option<String>, bool, bool)> = None;
+    let mut in_intent_filter = false;
+
+    let mut off = header_size.max(8);
+    while off + 8 <= end {
+        let chunk_type = u16_at(data, off).unwrap_or(0);
+        let chunk_header = u16_at(data, off + 2).unwrap_or(8) as usize;
+        let chunk_size = u32_at(data, off + 4).unwrap_or(0) as usize;
+        if chunk_size < 8 || off + chunk_size > end {
+            break;
+        }
+        match chunk_type {
+            CHUNK_STRING_POOL => {
+                strings = parse_string_pool(&data[off..off + chunk_size])?;
+            }
+            CHUNK_START_ELEMENT => {
+                let el = parse_start_element(&data[off..off + chunk_size], &strings);
+                if let Some(el) = el {
+                    match el.name.as_str() {
+                        "manifest" => {
+                            if let Some(pkg) = el.attr("package") {
+                                package = Some(pkg);
+                            }
+                        }
+                        "activity" | "activity-alias" => {
+                            // activity-alias names its target activity.
+                            let name = el
+                                .attr("name")
+                                .or_else(|| el.attr("targetActivity"));
+                            activity = Some((name, false, false));
+                            in_intent_filter = false;
+                        }
+                        "intent-filter" => {
+                            if activity.is_some() {
+                                in_intent_filter = true;
+                            }
+                        }
+                        "action" if in_intent_filter => {
+                            if el.attr("name").as_deref()
+                                == Some("android.intent.action.MAIN")
+                            {
+                                if let Some(a) = &mut activity {
+                                    a.1 = true;
+                                }
+                            }
+                        }
+                        "category" if in_intent_filter => {
+                            if el.attr("name").as_deref()
+                                == Some("android.intent.category.LAUNCHER")
+                            {
+                                if let Some(a) = &mut activity {
+                                    a.2 = true;
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            CHUNK_END_ELEMENT => {
+                let name = end_element_name(&data[off..off + chunk_size], &strings);
+                match name.as_deref() {
+                    Some("intent-filter") => in_intent_filter = false,
+                    Some("activity") | Some("activity-alias") => {
+                        if let Some((act_name, main, launch)) = activity.take() {
+                            if main && launch && launcher.is_none() {
+                                if let (Some(pkg), Some(act)) = (&package, &act_name) {
+                                    launcher =
+                                        Some(activity_descriptor(pkg, act));
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+        off += chunk_size.max(chunk_header.max(8));
+    }
+
+    let package =
+        package.ok_or_else(|| AndroidError::Manifest("AXML: no package attribute".into()))?;
+    Ok(ManifestInfo {
+        package,
+        launcher_activity: launcher,
+    })
+}
+
+/// Resolve an activity `android:name` against the package: ".Main"
+/// and bare "Main" are package-relative, a dotted name is absolute.
+fn activity_descriptor(package: &str, name: &str) -> String {
+    let dotted = if let Some(rest) = name.strip_prefix('.') {
+        format!("{package}.{rest}")
+    } else if name.contains('.') {
+        name.to_string()
+    } else {
+        format!("{package}.{name}")
+    };
+    format!("L{};", dotted.replace('.', "/"))
+}
+
+struct Element {
+    name: String,
+    attrs: Vec<(String, Option<String>)>,
+}
+
+impl Element {
+    fn attr(&self, name: &str) -> Option<String> {
+        self.attrs
+            .iter()
+            .find(|(n, _)| n == name)
+            .and_then(|(_, v)| v.clone())
+    }
+}
+
+/// Parse a RES_XML_START_ELEMENT chunk (0x0102):
+/// header(8) + lineNumber(4) + comment(4) + ns(4) + name(4) +
+/// attributeStart(2) + attributeSize(2) + attributeCount(2) +
+/// idIndex(2) + classIndex(2) + styleIndex(2), then the attributes,
+/// each 20 bytes: ns, name, rawValue, typed value
+/// (size u16, res0 u8, dataType u8, data u32).
+fn parse_start_element(chunk: &[u8], strings: &[String]) -> Option<Element> {
+    let name_idx = u32_at(chunk, 20)? as usize;
+    let name = strings.get(name_idx)?.clone();
+    let attr_start = u16_at(chunk, 24)? as usize;
+    let attr_size = u16_at(chunk, 26)? as usize;
+    let attr_count = u16_at(chunk, 28)? as usize;
+    let mut attrs = Vec::new();
+    for i in 0..attr_count {
+        // Attributes are addressed from the start of the attrExt
+        // struct (offset 16 in the chunk).
+        let aoff = 16 + attr_start + i * attr_size.max(20);
+        let aname_idx = u32_at(chunk, aoff + 4)? as usize;
+        let aname = strings.get(aname_idx)?.clone();
+        let raw = u32_at(chunk, aoff + 8)?;
+        let dtype = chunk.get(aoff + 15).copied()?;
+        let avalue = u32_at(chunk, aoff + 16)?;
+        let value = attr_value(strings, raw, dtype, avalue);
+        attrs.push((aname, value));
+    }
+    Some(Element { name, attrs })
+}
+
+fn end_element_name(chunk: &[u8], strings: &[String]) -> Option<String> {
+    let name_idx = u32_at(chunk, 20)? as usize;
+    strings.get(name_idx).cloned()
+}
+
+fn attr_value(strings: &[String], raw: u32, dtype: u8, data: u32) -> Option<String> {
+    if raw != NO_INDEX {
+        return strings.get(raw as usize).cloned();
+    }
+    match dtype {
+        TYPE_STRING => strings.get(data as usize).cloned(),
+        TYPE_INT_BOOLEAN => Some(if data != 0 { "true" } else { "false" }.to_string()),
+        TYPE_INT_DEC => Some((data as i32).to_string()),
+        _ => None,
+    }
+}
+
+/// Parse a RES_STRING_POOL chunk (0x0001), UTF-16 or UTF-8.
+fn parse_string_pool(chunk: &[u8]) -> Result<Vec<String>> {
+    let err = || AndroidError::Manifest("AXML: bad string pool".into());
+    let string_count = u32_at(chunk, 8).ok_or_else(err)? as usize;
+    let flags = u32_at(chunk, 16).ok_or_else(err)?;
+    let strings_start = u32_at(chunk, 20).ok_or_else(err)? as usize;
+    let header_size = u16_at(chunk, 2).unwrap_or(28) as usize;
+    let utf8 = flags & 0x100 != 0;
+
+    let mut out = Vec::with_capacity(string_count);
+    for i in 0..string_count {
+        let rel = u32_at(chunk, header_size + i * 4).ok_or_else(err)? as usize;
+        let off = strings_start + rel;
+        let s = if utf8 {
+            read_pool_string_utf8(chunk, off).ok_or_else(err)?
+        } else {
+            read_pool_string_utf16(chunk, off).ok_or_else(err)?
+        };
+        out.push(s);
+    }
+    Ok(out)
+}
+
+fn read_pool_string_utf16(chunk: &[u8], mut off: usize) -> Option<String> {
+    // Length in UTF-16 code units; values >= 0x8000 are split across
+    // two u16s (high bit set on the first).
+    let mut len = u16_at(chunk, off)? as usize;
+    off += 2;
+    if len & 0x8000 != 0 {
+        let lo = u16_at(chunk, off)? as usize;
+        off += 2;
+        len = ((len & 0x7fff) << 16) | lo;
+    }
+    let mut units = Vec::with_capacity(len);
+    for i in 0..len {
+        units.push(u16_at(chunk, off + i * 2)?);
+    }
+    Some(String::from_utf16_lossy(&units))
+}
+
+fn read_pool_string_utf8(chunk: &[u8], mut off: usize) -> Option<String> {
+    // Two length prefixes (UTF-16 length, then UTF-8 byte length),
+    // each 1–2 bytes with the high bit as continuation marker.
+    let read_len = |chunk: &[u8], off: &mut usize| -> Option<usize> {
+        let b0 = *chunk.get(*off)? as usize;
+        *off += 1;
+        if b0 & 0x80 != 0 {
+            let b1 = *chunk.get(*off)? as usize;
+            *off += 1;
+            Some(((b0 & 0x7f) << 8) | b1)
+        } else {
+            Some(b0)
+        }
+    };
+    let _utf16_len = read_len(chunk, &mut off)?;
+    let byte_len = read_len(chunk, &mut off)?;
+    let bytes = chunk.get(off..off + byte_len)?;
+    Some(String::from_utf8_lossy(bytes).into_owned())
+}
+
+// ---------------------------------------------------------------------------
+// Text manifest fallback (project fixtures)
+// ---------------------------------------------------------------------------
 
 fn parse_text_manifest(data: &[u8]) -> Result<(String, Option<String>)> {
     let text = String::from_utf8_lossy(data);
@@ -63,7 +355,7 @@ fn scan_package_ascii(data: &[u8]) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_text_manifest;
+    use super::*;
 
     #[test]
     fn parse_text_manifest_with_package_and_activity() {
@@ -90,5 +382,21 @@ mod tests {
     fn parse_text_manifest_without_package_returns_error() {
         let manifest = b"activity=Lcom/example/MainActivity;\n";
         assert!(parse_text_manifest(manifest).is_err());
+    }
+
+    #[test]
+    fn activity_descriptor_resolution() {
+        assert_eq!(
+            activity_descriptor("com.example.app", ".MainActivity"),
+            "Lcom/example/app/MainActivity;"
+        );
+        assert_eq!(
+            activity_descriptor("com.example.app", "MainActivity"),
+            "Lcom/example/app/MainActivity;"
+        );
+        assert_eq!(
+            activity_descriptor("com.example.app", "com.other.Act"),
+            "Lcom/other/Act;"
+        );
     }
 }

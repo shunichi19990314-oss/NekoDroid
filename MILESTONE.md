@@ -186,19 +186,75 @@ packed-switch, sparse-switch, double addition, an
 plus a `boom()` method proving the uncaught halt report. Web build
 (`npm run build`) passes.
 
-### Next (milestone 5 candidates)
+## Fork milestone 5 — class hierarchy, virtual dispatch, first Activity launch path
 
-- **Class hierarchy + virtual dispatch depth**: `find_encoded` matches
-  only the exact method idx, and `invoke-super` / `invoke-interface`
-  resolve exactly like `invoke-virtual`. Real code overrides methods
-  and calls them through base-class and interface refs, so method
-  resolution should walk the receiver's class hierarchy (and the DEX
-  class defs need their interface lists parsed — today `interfaces_off`
-  is ignored, which is also why exception matching cannot see
-  interfaces).
-- **Activity framework stubs**: an `Activity` lifecycle path
-  (`onCreate` dispatch, `setContentView`, a view tree) so APKs with a
-  real launcher activity get further than `main`-style fixtures.
-- `instance-of` (0x20) on the hierarchy walker milestone 4 built, and
-  a `check-cast` that actually throws `ClassCastException`.
+Goal: the step from "fixtures that call `main`" toward "ordinary APKs
+have a launcher Activity" — a real class model, real dispatch, and a
+minimal but honest Activity launch.
+
+- **Class model**: DEX class defs parse `interfaces_off` type lists.
+  The hierarchy view (`class_is_a`) combines DEX defs with a built-in
+  table extended to the Android framework chain (`Activity` →
+  `ContextThemeWrapper` → `ContextWrapper` → `Context` → `Object`;
+  the view/widget classes; `Bundle`) and well-known interfaces
+  (`String` implements `CharSequence`/`Serializable`/`Comparable`).
+  Interface-typed catch handlers and type checks now match.
+- **Virtual dispatch**: `invoke-virtual` / `invoke-interface` (and
+  `/range`) resolve by name + prototype starting at the receiver's
+  runtime class, walking superclasses — overrides win, base-only
+  methods are found on subclass instances, and a null receiver raises
+  `NullPointerException`. `invoke-super` starts at the superclass of
+  the calling class, anchored on the executing frame's method class
+  (the resolved defining class when the method was itself dispatched;
+  the reference class otherwise — a documented approximation).
+  `invoke-direct` / `invoke-static` keep exact resolution, and HLE
+  dispatch for stub classes still runs first. Interface *default*
+  methods are not modelled.
+- **`instance-of` / `check-cast`**: `instance-of` (0x20) is real on
+  the hierarchy (null → 0; arrays count as `Object`/`Cloneable`/
+  `Serializable` only — array component types are not tracked, so
+  array-to-array checks answer 0). `check-cast` (0x1f) raises a
+  catchable `ClassCastException` on failure instead of the old soft
+  no-op.
+- **Binary AXML**: `AndroidManifest.xml` is parsed for real (UTF-16 /
+  UTF-8 string pool + element chunk walk): package name and the
+  MAIN/LAUNCHER activity, resolved to a DEX descriptor. The fixture
+  text-manifest format still works, and the ASCII scan remains as a
+  fallback for unusual files.
+- **Activity launch path**: `AppRuntime::launch` prefers the launch
+  path when the manifest's launcher activity is an `Activity`
+  subclass in the DEX: instantiate it, call `onCreate(Bundle)` (stub
+  Bundle object) through the new virtual dispatch, and log
+  logcat-style lines. The HLE host gained a real view object
+  (`HleObject::View`): `TextView.setText`/`getText`,
+  `ViewGroup.addView`, `getChildCount`/`getChildAt` keep state, and
+  `Activity.setContentView(View)` stores the tree and renders its
+  text depth-first to the canvas/VRAM text path. **Stubbed**:
+  `setContentView(int)` (no layout inflation), `findViewById`
+  (null), `setOnClickListener` (recorded, never invoked — no event
+  loop), `Bundle` contents, cosmetic view setters.
+
+Tests: `cargo test --lib` went from **208 → 211 passing**. The new
+fixture (`build_activity_dex` / `build_activity_apk`; the DexBuilder
+learned true virtual methods, interface lists, and class access
+flags, plus a binary-AXML writer) proves the chain end to end:
+`MainActivity.onCreate` — dispatched to the subclass override, not a
+stub — composes `Activity: main-title / from-base` (`main-title` from
+the override, `from-base` from a base-only method), and that exact
+string lands in the view tree and the canvas text. A `CastChecks`
+class in the same DEX prints instance-of results `1, 1, 0, 1, 1, 0`
+and catches the bad check-cast's `ClassCastException`. Web build
+(`npm run build`) passes.
+
+### Next (milestone 6 candidates)
+
+- **The end-to-end proof**: compile a hello-world APK with the real
+  Android SDK (aapt2/d8) and run it through this path — expect to fix
+  whatever the real toolchain emits that the hand-built fixtures
+  don't (multidex, resource references, `R` classes, desugared
+  lambdas / `invoke-custom`, string switches, …).
 - Multidex (`classes2.dex`, …) in the APK loader.
+- XML layout inflation for `setContentView(int)` + `findViewById`,
+  and a click path that actually delivers `OnClickListener` events.
+- Interface default methods; array component-type tracking for
+  `instance-of` / `check-cast`; `monitor-enter`/`exit`.

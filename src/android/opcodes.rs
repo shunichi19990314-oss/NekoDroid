@@ -28,6 +28,7 @@ pub const CONST_WIDE: u8 = 0x18;
 pub const CONST_STRING: u8 = 0x1a;
 pub const CONST_STRING_JUMBO: u8 = 0x1b;
 pub const CHECK_CAST: u8 = 0x1f;
+pub const INSTANCE_OF: u8 = 0x20;
 pub const ARRAY_LENGTH: u8 = 0x21;
 pub const NEW_INSTANCE: u8 = 0x22;
 pub const NEW_ARRAY: u8 = 0x23;

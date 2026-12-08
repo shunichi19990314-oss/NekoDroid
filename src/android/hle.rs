@@ -18,6 +18,9 @@ pub struct HleHost {
     /// right after every `try_invoke` and dispatches it like a
     /// DEX-raised throw (fork milestone 4).
     pub pending_throw: Option<Value>,
+    /// The view tree most recently passed to `Activity.setContentView`
+    /// (fork milestone 5). Rendered text goes to `canvas_text`.
+    pub content_view: Option<Value>,
 }
 
 #[derive(Debug, Clone)]
@@ -35,6 +38,19 @@ pub enum HleObject {
     /// matching, and `getMessage()`/`toString()` all see a real object
     /// (fork milestone 4).
     Exception { class: String, message: Option<String> },
+    /// A widget/view object from the minimal Android view surface
+    /// (fork milestone 5): `android.view.View`, `ViewGroup`,
+    /// `android.widget.TextView` / `Button` / `LinearLayout`, ….
+    /// `text` is the TextView text; `children` are the views added via
+    /// `ViewGroup.addView`; `on_click` stores the listener passed to
+    /// `setOnClickListener` (recorded but never invoked by the HLE
+    /// runner — there is no event loop here).
+    View {
+        class: String,
+        text: Option<String>,
+        children: Vec<Value>,
+        on_click: Option<Value>,
+    },
     Null,
 }
 
@@ -128,6 +144,72 @@ impl HleHost {
         match &self.objects[self.obj_slot(v)?] {
             HleObject::Exception { message, .. } => message.clone(),
             _ => None,
+        }
+    }
+
+    /// The runtime class descriptor of a reference value, for virtual
+    /// dispatch and `instance-of` / `check-cast` (fork milestone 5).
+    /// Arrays return `None` here; use `is_array_ref` for those.
+    pub fn class_of(&self, v: Value) -> Option<String> {
+        match &self.objects[self.obj_slot(v)?] {
+            HleObject::Instance { class, .. } => Some(class.clone()),
+            HleObject::Exception { class, .. } => Some(class.clone()),
+            HleObject::View { class, .. } => Some(class.clone()),
+            HleObject::String(_) => Some("Ljava/lang/String;".to_string()),
+            HleObject::StringBuilder(_) => Some("Ljava/lang/StringBuilder;".to_string()),
+            _ => None,
+        }
+    }
+
+    /// True when `v` refers to an array object.
+    pub fn is_array_ref(&self, v: Value) -> bool {
+        self.obj_slot(v)
+            .is_some_and(|slot| matches!(self.objects[slot], HleObject::Array { .. }))
+    }
+
+    /// The text held by a view object (`TextView.getText` backing store).
+    pub fn view_text(&self, v: Value) -> Option<String> {
+        match &self.objects[self.obj_slot(v)?] {
+            HleObject::View { text, .. } => text.clone(),
+            _ => None,
+        }
+    }
+
+    /// Depth-first list of the non-empty text lines in a view tree:
+    /// a view's own text first, then its children's, in add order.
+    pub fn render_view_lines(&self, v: Value) -> Vec<String> {
+        let mut out = Vec::new();
+        self.collect_view_lines(v, &mut out);
+        out
+    }
+
+    fn collect_view_lines(&self, v: Value, out: &mut Vec<String>) {
+        let Some(slot) = self.obj_slot(v) else { return };
+        if let HleObject::View {
+            text, children, ..
+        } = &self.objects[slot]
+        {
+            if let Some(t) = text {
+                if !t.is_empty() {
+                    out.push(t.clone());
+                }
+            }
+            let children = children.clone();
+            for child in children {
+                self.collect_view_lines(child, out);
+            }
+        }
+    }
+
+    /// The flattened text of the current content view (what the web UI
+    /// shows through the canvas/VRAM text path), if one was set.
+    pub fn content_view_text(&self) -> Option<String> {
+        let view = self.content_view?;
+        let lines = self.render_view_lines(view);
+        if lines.is_empty() {
+            None
+        } else {
+            Some(lines.join("\n"))
         }
     }
 
@@ -289,6 +371,9 @@ impl HleHost {
                         None => dotted_name(class),
                     },
                     HleObject::Array { .. } => format!("[array]@{:x}", slot + 1),
+                    HleObject::View { class, .. } => {
+                        format!("{}@{:x}", dotted_name(class), slot + 1)
+                    }
                     HleObject::Null => "null".to_string(),
                 },
                 None => "null".to_string(),
@@ -407,7 +492,16 @@ impl HleHost {
             return Some(Value::Int(0));
         }
 
-        // TextView.setText
+        // Android view surface (milestone 5): methods on View objects —
+        // TextView.setText/getText, ViewGroup.addView, click listeners.
+        // Runs before the legacy TextView branch below so a real view
+        // object keeps its text in the view tree.
+        if let Some(v) = self.try_invoke_view(method, args) {
+            return Some(v);
+        }
+
+        // TextView.setText (legacy path: receiver is not a view object,
+        // e.g. a DEX class whose name contains "TextView")
         if name == "setText" && class.contains("TextView") {
             let msg = args
                 .get(1)
@@ -437,13 +531,43 @@ impl HleHost {
             return Some(v);
         }
 
+        // View constructors (milestone 5): convert the fresh instance
+        // into a view object so the widget surface below can see it.
+        // Must run before the generic <init> stub.
+        if name == "<init>" && is_view_class(class) {
+            if let Some(recv) = args.first().copied() {
+                self.init_view(recv);
+            }
+            return Some(Value::Int(0));
+        }
+
         // Activity.<init> / Object.<init>
         if name == "<init>" {
             return Some(Value::Int(0));
         }
 
-        // Activity.setContentView / onCreate empty stubs
-        if matches!(name, "setContentView" | "setTitle") {
+        // Activity.setContentView (milestone 5): with a view argument
+        // this stores the view tree as the host's content view and
+        // renders its text to the canvas. The layout-resource overload
+        // setContentView(int) stays a no-op — XML layout inflation is
+        // not implemented. setTitle remains a no-op stub.
+        if name == "setContentView" {
+            if let Some(view) = args.get(1).copied() {
+                if self.obj_slot(view).is_some_and(|slot| {
+                    matches!(self.objects[slot], HleObject::View { .. })
+                }) {
+                    self.content_view = Some(view);
+                    let rendered = self.render_view_lines(view).join("\n");
+                    self.logs.push(format!(
+                        "setContentView: {}",
+                        rendered.replace('\n', " | ")
+                    ));
+                    self.canvas_text = rendered;
+                }
+            }
+            return Some(Value::Int(0));
+        }
+        if name == "setTitle" {
             return Some(Value::Int(0));
         }
 
@@ -459,6 +583,92 @@ impl HleHost {
         }
 
         None
+    }
+
+    /// The minimal Android view surface (fork milestone 5).
+    ///
+    /// Real (state is kept and observable): `TextView.setText` /
+    /// `getText`, `ViewGroup.addView(View[, int])`, `getChildCount`,
+    /// `getChildAt`. Recorded but inert: `setOnClickListener` (the
+    /// listener object is stored on the view; the HLE runner has no
+    /// event loop to deliver clicks). Pure no-op stubs: common
+    /// cosmetic setters (`setOrientation`, `setVisibility`,
+    /// `setTextSize`, …).
+    fn try_invoke_view(&mut self, method: &MethodId, args: &[Value]) -> Option<Value> {
+        let name = method.name.as_str();
+        let recv = *args.first()?;
+        let slot = self.obj_slot(recv)?;
+        if !matches!(self.objects[slot], HleObject::View { .. }) {
+            return None;
+        }
+        match name {
+            "setText" => {
+                let text = args
+                    .get(1)
+                    .and_then(|v| self.string_content(*v))
+                    .unwrap_or_default();
+                if let HleObject::View { text: t, .. } = &mut self.objects[slot] {
+                    *t = Some(text);
+                }
+                Some(Value::Int(0))
+            }
+            "getText" => {
+                let text = self.view_text(recv).unwrap_or_default();
+                Some(self.alloc_string(text))
+            }
+            "addView" => {
+                let child = *args.get(1)?;
+                if let HleObject::View { children, .. } = &mut self.objects[slot] {
+                    children.push(child);
+                }
+                Some(Value::Int(0))
+            }
+            "getChildCount" => {
+                let n = match &self.objects[slot] {
+                    HleObject::View { children, .. } => children.len() as i32,
+                    _ => 0,
+                };
+                Some(Value::Int(n))
+            }
+            "getChildAt" => {
+                let idx = args.get(1).map(|v| v.as_int()).unwrap_or(-1);
+                let child = match &self.objects[slot] {
+                    HleObject::View { children, .. } if idx >= 0 => {
+                        children.get(idx as usize).copied()
+                    }
+                    _ => None,
+                };
+                Some(child.unwrap_or(Value::Obj(0)))
+            }
+            "setOnClickListener" => {
+                let listener = args.get(1).copied().unwrap_or(Value::Obj(0));
+                if let HleObject::View { on_click, .. } = &mut self.objects[slot] {
+                    *on_click = Some(listener);
+                }
+                Some(Value::Int(0))
+            }
+            "setOrientation" | "setVisibility" | "setTextSize" | "setTextColor"
+            | "setBackgroundColor" | "setLayoutParams" | "setGravity" | "setPadding" => {
+                Some(Value::Int(0))
+            }
+            _ => None,
+        }
+    }
+
+    /// Convert a fresh `new-instance` allocation for a view class into
+    /// a view object. A chained superclass `<init>` (the object is
+    /// already a view) is left untouched.
+    fn init_view(&mut self, recv: Value) {
+        let Some(slot) = self.obj_slot(recv) else { return };
+        if let HleObject::Instance { class, .. } = &self.objects[slot] {
+            let class = class.clone();
+            self.objects[slot] = HleObject::View {
+                class,
+                text: None,
+                children: Vec::new(),
+                on_click: None,
+            };
+        }
     }
 
     /// Format the argument of a `print`/`println` call according to the
@@ -827,6 +1037,25 @@ fn is_builder_class(class: &str) -> bool {
 /// converts into real exception objects. User-defined exception classes
 /// still work as plain instances (the VM reads their class from the
 /// instance when a `throw` happens).
+/// Classes from the Android view/widget surface that the HLE runner
+/// materialises as `HleObject::View` (fork milestone 5).
+fn is_view_class(class: &str) -> bool {
+    matches!(
+        class,
+        "Landroid/view/View;"
+            | "Landroid/view/ViewGroup;"
+            | "Landroid/widget/TextView;"
+            | "Landroid/widget/Button;"
+            | "Landroid/widget/EditText;"
+            | "Landroid/widget/ImageView;"
+            | "Landroid/widget/LinearLayout;"
+            | "Landroid/widget/FrameLayout;"
+            | "Landroid/widget/RelativeLayout;"
+            | "Landroid/widget/ScrollView;"
+            | "Landroid/widget/ListView;"
+    )
+}
+
 fn is_throwable_class(class: &str) -> bool {
     matches!(
         class,

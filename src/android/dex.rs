@@ -39,6 +39,9 @@ pub struct ClassDef {
     pub descriptor: String,
     pub access_flags: u32,
     pub superclass: Option<String>,
+    /// Interfaces declared by this class (from the class def's
+    /// `interfaces_off` type_list), as type descriptors. Milestone 5.
+    pub interfaces: Vec<String>,
     pub class_data_off: u32,
     pub direct_methods: Vec<EncodedMethod>,
     pub virtual_methods: Vec<EncodedMethod>,
@@ -193,6 +196,7 @@ impl DexFile {
             let class_idx = read_u32(data, base)? as usize;
             let access_flags = read_u32(data, base + 4)?;
             let superclass_idx = read_u32(data, base + 8)?;
+            let interfaces_off = read_u32(data, base + 12)?;
             let class_data_off = read_u32(data, base + 24)?;
             let descriptor = types
                 .get(class_idx)
@@ -210,10 +214,27 @@ impl DexFile {
                 parse_class_data(data, class_data_off as usize)?
             };
 
+            // interfaces_off points at a type_list: u32 size followed by
+            // that many u16 type indices (milestone 5).
+            let mut interfaces = Vec::new();
+            if interfaces_off != 0 {
+                let ioff = interfaces_off as usize;
+                let count = read_u32(data, ioff)? as usize;
+                for k in 0..count {
+                    let tidx = read_u16(data, ioff + 4 + k * 2)? as usize;
+                    interfaces.push(
+                        types
+                            .get(tidx)
+                            .cloned()
+                            .unwrap_or_else(|| format!("<type@{tidx}>")),
+                    );
+                }
+            }
             classes.push(ClassDef {
                 descriptor,
                 access_flags,
                 superclass,
+                interfaces,
                 class_data_off,
                 direct_methods,
                 virtual_methods,
@@ -229,6 +250,36 @@ impl DexFile {
             methods,
             classes,
         })
+    }
+
+    /// Look up a class definition by type descriptor (milestone 5).
+    pub fn class_def(&self, descriptor: &str) -> Option<&ClassDef> {
+        self.classes.iter().find(|c| c.descriptor == descriptor)
+    }
+
+    /// Search one class's direct + virtual methods for a (name, proto)
+    /// match. Used by the milestone-5 hierarchy-aware method resolution:
+    /// an override in a subclass is a *different* method_idx than the
+    /// base class's, so dispatch matches on name + prototype instead.
+    pub fn find_declared_method(
+        &self,
+        class: &ClassDef,
+        name: &str,
+        proto: &ProtoId,
+    ) -> Option<EncodedMethod> {
+        let matches = |em: &EncodedMethod| {
+            self.methods.get(em.method_idx as usize).is_some_and(|id| {
+                id.name == name
+                    && id.proto.return_type == proto.return_type
+                    && id.proto.parameters == proto.parameters
+            })
+        };
+        class
+            .direct_methods
+            .iter()
+            .chain(class.virtual_methods.iter())
+            .find(|em| matches(em))
+            .cloned()
     }
 
     pub fn find_method(&self, class: &str, name: &str) -> Option<&EncodedMethod> {

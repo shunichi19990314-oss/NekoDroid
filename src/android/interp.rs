@@ -321,7 +321,47 @@ impl Vm {
                 }
             }
             opcodes::CHECK_CAST => {
-                // Soft check: keep object as-is
+                // format 21c: vA = object, BBBB = type idx. Null passes;
+                // a failed check raises a catchable ClassCastException
+                // through the milestone-4 machinery (milestone 5).
+                let v = self.reg(frame_idx, insn.a)?;
+                if !is_null(v) {
+                    let target = self
+                        .dex
+                        .types
+                        .get(insn.b as usize)
+                        .cloned()
+                        .unwrap_or_default();
+                    if !self.value_is_instance(v, &target) {
+                        let src = if self.host.is_array_ref(v) {
+                            "array".to_string()
+                        } else {
+                            crate::android::hle::dotted_name(
+                                &self.host.class_of(v).unwrap_or_default(),
+                            )
+                        };
+                        return Err(AndroidError::Throw {
+                            class: "Ljava/lang/ClassCastException;".into(),
+                            message: format!(
+                                "{src} cannot be cast to {}",
+                                crate::android::hle::dotted_name(&target)
+                            ),
+                        });
+                    }
+                }
+                self.stack[frame_idx].pc += insn.size;
+            }
+            opcodes::INSTANCE_OF => {
+                // format 22c: vA = dest, vB = object, CCCC = type idx.
+                let v = self.reg(frame_idx, insn.b)?;
+                let target = self
+                    .dex
+                    .types
+                    .get(insn.c as usize)
+                    .cloned()
+                    .unwrap_or_default();
+                let hit = self.value_is_instance(v, &target);
+                self.set_reg(frame_idx, insn.a, Value::Int(if hit { 1 } else { 0 }))?;
                 self.stack[frame_idx].pc += insn.size;
             }
             opcodes::NEW_ARRAY => {
@@ -963,13 +1003,39 @@ impl Vm {
         None
     }
 
-    /// Is `sub` the same class as `sup` or a descendant of it? Walks
-    /// the DEX superclass chain for classes defined in this DEX and a
-    /// small built-in parent table for the `java.lang` exception
-    /// hierarchy (those classes are not in the DEX). Interfaces are
-    /// not modelled, so an interface-typed handler never matches —
-    /// an honest limit of the current class model.
-    fn class_is_a(&self, sub: &str, sup: &str) -> bool {
+    /// Is `sub` assignable to `sup`? Walks the superclass chain —
+    /// DEX `super_class_idx` for classes defined in this DEX plus the
+    /// built-in parent table for framework classes — and, when `sup`
+    /// is an interface, the interface closure of every class on that
+    /// chain (DEX-declared `interfaces_off` type lists plus the
+    /// built-in interface table). Used by exception-handler matching,
+    /// `instance-of`, and `check-cast` (milestone 5).
+    pub(crate) fn class_is_a(&self, sub: &str, sup: &str) -> bool {
+        // Every reference type is an Object.
+        if sup == "Ljava/lang/Object;" {
+            return true;
+        }
+        if self.super_chain_contains(sub, sup) {
+            return true;
+        }
+        if self.is_interface_type(sup) {
+            // Check the interfaces of `sub` and of each superclass.
+            let mut cur = Some(sub.to_string());
+            for _ in 0..128 {
+                let Some(c) = cur else { break };
+                for iface in self.interfaces_of(&c) {
+                    if self.interface_is_a(&iface, sup, 0) {
+                        return true;
+                    }
+                }
+                cur = self.parent_of(&c);
+            }
+        }
+        false
+    }
+
+    /// Superclass-chain membership only (no interface logic).
+    fn super_chain_contains(&self, sub: &str, sup: &str) -> bool {
         let mut cur = sub.to_string();
         for _ in 0..128 {
             if cur == sup {
@@ -983,6 +1049,50 @@ impl Vm {
         false
     }
 
+    /// Is `iface` the same interface as `target` or a subinterface of
+    /// it? An interface's own "superclass" slot in the DEX names
+    /// `java.lang.Object`, so subinterface relations come from the
+    /// interface's own declared interface list.
+    fn interface_is_a(&self, iface: &str, target: &str, depth: usize) -> bool {
+        if iface == target {
+            return true;
+        }
+        if depth > 16 {
+            return false;
+        }
+        self.interfaces_of(iface)
+            .iter()
+            .any(|parent| self.interface_is_a(parent, target, depth + 1))
+    }
+
+    /// Interfaces directly declared by a class: the DEX class def's
+    /// interface list when the class is in this DEX, plus the built-in
+    /// table for well-known classes.
+    fn interfaces_of(&self, class: &str) -> Vec<String> {
+        let mut out: Vec<String> = builtin_interfaces(class)
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        if let Some(def) = self.dex.class_def(class) {
+            for i in &def.interfaces {
+                if !out.contains(i) {
+                    out.push(i.clone());
+                }
+            }
+        }
+        out
+    }
+
+    /// Is this type descriptor an interface? DEX class defs carry the
+    /// ACC_INTERFACE flag (0x0200); well-known framework interfaces
+    /// are tabulated.
+    fn is_interface_type(&self, desc: &str) -> bool {
+        if let Some(def) = self.dex.class_def(desc) {
+            return def.access_flags & 0x0200 != 0;
+        }
+        builtin_is_interface(desc)
+    }
+
     fn parent_of(&self, class: &str) -> Option<String> {
         if let Some(c) = self.dex.classes.iter().find(|c| c.descriptor == class) {
             if let Some(s) = &c.superclass {
@@ -990,6 +1100,95 @@ impl Vm {
             }
         }
         builtin_parent(class).map(|s| s.to_string())
+    }
+
+    /// Milestone-5 virtual method resolution: starting at
+    /// `start_class`, walk the superclass chain and return the first
+    /// declared method matching the reference's name + prototype.
+    /// This is how an override in a subclass wins over the base
+    /// implementation, and how a method defined only on a base class
+    /// is found for a subclass receiver. Returns the encoded method
+    /// (whose own method_idx identifies the resolved implementation).
+    fn resolve_virtual(
+        &self,
+        start_class: &str,
+        method: &crate::android::dex::MethodId,
+    ) -> Option<EncodedMethod> {
+        let mut cur = Some(start_class.to_string());
+        for _ in 0..128 {
+            let c = cur?;
+            if let Some(def) = self.dex.class_def(&c) {
+                if let Some(em) = self.dex.find_declared_method(def, &method.name, &method.proto)
+                {
+                    return Some(em);
+                }
+            }
+            cur = self.parent_of(&c);
+        }
+        None
+    }
+
+    /// `instance-of` semantics for a reference value against a target
+    /// type descriptor (milestone 5). Null is never an instance.
+    /// Arrays: per the Java spec an array is an instance of `Object`,
+    /// `Cloneable`, and `Serializable`; the HLE heap does not record
+    /// an array's component type, so array-to-array checks answer
+    /// false (documented limit). Non-array objects against an array
+    /// target are false.
+    fn value_is_instance(&self, v: Value, target: &str) -> bool {
+        if is_null(v) {
+            return false;
+        }
+        if self.host.is_array_ref(v) {
+            return matches!(
+                target,
+                "Ljava/lang/Object;" | "Ljava/lang/Cloneable;" | "Ljava/io/Serializable;"
+            );
+        }
+        if target.starts_with('[') {
+            return false;
+        }
+        match self.host.class_of(v) {
+            Some(rc) => self.class_is_a(&rc, target),
+            None => false,
+        }
+    }
+
+    /// Call a method resolved through the hierarchy starting at
+    /// `start_class` (name + prototype match, walking superclasses).
+    /// Used by the runtime's Activity launch path to reach an
+    /// `onCreate` override (milestone 5).
+    pub fn call_resolved(
+        &mut self,
+        start_class: &str,
+        name: &str,
+        params: &[&str],
+        ret: &str,
+        args: &[Value],
+    ) -> Result<()> {
+        let proto = crate::android::dex::ProtoId {
+            shorty: String::new(),
+            return_type: ret.to_string(),
+            parameters: params.iter().map(|s| s.to_string()).collect(),
+        };
+        let probe = crate::android::dex::MethodId {
+            class: start_class.to_string(),
+            proto,
+            name: name.to_string(),
+        };
+        let em = self
+            .resolve_virtual(start_class, &probe)
+            .ok_or_else(|| {
+                AndroidError::Vm(format!("method not found: {start_class}->{name}"))
+            })?;
+        let code = em
+            .code
+            .clone()
+            .ok_or_else(|| AndroidError::Vm(format!("no code for {start_class}->{name}")))?;
+        self.push_frame(em.method_idx, code, args, 0)?;
+        self.halted = false;
+        self.halt_reason = None;
+        Ok(())
     }
 
     /// Execute `packed-switch` / `sparse-switch`. Payload layouts
@@ -1223,12 +1422,57 @@ impl Vm {
             return Ok(());
         }
 
-        // Call into DEX method if present.
-        if let Some(em) = find_encoded(&self.dex, insn.b) {
+        // Call into DEX code (milestone-5 dispatch):
+        // - invoke-virtual / invoke-interface resolve against the
+        //   receiver's *runtime* class, walking the superclass chain,
+        //   so overrides win and base-class methods are found on
+        //   subclass instances. A null receiver raises NPE, as ART
+        //   does. Interface *default* methods are not modelled: an
+        //   interface method with no implementation on the receiver's
+        //   class chain falls through to the stub below.
+        // - invoke-super starts resolution at the superclass of the
+        //   calling class. The frame's method class is the resolved
+        //   defining class of the executing method, which is the
+        //   correct anchor when the method was itself resolved; for
+        //   frames entered by exact reference it equals the reference
+        //   class — the documented approximation.
+        // - invoke-direct / invoke-static keep exact method-idx
+        //   resolution (constructors and privates are not virtual).
+        let resolved: Option<EncodedMethod> = match insn.op {
+            opcodes::INVOKE_VIRTUAL
+            | opcodes::INVOKE_INTERFACE
+            | opcodes::INVOKE_VIRTUAL_RANGE
+            | opcodes::INVOKE_INTERFACE_RANGE => {
+                let recv = args.first().copied().unwrap_or(Value::Obj(0));
+                if is_null(recv) {
+                    return Err(npe_throw(&format!(
+                        "invoke on null receiver: {}->{}",
+                        method.class, method.name
+                    )));
+                }
+                match self.host.class_of(recv) {
+                    Some(rc) => self.resolve_virtual(&rc, &method),
+                    None => None,
+                }
+            }
+            opcodes::INVOKE_SUPER | opcodes::INVOKE_SUPER_RANGE => {
+                let frame_class = self
+                    .dex
+                    .method_id(self.stack[frame_idx].method_idx)
+                    .map(|m| m.class.clone())
+                    .unwrap_or_else(|| method.class.clone());
+                match self.parent_of(&frame_class) {
+                    Some(start) => self.resolve_virtual(&start, &method),
+                    None => None,
+                }
+            }
+            _ => find_encoded(&self.dex, insn.b).cloned(),
+        };
+        if let Some(em) = resolved {
             if let Some(code) = em.code.clone() {
                 let invoke_pc = self.stack[frame_idx].pc;
                 self.stack[frame_idx].pc += insn.size;
-                self.push_frame(insn.b, code, &args, invoke_pc)?;
+                self.push_frame(em.method_idx, code, &args, invoke_pc)?;
                 return Ok(());
             }
         }
@@ -1361,10 +1605,10 @@ fn fcmp(x: f64, y: f64, nan_is_greater: bool) -> i32 {
     }
 }
 
-/// Superclass of the well-known `java.lang` classes for handler
-/// matching. The framework classes are not in the DEX, so their part
-/// of the hierarchy is tabulated here; classes defined in the DEX use
-/// their own `super_class_idx` instead (see `Vm::parent_of`).
+/// Superclass of the well-known `java.lang` / framework classes.
+/// The framework classes are not in the DEX, so their part of the
+/// hierarchy is tabulated here; classes defined in the DEX use their
+/// own `super_class_idx` instead (see `Vm::parent_of`).
 fn builtin_parent(class: &str) -> Option<&'static str> {
     Some(match class {
         "Ljava/lang/Throwable;" => "Ljava/lang/Object;",
@@ -1382,8 +1626,54 @@ fn builtin_parent(class: &str) -> Option<&'static str> {
         "Ljava/lang/IllegalStateException;" => "Ljava/lang/RuntimeException;",
         "Ljava/lang/UnsupportedOperationException;" => "Ljava/lang/RuntimeException;",
         "Ljava/io/IOException;" => "Ljava/lang/Exception;",
+        "Ljava/lang/String;" => "Ljava/lang/Object;",
+        "Ljava/lang/StringBuilder;" => "Ljava/lang/Object;",
+        "Ljava/lang/StringBuffer;" => "Ljava/lang/Object;",
+        // Android framework chain used by the milestone-5 launch path.
+        "Landroid/app/Activity;" => "Landroid/content/ContextThemeWrapper;",
+        "Landroid/content/ContextThemeWrapper;" => "Landroid/content/ContextWrapper;",
+        "Landroid/content/ContextWrapper;" => "Landroid/content/Context;",
+        "Landroid/content/Context;" => "Ljava/lang/Object;",
+        "Landroid/view/View;" => "Ljava/lang/Object;",
+        "Landroid/view/ViewGroup;" => "Landroid/view/View;",
+        "Landroid/widget/TextView;" => "Landroid/view/View;",
+        "Landroid/widget/Button;" => "Landroid/widget/TextView;",
+        "Landroid/widget/EditText;" => "Landroid/widget/TextView;",
+        "Landroid/widget/LinearLayout;" => "Landroid/view/ViewGroup;",
+        "Landroid/widget/FrameLayout;" => "Landroid/view/ViewGroup;",
+        "Landroid/os/Bundle;" => "Ljava/lang/Object;",
         _ => return None,
     })
+}
+
+/// Interfaces implemented by the well-known classes (milestone 5).
+/// Only the ones a hello-world-scale program can observe through
+/// `instance-of` / `check-cast` / catch matching are tabulated.
+fn builtin_interfaces(class: &str) -> &'static [&'static str] {
+    match class {
+        "Ljava/lang/String;" => &[
+            "Ljava/lang/CharSequence;",
+            "Ljava/io/Serializable;",
+            "Ljava/lang/Comparable;",
+        ],
+        "Ljava/lang/StringBuilder;" | "Ljava/lang/StringBuffer;" => {
+            &["Ljava/lang/CharSequence;", "Ljava/io/Serializable;"]
+        }
+        _ => &[],
+    }
+}
+
+/// Is this descriptor a well-known interface type (not present in the
+/// DEX, so `class_is_a` cannot learn it from a class def)?
+fn builtin_is_interface(class: &str) -> bool {
+    matches!(
+        class,
+        "Ljava/lang/CharSequence;"
+            | "Ljava/io/Serializable;"
+            | "Ljava/lang/Comparable;"
+            | "Ljava/lang/Cloneable;"
+            | "Landroid/view/View$OnClickListener;"
+    )
 }
 
 /// Apply the load-time narrowing of the sub-int field opcodes: boolean
