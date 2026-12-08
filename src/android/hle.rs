@@ -17,6 +17,9 @@ pub struct HleHost {
 #[derive(Debug, Clone)]
 pub enum HleObject {
     String(String),
+    /// Mutable backing buffer of a `java.lang.StringBuilder` /
+    /// `java.lang.StringBuffer` (the two are interchangeable at HLE level).
+    StringBuilder(String),
     Instance { class: String, fields: Vec<(u32, Value)> },
     Array { len: i32, elems: Vec<Value> },
     Null,
@@ -156,6 +159,106 @@ impl HleHost {
         }
     }
 
+    /// Slot index of the object behind `v`, if it is a live object ref.
+    fn obj_slot(&self, v: Value) -> Option<usize> {
+        match v {
+            Value::Obj(i) if i > 0 => {
+                let slot = (i - 1) as usize;
+                if slot < self.objects.len() {
+                    Some(slot)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// Contents of a string-like object (`String` or a string builder),
+    /// cloned. `None` for anything else, including null.
+    pub fn string_content(&self, v: Value) -> Option<String> {
+        match self.obj_slot(v) {
+            Some(slot) => match &self.objects[slot] {
+                HleObject::String(s) | HleObject::StringBuilder(s) => Some(s.clone()),
+                _ => None,
+            },
+            None => None,
+        }
+    }
+
+    /// Java `String.valueOf(Object)` semantics: null prints as `"null"`,
+    /// strings and builders give their contents, ints their decimal form,
+    /// and any other object falls back to the default `Class@hash` shape.
+    pub fn value_of_string(&self, v: Value) -> String {
+        match v {
+            Value::Obj(0) => "null".to_string(),
+            Value::Int(n) => n.to_string(),
+            Value::Obj(_) => match self.obj_slot(v) {
+                Some(slot) => match &self.objects[slot] {
+                    HleObject::String(s) | HleObject::StringBuilder(s) => s.clone(),
+                    HleObject::Instance { class, .. } => {
+                        format!("{}@{:x}", dotted_name(class), slot + 1)
+                    }
+                    HleObject::Array { .. } => format!("[array]@{:x}", slot + 1),
+                    HleObject::Null => "null".to_string(),
+                },
+                None => "null".to_string(),
+            },
+        }
+    }
+
+    /// Interpret an HLE array object as a Java `char[]`.
+    pub fn char_array_string(&self, v: Value) -> String {
+        match self.obj_slot(v) {
+            Some(slot) => match &self.objects[slot] {
+                HleObject::Array { elems, .. } => elems
+                    .iter()
+                    .map(|e| char::from_u32(e.as_int() as u16 as u32).unwrap_or('\u{fffd}'))
+                    .collect(),
+                _ => String::new(),
+            },
+            None => String::new(),
+        }
+    }
+
+    /// Ensure the object behind `v` is a string builder buffer, converting
+    /// a fresh `Instance` (post `new-instance`, pre-`<init>`) on first use.
+    fn builder_slot(&mut self, v: Value) -> Option<usize> {
+        let slot = self.obj_slot(v)?;
+        match &self.objects[slot] {
+            HleObject::StringBuilder(_) => Some(slot),
+            HleObject::Instance { class, .. } if is_builder_class(class) => {
+                self.objects[slot] = HleObject::StringBuilder(String::new());
+                Some(slot)
+            }
+            _ => None,
+        }
+    }
+
+    /// Replace a builder object's contents. False if `v` is not a builder.
+    fn builder_set(&mut self, v: Value, content: String) -> bool {
+        match self.builder_slot(v) {
+            Some(slot) => {
+                self.objects[slot] = HleObject::StringBuilder(content);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Append text to a builder object. False if `v` is not a builder.
+    fn builder_push(&mut self, v: Value, text: &str) -> bool {
+        match self.builder_slot(v) {
+            Some(slot) => {
+                if let HleObject::StringBuilder(s) = &mut self.objects[slot] {
+                    s.push_str(text);
+                }
+                true
+            }
+            None => false,
+        }
+    }
+
     pub fn log_line(&mut self, line: impl Into<String>) {
         let line = line.into();
         self.logs.push(line.clone());
@@ -180,26 +283,23 @@ impl HleHost {
         if class == "Landroid/util/Log;" {
             let msg = args
                 .get(1)
-                .and_then(|v| self.get_string(*v).map(|s| s.to_string()))
-                .or_else(|| args.first().and_then(|v| self.get_string(*v).map(|s| s.to_string())))
+                .and_then(|v| self.string_content(*v))
+                .or_else(|| args.first().and_then(|v| self.string_content(*v)))
                 .unwrap_or_else(|| "<null>".into());
             let tag = args
                 .first()
-                .and_then(|v| self.get_string(*v).map(|s| s.to_string()))
+                .and_then(|v| self.string_content(*v))
                 .unwrap_or_else(|| "App".into());
             self.log_line(format!("[{tag}] {msg}"));
             return Some(Value::Int(0));
         }
 
-        // System.out.println
-        if (class == "Ljava/io/PrintStream;" && name == "println")
-            || (class == "Lnekodroid/Hle;" && name == "println")
+        // System.out.print / println, all overloads (formatted by proto)
+        if (class == "Ljava/io/PrintStream;" || class == "Lnekodroid/Hle;")
+            && (name == "println" || name == "print")
         {
-            let msg = args
-                .last()
-                .and_then(|v| self.get_string(*v).map(|s| s.to_string()))
-                .unwrap_or_else(|| "<null>".into());
-            self.log_line(msg);
+            let line = self.format_print_value(method, args);
+            self.log_line(line);
             return Some(Value::Int(0));
         }
 
@@ -220,6 +320,18 @@ impl HleHost {
             self.canvas_text = msg.clone();
             self.log_line(format!("TextView: {msg}"));
             return Some(Value::Int(0));
+        }
+
+        // java.lang string family: String, StringBuilder/StringBuffer,
+        // CharSequence. Must run before the generic <init> stub below.
+        if let Some(v) = self.try_invoke_string(method, args) {
+            return Some(v);
+        }
+        if let Some(v) = self.try_invoke_string_builder(method, args) {
+            return Some(v);
+        }
+        if let Some(v) = self.try_invoke_char_sequence(method, args) {
+            return Some(v);
         }
 
         // Activity.<init> / Object.<init>
@@ -244,5 +356,592 @@ impl HleHost {
         }
 
         None
+    }
+
+    /// Format the argument of a `print`/`println` call according to the
+    /// overload in the method proto (the old stub printed `<null>` for
+    /// every non-String overload). `args` may include the receiver as
+    /// `args[0]` for instance calls; wide parameters occupy two slots.
+    fn format_print_value(&self, method: &MethodId, args: &[Value]) -> String {
+        let params = &method.proto.parameters;
+        if params.is_empty() {
+            return String::new();
+        }
+        let width: usize = params
+            .iter()
+            .map(|p| if p == "J" || p == "D" { 2 } else { 1 })
+            .sum();
+        let start = args.len().saturating_sub(width);
+        let first = args.get(start).copied().unwrap_or(Value::Obj(0));
+        match params.last().map(|s| s.as_str()) {
+            Some("Z") => bool_text(first.as_int()),
+            Some("C") => char_text(first.as_int()),
+            Some("I") | Some("S") | Some("B") => first.as_int().to_string(),
+            Some("J") => wide_pair(args, start).to_string(),
+            Some("F") => f32::from_bits(first.as_int() as u32).to_string(),
+            Some("D") => f64::from_bits(wide_pair(args, start) as u64).to_string(),
+            _ => self.value_of_string(first),
+        }
+    }
+
+    /// `java.lang.String` HLE: `valueOf` overloads, constructors, and the
+    /// core instance methods real code chains on strings.
+    fn try_invoke_string(&mut self, method: &MethodId, args: &[Value]) -> Option<Value> {
+        if method.class != "Ljava/lang/String;" {
+            return None;
+        }
+        let name = method.name.as_str();
+        let params = &method.proto.parameters;
+
+        if name == "valueOf" {
+            let text = match params.first().map(|s| s.as_str()) {
+                Some("I") | Some("S") | Some("B") => args.first()?.as_int().to_string(),
+                Some("Z") => bool_text(args.first()?.as_int()),
+                Some("C") => char_text(args.first()?.as_int()),
+                Some("J") => wide_pair(args, 0).to_string(),
+                Some("F") => f32::from_bits(args.first()?.as_int() as u32).to_string(),
+                Some("D") => f64::from_bits(wide_pair(args, 0) as u64).to_string(),
+                Some("Ljava/lang/Object;") => {
+                    let a = *args.first()?;
+                    if self.get_string(a).is_some() {
+                        // String.valueOf(String) returns the string itself.
+                        return Some(a);
+                    }
+                    self.value_of_string(a)
+                }
+                Some("[C") => self.char_array_string(*args.first()?),
+                _ => return None,
+            };
+            return Some(self.alloc_string(text));
+        }
+
+        let recv = *args.first()?;
+
+        if name == "<init>" {
+            // `new String(...)` starts life as a plain Instance; convert it
+            // into a real String object holding the copied contents.
+            let content = match params.first().map(|s| s.as_str()) {
+                None => String::new(),
+                Some("Ljava/lang/String;") => args
+                    .get(1)
+                    .and_then(|v| self.get_string(*v))
+                    .map(|s| s.to_string())
+                    .unwrap_or_default(),
+                Some("Ljava/lang/CharSequence;") => args
+                    .get(1)
+                    .and_then(|v| self.string_content(*v))
+                    .unwrap_or_default(),
+                Some("[C") => args
+                    .get(1)
+                    .map(|v| self.char_array_string(*v))
+                    .unwrap_or_default(),
+                _ => return None,
+            };
+            let slot = self.obj_slot(recv)?;
+            let obj = &mut self.objects[slot];
+            if matches!(obj, HleObject::Instance { .. } | HleObject::String(_)) {
+                *obj = HleObject::String(content);
+                return Some(Value::Int(0));
+            }
+            return None;
+        }
+
+        let s = self.get_string(recv)?.to_string();
+        match name {
+            "length" => Some(Value::Int(utf16_len(&s))),
+            "isEmpty" => Some(Value::Int(if s.is_empty() { 1 } else { 0 })),
+            "charAt" => Some(Value::Int(utf16_unit(&s, args.get(1)?.as_int()))),
+            "equals" => {
+                let other = args.get(1).copied().unwrap_or(Value::Obj(0));
+                let eq = other == recv || self.get_string(other) == Some(s.as_str());
+                Some(Value::Int(if eq { 1 } else { 0 }))
+            }
+            "hashCode" => Some(Value::Int(java_string_hash(&s))),
+            "concat" => {
+                let other = args.get(1).copied().unwrap_or(Value::Obj(0));
+                match self.get_string(other) {
+                    Some(t) => {
+                        let mut out = s;
+                        out.push_str(t);
+                        Some(self.alloc_string(out))
+                    }
+                    // Java would throw NPE on concat(null); stay lenient.
+                    None => Some(recv),
+                }
+            }
+            "substring" => {
+                let begin = args.get(1)?.as_int();
+                let end = if params.len() > 1 {
+                    args.get(2)?.as_int()
+                } else {
+                    utf16_len(&s)
+                };
+                Some(self.alloc_string(utf16_substring(&s, begin, end)))
+            }
+            "toString" => Some(recv),
+            _ => None,
+        }
+    }
+
+    /// `java.lang.StringBuilder` HLE (`StringBuffer` is dispatched through
+    /// the same code; the two are interchangeable at this fidelity).
+    fn try_invoke_string_builder(
+        &mut self,
+        method: &MethodId,
+        args: &[Value],
+    ) -> Option<Value> {
+        if !is_builder_class(&method.class) {
+            return None;
+        }
+        let recv = *args.first()?;
+        let name = method.name.as_str();
+        let p0 = method.proto.parameters.first().map(|s| s.as_str());
+
+        match name {
+            "<init>" => {
+                let content = match p0 {
+                    None | Some("I") => String::new(),
+                    Some("Ljava/lang/String;") => args
+                        .get(1)
+                        .and_then(|v| self.get_string(*v))
+                        .map(|s| s.to_string())
+                        .unwrap_or_default(),
+                    Some("Ljava/lang/CharSequence;") => args
+                        .get(1)
+                        .and_then(|v| self.string_content(*v))
+                        .unwrap_or_default(),
+                    _ => return None,
+                };
+                if self.builder_set(recv, content) {
+                    Some(Value::Int(0))
+                } else {
+                    None
+                }
+            }
+            "append" => {
+                let text = match p0 {
+                    Some("Ljava/lang/String;") => args
+                        .get(1)
+                        .and_then(|v| self.get_string(*v))
+                        .map(|s| s.to_string())
+                        .unwrap_or_else(|| "null".to_string()),
+                    Some("Ljava/lang/Object;") => {
+                        self.value_of_string(*args.get(1)?)
+                    }
+                    Some("Ljava/lang/CharSequence;")
+                    | Some("Ljava/lang/StringBuilder;")
+                    | Some("Ljava/lang/StringBuffer;") => {
+                        let a = *args.get(1)?;
+                        self.string_content(a)
+                            .unwrap_or_else(|| self.value_of_string(a))
+                    }
+                    Some("I") | Some("S") | Some("B") => {
+                        args.get(1)?.as_int().to_string()
+                    }
+                    Some("Z") => bool_text(args.get(1)?.as_int()),
+                    Some("C") => char_text(args.get(1)?.as_int()),
+                    Some("J") => wide_pair(args, 1).to_string(),
+                    Some("F") => f32::from_bits(args.get(1)?.as_int() as u32).to_string(),
+                    Some("D") => f64::from_bits(wide_pair(args, 1) as u64).to_string(),
+                    Some("[C") => self.char_array_string(*args.get(1)?),
+                    _ => return None,
+                };
+                // append returns `this` so chains keep working.
+                if self.builder_push(recv, &text) {
+                    Some(recv)
+                } else {
+                    None
+                }
+            }
+            "toString" => {
+                self.builder_slot(recv)?;
+                let content = self.string_content(recv)?;
+                Some(self.alloc_string(content))
+            }
+            "length" => {
+                self.builder_slot(recv)?;
+                let content = self.string_content(recv)?;
+                Some(Value::Int(utf16_len(&content)))
+            }
+            "charAt" => {
+                self.builder_slot(recv)?;
+                let content = self.string_content(recv)?;
+                Some(Value::Int(utf16_unit(&content, args.get(1)?.as_int())))
+            }
+            _ => None,
+        }
+    }
+
+    /// `java.lang.CharSequence` interface calls on string-like receivers.
+    fn try_invoke_char_sequence(
+        &mut self,
+        method: &MethodId,
+        args: &[Value],
+    ) -> Option<Value> {
+        if method.class != "Ljava/lang/CharSequence;" {
+            return None;
+        }
+        let recv = *args.first()?;
+        let content = self.string_content(recv)?;
+        match method.name.as_str() {
+            "length" => Some(Value::Int(utf16_len(&content))),
+            "charAt" => Some(Value::Int(utf16_unit(
+                &content,
+                args.get(1)?.as_int(),
+            ))),
+            "toString" => Some(self.alloc_string(content)),
+            "subSequence" => {
+                let begin = args.get(1)?.as_int();
+                let end = args.get(2)?.as_int();
+                Some(self.alloc_string(utf16_substring(&content, begin, end)))
+            }
+            _ => None,
+        }
+    }
+}
+
+fn is_builder_class(class: &str) -> bool {
+    matches!(
+        class,
+        "Ljava/lang/StringBuilder;" | "Ljava/lang/StringBuffer;"
+    )
+}
+
+fn bool_text(n: i32) -> String {
+    if n != 0 {
+        "true".to_string()
+    } else {
+        "false".to_string()
+    }
+}
+
+fn char_text(n: i32) -> String {
+    char::from_u32(n as u16 as u32)
+        .unwrap_or('\u{fffd}')
+        .to_string()
+}
+
+/// Combine the two registers a wide (`long`/`double`) argument occupies
+/// in an invoke into one 64-bit value. The VM has no wide `Value` yet, so
+/// HLE entry points that take a wide parameter reassemble it at the
+/// boundary instead of reading only the low half.
+fn wide_pair(args: &[Value], start: usize) -> i64 {
+    let lo = args.get(start).map(|v| v.as_int()).unwrap_or(0);
+    let hi = args.get(start + 1).map(|v| v.as_int()).unwrap_or(0);
+    ((hi as i64) << 32) | (lo as u32 as i64)
+}
+
+/// Java strings are UTF-16: length/charAt/substring count code units.
+fn utf16_len(s: &str) -> i32 {
+    s.encode_utf16().count() as i32
+}
+
+fn utf16_unit(s: &str, idx: i32) -> i32 {
+    if idx < 0 {
+        return 0;
+    }
+    s.encode_utf16()
+        .nth(idx as usize)
+        .map(|u| u as i32)
+        .unwrap_or(0)
+}
+
+fn utf16_substring(s: &str, begin: i32, end: i32) -> String {
+    let units: Vec<u16> = s.encode_utf16().collect();
+    let b = (begin.max(0) as usize).min(units.len());
+    let e = (end.max(0) as usize).clamp(b, units.len());
+    String::from_utf16_lossy(&units[b..e])
+}
+
+/// `java.lang.String.hashCode`: h = 31*h + unit over UTF-16 code units.
+fn java_string_hash(s: &str) -> i32 {
+    let mut h: i32 = 0;
+    for u in s.encode_utf16() {
+        h = h.wrapping_mul(31).wrapping_add(u as i32);
+    }
+    h
+}
+
+/// `Ljava/lang/String;` -> `java.lang.String` (for default toString).
+fn dotted_name(desc: &str) -> String {
+    let core = desc
+        .strip_prefix('L')
+        .and_then(|s| s.strip_suffix(';'))
+        .unwrap_or(desc);
+    core.replace('/', ".")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::android::dex::ProtoId;
+
+    const SB: &str = "Ljava/lang/StringBuilder;";
+    const STR: &str = "Ljava/lang/String;";
+
+    fn mid(class: &str, name: &str, ret: &str, params: &[&str]) -> MethodId {
+        MethodId {
+            class: class.to_string(),
+            name: name.to_string(),
+            proto: ProtoId {
+                shorty: String::new(),
+                return_type: ret.to_string(),
+                parameters: params.iter().map(|s| s.to_string()).collect(),
+            },
+        }
+    }
+
+    fn new_builder(host: &mut HleHost) -> Value {
+        let sb = host.alloc_instance(SB.to_string());
+        let r = host.try_invoke(&mid(SB, "<init>", "V", &[]), &[sb]);
+        assert_eq!(r, Some(Value::Int(0)));
+        sb
+    }
+
+    #[test]
+    fn string_builder_append_chain_and_tostring() {
+        let mut host = HleHost::default();
+        let sb = new_builder(&mut host);
+
+        let hello = host.alloc_string("Hello".to_string());
+        let r = host.try_invoke(
+            &mid(SB, "append", SB, &["Ljava/lang/String;"]),
+            &[sb, hello],
+        );
+        assert_eq!(r, Some(sb), "append returns this");
+
+        let r = host.try_invoke(&mid(SB, "append", SB, &["I"]), &[sb, Value::Int(-42)]);
+        assert_eq!(r, Some(sb));
+
+        let bang = host.try_invoke(
+            &mid(SB, "append", SB, &["C"]),
+            &[sb, Value::Int('!' as i32)],
+        );
+        assert_eq!(bang, Some(sb));
+
+        let out = host
+            .try_invoke(&mid(SB, "toString", STR, &[]), &[sb])
+            .expect("toString");
+        assert_eq!(host.get_string(out), Some("Hello-42!"));
+
+        let len = host
+            .try_invoke(&mid(SB, "length", "I", &[]), &[sb])
+            .expect("length");
+        assert_eq!(len, Value::Int(9));
+    }
+
+    #[test]
+    fn string_builder_init_from_string_and_null_append() {
+        let mut host = HleHost::default();
+        let sb = host.alloc_instance(SB.to_string());
+        let seed = host.alloc_string("seed".to_string());
+        let r = host.try_invoke(
+            &mid(SB, "<init>", "V", &["Ljava/lang/String;"]),
+            &[sb, seed],
+        );
+        assert_eq!(r, Some(Value::Int(0)));
+
+        // append((String) null) appends the text "null", as in Java.
+        let r = host.try_invoke(
+            &mid(SB, "append", SB, &["Ljava/lang/String;"]),
+            &[sb, Value::Obj(0)],
+        );
+        assert_eq!(r, Some(sb));
+        let out = host
+            .try_invoke(&mid(SB, "toString", STR, &[]), &[sb])
+            .expect("toString");
+        assert_eq!(host.get_string(out), Some("seednull"));
+    }
+
+    #[test]
+    fn string_builder_append_object_and_wide() {
+        let mut host = HleHost::default();
+        let sb = new_builder(&mut host);
+        // append(Object) on a nested builder uses its contents.
+        let inner = new_builder(&mut host);
+        let x = host.alloc_string("in".to_string());
+        host.try_invoke(&mid(SB, "append", SB, &["Ljava/lang/String;"]), &[inner, x]);
+        let r = host.try_invoke(
+            &mid(SB, "append", SB, &["Ljava/lang/Object;"]),
+            &[sb, inner],
+        );
+        assert_eq!(r, Some(sb));
+        // append(long): the wide arg arrives as (lo, hi) register pair.
+        let r = host.try_invoke(
+            &mid(SB, "append", SB, &["J"]),
+            &[sb, Value::Int(0), Value::Int(1)],
+        );
+        assert_eq!(r, Some(sb));
+        let out = host
+            .try_invoke(&mid(SB, "toString", STR, &[]), &[sb])
+            .expect("toString");
+        assert_eq!(host.get_string(out), Some("in4294967296"));
+    }
+
+    #[test]
+    fn string_buffer_is_an_alias() {
+        let mut host = HleHost::default();
+        let sb = host.alloc_instance("Ljava/lang/StringBuffer;".to_string());
+        let r = host.try_invoke(
+            &mid("Ljava/lang/StringBuffer;", "<init>", "V", &[]),
+            &[sb],
+        );
+        assert_eq!(r, Some(Value::Int(0)));
+        let a = host.alloc_string("buf".to_string());
+        let r = host.try_invoke(
+            &mid(
+                "Ljava/lang/StringBuffer;",
+                "append",
+                "Ljava/lang/StringBuffer;",
+                &["Ljava/lang/String;"],
+            ),
+            &[sb, a],
+        );
+        assert_eq!(r, Some(sb));
+        let out = host
+            .try_invoke(&mid("Ljava/lang/StringBuffer;", "toString", STR, &[]), &[sb])
+            .expect("toString");
+        assert_eq!(host.get_string(out), Some("buf"));
+    }
+
+    #[test]
+    fn string_basics() {
+        let mut host = HleHost::default();
+        let s = host.alloc_string("Hello".to_string());
+
+        let len = host.try_invoke(&mid(STR, "length", "I", &[]), &[s]);
+        assert_eq!(len, Some(Value::Int(5)));
+        let empty = host.try_invoke(&mid(STR, "isEmpty", "Z", &[]), &[s]);
+        assert_eq!(empty, Some(Value::Int(0)));
+        let ch = host.try_invoke(&mid(STR, "charAt", "C", &["I"]), &[s, Value::Int(1)]);
+        assert_eq!(ch, Some(Value::Int('e' as i32)));
+        // Known Java value: "Hello".hashCode() == 69609650.
+        let hash = host.try_invoke(&mid(STR, "hashCode", "I", &[]), &[s]);
+        assert_eq!(hash, Some(Value::Int(69609650)));
+
+        let same = host.alloc_string("Hello".to_string());
+        let diff = host.alloc_string("Hellp".to_string());
+        let eq = mid(STR, "equals", "Z", &["Ljava/lang/Object;"]);
+        assert_eq!(host.try_invoke(&eq, &[s, same]), Some(Value::Int(1)));
+        assert_eq!(host.try_invoke(&eq, &[s, diff]), Some(Value::Int(0)));
+        assert_eq!(host.try_invoke(&eq, &[s, Value::Obj(0)]), Some(Value::Int(0)));
+        assert_eq!(host.try_invoke(&eq, &[s, s]), Some(Value::Int(1)));
+    }
+
+    #[test]
+    fn string_concat_and_substring() {
+        let mut host = HleHost::default();
+        let s = host.alloc_string("Hello, count=42".to_string());
+        let bang = host.alloc_string("!".to_string());
+        let out = host
+            .try_invoke(&mid(STR, "concat", STR, &["Ljava/lang/String;"]), &[s, bang])
+            .expect("concat");
+        assert_eq!(host.get_string(out), Some("Hello, count=42!"));
+
+        let sub = host
+            .try_invoke(
+                &mid(STR, "substring", STR, &["I", "I"]),
+                &[s, Value::Int(7), Value::Int(12)],
+            )
+            .expect("substring(7,12)");
+        assert_eq!(host.get_string(sub), Some("count"));
+        let tail = host
+            .try_invoke(&mid(STR, "substring", STR, &["I"]), &[s, Value::Int(13)])
+            .expect("substring(13)");
+        assert_eq!(host.get_string(tail), Some("42"));
+    }
+
+    #[test]
+    fn string_valueof_overloads() {
+        let mut host = HleHost::default();
+        let v = host
+            .try_invoke(&mid(STR, "valueOf", STR, &["I"]), &[Value::Int(-7)])
+            .expect("valueOf(int)");
+        assert_eq!(host.get_string(v), Some("-7"));
+        let v = host
+            .try_invoke(&mid(STR, "valueOf", STR, &["Z"]), &[Value::Int(1)])
+            .expect("valueOf(boolean)");
+        assert_eq!(host.get_string(v), Some("true"));
+        // valueOf(long) reassembles the (lo, hi) register pair: -1.
+        let v = host
+            .try_invoke(
+                &mid(STR, "valueOf", STR, &["J"]),
+                &[Value::Int(-1), Value::Int(-1)],
+            )
+            .expect("valueOf(long)");
+        assert_eq!(host.get_string(v), Some("-1"));
+        // valueOf(Object) on null and on a String (identity).
+        let v = host
+            .try_invoke(
+                &mid(STR, "valueOf", STR, &["Ljava/lang/Object;"]),
+                &[Value::Obj(0)],
+            )
+            .expect("valueOf(null)");
+        assert_eq!(host.get_string(v), Some("null"));
+        let s = host.alloc_string("same".to_string());
+        let v = host
+            .try_invoke(
+                &mid(STR, "valueOf", STR, &["Ljava/lang/Object;"]),
+                &[s],
+            )
+            .expect("valueOf(String)");
+        assert_eq!(v, s);
+    }
+
+    #[test]
+    fn string_init_converts_instance() {
+        let mut host = HleHost::default();
+        let obj = host.alloc_instance(STR.to_string());
+        let seed = host.alloc_string("copied".to_string());
+        let r = host.try_invoke(
+            &mid(STR, "<init>", "V", &["Ljava/lang/String;"]),
+            &[obj, seed],
+        );
+        assert_eq!(r, Some(Value::Int(0)));
+        assert_eq!(host.get_string(obj), Some("copied"));
+        let len = host.try_invoke(&mid(STR, "length", "I", &[]), &[obj]);
+        assert_eq!(len, Some(Value::Int(6)));
+    }
+
+    #[test]
+    fn println_overloads_format_by_proto() {
+        let mut host = HleHost::default();
+        let ps = host.alloc_instance("Ljava/io/PrintStream;".to_string());
+        let r = host.try_invoke(
+            &mid("Ljava/io/PrintStream;", "println", "V", &["I"]),
+            &[ps, Value::Int(42)],
+        );
+        assert_eq!(r, Some(Value::Int(0)));
+        // println(Object) on a StringBuilder prints its contents.
+        let sb = new_builder(&mut host);
+        let x = host.alloc_string("built".to_string());
+        host.try_invoke(&mid(SB, "append", SB, &["Ljava/lang/String;"]), &[sb, x]);
+        host.try_invoke(
+            &mid("Ljava/io/PrintStream;", "println", "V", &["Ljava/lang/Object;"]),
+            &[ps, sb],
+        );
+        // println() with no argument prints an empty line.
+        host.try_invoke(&mid("Ljava/io/PrintStream;", "println", "V", &[]), &[ps]);
+        assert_eq!(host.logs, vec!["42", "built", ""]);
+    }
+
+    #[test]
+    fn log_consumes_string_builder_message() {
+        let mut host = HleHost::default();
+        let sb = new_builder(&mut host);
+        let x = host.alloc_string("msg".to_string());
+        host.try_invoke(&mid(SB, "append", SB, &["Ljava/lang/String;"]), &[sb, x]);
+        let tag = host.alloc_string("Tag".to_string());
+        let r = host.try_invoke(
+            &mid(
+                "Landroid/util/Log;",
+                "d",
+                "I",
+                &["Ljava/lang/String;", "Ljava/lang/String;"],
+            ),
+            &[tag, sb],
+        );
+        assert_eq!(r, Some(Value::Int(0)));
+        assert_eq!(host.logs, vec!["[Tag] msg"]);
     }
 }

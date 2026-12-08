@@ -39,12 +39,56 @@ counted loop. The fixture builder (`DexBuilder`) also learned to emit
 `field_ids` and class field lists. Web build (`npm run build`) passes, and
 the live demo is deployed from this fork via GitHub Pages.
 
-### Next (milestone 2 candidates)
+## Milestone 2 — java.lang string HLE (StringBuilder + String)
 
-- Wide values: `move-wide` / `return-wide` / `const-wide` + `long` binops
-  (needs a 64-bit `Value`).
-- `packed-switch` / `sparse-switch` and `fill-array-data` /
-  `filled-new-array` (payload decoding).
+With arithmetic and fields real, the next wall for real APK entry points
+was strings: virtually every `main`/`onCreate` builds UI text and log
+lines with `StringBuilder` append chains, and the HLE had neither a
+builder object nor any `String` methods — and `PrintStream.println`
+printed `<null>` for every non-String overload.
+
+Implemented (see `docs/OPCODE_MVP.md` for the full list):
+
+- **`java.lang.StringBuilder` / `StringBuffer`** backed by a real mutable
+  buffer object in the HLE host: `<init>` (empty / String / CharSequence /
+  capacity), the full `append` overload set (String, Object, CharSequence,
+  StringBuilder/StringBuffer, int, boolean, char, long, float, double,
+  `char[]` — append returns `this`, so chains work), `toString`,
+  `length`, `charAt`.
+- **`java.lang.String`**: constructors that convert the fresh instance
+  into a real String, `length`, `isEmpty`, `charAt`, `equals`, `hashCode`
+  (the real Java algorithm), `concat`, `substring` (both forms),
+  `toString`, and `valueOf` for int, boolean, char, long, float, double,
+  Object, and `char[]`. Indexing follows Java UTF-16 code-unit semantics.
+- **`java.lang.CharSequence`** interface dispatch on string-like
+  receivers (`length`, `charAt`, `subSequence`, `toString`).
+- **`PrintStream.print`/`println`** now format every overload by proto
+  (ints print as numbers, builders as their contents, `println()` as an
+  empty line); `android.util.Log` resolves builder messages too.
+- Wide note: the VM still has no 64-bit `Value`, but HLE entry points
+  that take a `long`/`double` parameter (`append`, `String.valueOf`,
+  `println`) reassemble the (lo, hi) register pair at the HLE boundary,
+  so those overloads produce correct values today.
+
+Tests: `cargo test --lib` went from **185 → 196 passing**, including a
+new end-to-end fixture DEX (`build_strings_dex`) whose `main` builds
+`"Hello, count=42"` via an append chain and prints
+`Hello, count=42, 1, 15, Hello, 7` (built string, equals, length,
+substring, valueOf). Web build (`npm run build`) passes.
+
+### Next (milestone 3 candidates)
+
+- Wide values in the VM core: a 64-bit `Value` variant plus
+  `move-wide` / `return-wide` / `const-wide` and the `long` binops, so
+  DEX methods (not just HLE boundaries) can carry longs. Note the frame
+  argument layout: `push_frame` currently places ins one register each,
+  so wide params in DEX-to-DEX calls need care.
+- Arrays of objects end-to-end: `aget-object`/`aput-object` exist only as
+  the generic int forms today; object arrays plus `filled-new-array` /
+  `fill-array-data` payloads are still missing.
+- Exceptions: `throw`, `move-exception`, and try/catch tables are not
+  parsed yet (the DEX parser skips `tries_size`); faults currently halt
+  the VM. String index/charAt out-of-bounds is lenient (returns 0)
+  precisely because there is no exception machinery to throw into.
+- `packed-switch` / `sparse-switch` payload decoding.
 - `invoke-*/range` (0x74–0x78) for methods with many arguments.
-- More `java.lang` HLE: `StringBuilder` append/toString chains, which most
-  real `onCreate` code hits immediately.

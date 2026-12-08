@@ -181,6 +181,33 @@ mod tests {
     }
 
     #[test]
+    fn strings_dex_exercises_string_hle() {
+        use crate::android::dex::DexFile;
+        use crate::android::fixture;
+        use crate::android::hle::Value;
+        use crate::android::interp::Vm;
+
+        let bytes = fixture::build_strings_dex().expect("strings dex");
+        let dex = DexFile::parse(&bytes).expect("parse");
+        let mut vm = Vm::new(dex);
+        vm.call_method("Lcom/nekodroid/Strings;", "main", &[Value::Obj(0)])
+            .expect("call");
+        let _ = vm.run_batch(10_000).expect("run");
+        assert!(vm.halted, "halt reason: {:?}", vm.halt_reason);
+        assert_eq!(
+            vm.host.logs,
+            vec![
+                "Hello, count=42".to_string(),
+                "1".to_string(),
+                "15".to_string(),
+                "Hello".to_string(),
+                "7".to_string()
+            ],
+            "StringBuilder append chain, equals, length, substring, valueOf"
+        );
+    }
+
+    #[test]
     fn dalvik_lit_and_field_decode() {
         use crate::android::decode;
         use crate::android::opcodes;

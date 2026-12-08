@@ -250,6 +250,137 @@ pub fn build_ops_dex() -> Result<Vec<u8>> {
     Ok(b.finish())
 }
 
+/// Build a DEX exercising the milestone-2 java.lang string HLE:
+/// `Lcom/nekodroid/Strings;.main` builds `"Hello, count=42"` with a
+/// `StringBuilder` append chain (String + int appends), prints it, then
+/// prints the results of `String.equals` (`1`), `String.length` (`15`),
+/// `String.substring(0, 5)` (`Hello`), and `String.valueOf(7)` (`7`).
+pub fn build_strings_dex() -> Result<Vec<u8>> {
+    let mut b = DexBuilder::new();
+    let s_main = b.string("main");
+    let s_init = b.string("<init>");
+    let s_println = b.string("println");
+    let s_print_int = b.string("printInt");
+    let s_append = b.string("append");
+    let s_to_string = b.string("toString");
+    let s_equals = b.string("equals");
+    let s_length = b.string("length");
+    let s_substring = b.string("substring");
+    let s_value_of = b.string("valueOf");
+    let s_hello = b.string("Hello");
+    let s_count = b.string(", count=");
+    let s_expected = b.string("Hello, count=42");
+    let s_shorty_v = b.string("V");
+    let s_shorty_vl = b.string("VL");
+    let s_shorty_vi = b.string("VI");
+    let s_shorty_va = b.string("V[L");
+    let s_shorty_l = b.string("L");
+    let s_shorty_ll = b.string("LL");
+    let s_shorty_li = b.string("LI");
+    let s_shorty_zl = b.string("ZL");
+    let s_shorty_i = b.string("I");
+    let s_shorty_lii = b.string("LII");
+
+    let t_strings = b.type_of("Lcom/nekodroid/Strings;");
+    let t_object = b.type_of("Ljava/lang/Object;");
+    let t_sb = b.type_of("Ljava/lang/StringBuilder;");
+    let t_string = b.type_of("Ljava/lang/String;");
+    let t_hle = b.type_of("Lnekodroid/Hle;");
+    let t_string_arr = b.type_of("[Ljava/lang/String;");
+    let t_void = b.type_of("V");
+    let t_int = b.type_of("I");
+    let t_bool = b.type_of("Z");
+
+    let p_void = b.proto(s_shorty_v, t_void, &[]);
+    let p_println = b.proto(s_shorty_vl, t_void, &[t_string]);
+    let p_print_int = b.proto(s_shorty_vi, t_void, &[t_int]);
+    let p_main = b.proto(s_shorty_va, t_void, &[t_string_arr]);
+    let p_append_s = b.proto(s_shorty_ll, t_sb, &[t_string]);
+    let p_append_i = b.proto(s_shorty_li, t_sb, &[t_int]);
+    let p_to_string = b.proto(s_shorty_l, t_string, &[]);
+    let p_equals = b.proto(s_shorty_zl, t_bool, &[t_object]);
+    let p_length = b.proto(s_shorty_i, t_int, &[]);
+    let p_substring = b.proto(s_shorty_lii, t_string, &[t_int, t_int]);
+    let p_value_of_i = b.proto(s_shorty_li, t_string, &[t_int]);
+
+    let m_sb_init = b.method(t_sb, p_void, s_init);
+    let m_append_s = b.method(t_sb, p_append_s, s_append);
+    let m_append_i = b.method(t_sb, p_append_i, s_append);
+    let m_to_string = b.method(t_sb, p_to_string, s_to_string);
+    let m_equals = b.method(t_string, p_equals, s_equals);
+    let m_length = b.method(t_string, p_length, s_length);
+    let m_substring = b.method(t_string, p_substring, s_substring);
+    let m_value_of = b.method(t_string, p_value_of_i, s_value_of);
+    let m_println = b.method(t_hle, p_println, s_println);
+    let m_print_int = b.method(t_hle, p_print_int, s_print_int);
+    let m_main = b.method(t_strings, p_main, s_main);
+    let m_init = b.method(t_strings, p_void, s_init);
+
+    // v0 = StringBuilder, v1 = built String, v2/v3 = scratch, v5 = args.
+    let insns = vec![
+        0x0022, t_sb as u16, // new-instance v0, StringBuilder
+        0x1070, m_sb_init as u16, 0x0000, // invoke-direct {v0}, <init>
+        0x011a, s_hello as u16, // const-string v1, "Hello"
+        0x206e, m_append_s as u16, 0x0010, // append {v0, v1}
+        0x011a, s_count as u16, // const-string v1, ", count="
+        0x206e, m_append_s as u16, 0x0010, // append {v0, v1}
+        0x0113, 42, // const/16 v1, #42
+        0x206e, m_append_i as u16, 0x0010, // append(int) {v0, v1}
+        0x106e, m_to_string as u16, 0x0000, // toString {v0}
+        0x010c, // move-result-object v1
+        0x1071, m_println as u16, 0x0001, // println {v1}
+        0x021a, s_expected as u16, // const-string v2, "Hello, count=42"
+        0x206e, m_equals as u16, 0x0021, // equals {v1, v2}
+        0x030a, // move-result v3
+        0x1071, m_print_int as u16, 0x0003, // printInt {v3}
+        0x106e, m_length as u16, 0x0001, // length {v1}
+        0x030a, // move-result v3
+        0x1071, m_print_int as u16, 0x0003, // printInt {v3}
+        0x0212, // const/4 v2, #0
+        0x5312, // const/4 v3, #5
+        0x306e, m_substring as u16, 0x0321, // substring {v1, v2, v3}
+        0x020c, // move-result-object v2
+        0x1071, m_println as u16, 0x0002, // println {v2}
+        0x0213, 7, // const/16 v2, #7
+        0x1071, m_value_of as u16, 0x0002, // String.valueOf {v2}
+        0x020c, // move-result-object v2
+        0x1071, m_println as u16, 0x0002, // println {v2}
+        0x000e, // return-void
+    ];
+
+    let code_main = CodeBlob {
+        registers_size: 6,
+        ins_size: 1,
+        outs_size: 3,
+        insns,
+    };
+    let code_init = CodeBlob {
+        registers_size: 1,
+        ins_size: 1,
+        outs_size: 0,
+        insns: vec![0x000e],
+    };
+
+    b.add_class(
+        t_strings,
+        t_object,
+        vec![
+            EncodedMeth {
+                method_idx: m_init,
+                access_flags: 0x10001,
+                code: Some(code_init),
+            },
+            EncodedMeth {
+                method_idx: m_main,
+                access_flags: 0x0009,
+                code: Some(code_main),
+            },
+        ],
+    );
+
+    Ok(b.finish())
+}
+
 pub fn build_hello_apk() -> Result<Vec<u8>> {
     let dex = build_hello_dex()?;
     let mut cursor = std::io::Cursor::new(Vec::new());

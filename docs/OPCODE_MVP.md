@@ -32,4 +32,14 @@ Fork milestone 1 additions (full integer arithmetic + real field access):
 
 Covered end-to-end by the `ops` fixture DEX (`build_ops_dex`): lit-arith chain, field round-trips, and a counted loop print `164, 78, 15, 10`.
 
+Fork milestone 2 additions (java.lang string HLE — no new opcodes, but the
+invoke targets real code hits most):
+
+- [x] `java.lang.StringBuilder` / `StringBuffer`: `<init>` (empty / String / CharSequence / capacity), `append` for String, Object, CharSequence, StringBuilder/StringBuffer, int, boolean, char, long, float, double, and `char[]` overloads (append returns `this`), `toString`, `length`, `charAt`. Backed by a real mutable buffer object in the HLE host.
+- [x] `java.lang.String`: `<init>` (empty / String / CharSequence / `char[]`) converting the fresh instance into a real String, `length`, `isEmpty`, `charAt`, `equals`, `hashCode` (real Java algorithm), `concat`, `substring(int)` / `substring(int, int)`, `toString`, and `valueOf` for int, boolean, char, long, float, double, Object, and `char[]`. String indexing follows Java UTF-16 code-unit semantics.
+- [x] `java.lang.CharSequence` interface dispatch (`length`, `charAt`, `subSequence`, `toString`) on String/builder receivers.
+- [x] `PrintStream.print`/`println` (and the `Lnekodroid/Hle;` equivalents) now format every overload by proto — `println(int)` prints the number instead of `<null>`, `println(Object)` prints builder contents, `println()` prints an empty line. `android.util.Log` also resolves builder messages.
+
+Covered end-to-end by the `strings` fixture DEX (`build_strings_dex`): a StringBuilder append chain plus equals/length/substring/valueOf print `Hello, count=42, 1, 15, Hello, 7`.
+
 Unimplemented opcodes log op+pc and halt the VM cleanly.
