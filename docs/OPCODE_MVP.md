@@ -916,3 +916,56 @@ its Settings screen (see MILESTONE.md for the full log).
   WebView; service fidelity (binder IPC, processes,
   TileService); ListPreference/EditTextPreference chooser
   dialogs. Ranked list in MILESTONE.md.
+
+## Milestone 19 — SQLite engine + database API; uhabits runs
+
+No opcode changes; a new host subsystem plus the generic
+reflection/stream gaps a database-backed Kotlin app forced
+(see MILESTONE.md for the full log and SQL coverage table).
+
+- [x] **SQL engine** (`src/android/sqlite.rs`): tokenizer +
+  recursive-descent parser + executor over per-name
+  in-memory stores. CREATE/DROP TABLE, INSERT/REPLACE
+  (incl. `INSERT INTO … SELECT`), SELECT (WHERE/LIKE/IN/
+  BETWEEN/subqueries/GROUP BY + aggregates/HAVING/ORDER
+  BY/LIMIT), UPDATE/DELETE with counts, ALTER TABLE
+  ADD/RENAME, CREATE INDEX (registered no-op), PRAGMA
+  user_version/table_info, snapshot transactions.
+  Unsupported constructs (JOIN, WITH, CASE, CAST, views,
+  triggers, correlated subqueries) raise SQLiteException
+  naming the query. UPDATE binds consume in textual
+  (SET-then-WHERE) order.
+- [x] **Database API** (`src/android/hle_db.rs`):
+  SQLiteOpenHelper lifecycle through DEX dispatch
+  (onConfigure/onCreate/onUpgrade/onDowngrade/onOpen;
+  version stamped after the callback, as on Android),
+  SQLiteDatabase (execSQL, query/rawQuery with
+  selectionArgs, insert/update/delete, compileStatement),
+  snapshot Cursor, ContentValues as a real map, Context
+  database methods over the same stores.
+- [x] **Reflection completed**: DEX field defs + field
+  annotations (`getDeclaredFields`, `Field` get/set),
+  annotation element defaults (`AnnotationDefault`),
+  class-level annotations, `Method.invoke` (DEX +
+  framework targets), `getMethods`/`getDeclaredMethods`.
+- [x] **Streams/Optional, atomics, misc**: host
+  `java.util.stream` pipelines with interpreter-driven
+  lambdas and the collector protocol; Atomic* with real
+  CAS + field updaters; `Enum.valueOf(Class, String)`;
+  TimeZone (UTC); Runtime; classpath resources
+  (`getResourceAsStream`); Context directory getters;
+  TimeUnit enum; Typeface/Animator factories;
+  WindowInsetsController; activity-alias targets;
+  LayoutInflater 2-arg attach; ungated interface walk in
+  `class_is_a`.
+- [x] **uhabits 2.3.2** (Loop Habit Tracker, Apache-2.0,
+  SQLiteOpenHelper directly, no Room): the migration
+  chain v9→25 replays in-app, the habit list renders its
+  DB-driven empty state behind the intro. Pinned by
+  `thirdparty_uhabits_apk_runs_on_sqlite`.
+- [ ] **Walls hit, honestly**: native `.so` libraries
+  (architectural); FragmentManager pending transactions
+  never execute (DialogFragment dialogs — uhabits'
+  add-habit chooser); implicit intents / SAF; Room;
+  canvas/WebView engines; service fidelity; preference
+  dialogs. Ranked list in MILESTONE.md.

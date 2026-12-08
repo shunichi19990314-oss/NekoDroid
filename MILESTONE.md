@@ -2110,3 +2110,194 @@ render as blank rows.
   from before.
 - A third-party app that leans on SQLite, to scope the
   database slice honestly.
+
+## Milestone 19 — a real SQLite slice; uhabits (Loop Habit Tracker) runs on it
+
+The top generic blocker from milestone 18 was "no SQLite".
+This milestone builds the database layer as three honest
+pieces — a real SQL engine, the Android database API surface
+over it, and a real third-party app that exercises both —
+plus the long tail of generic gaps that app (Kotlin, Dagger,
+AppCompat, kotlinx-coroutines, reflection-heavy) exposed.
+
+### The SQL engine (`src/android/sqlite.rs`)
+
+A hand-written tokenizer + recursive-descent parser +
+executor over in-memory tables — not string matching.
+Stores are per database name and live for the `AppRuntime`
+session (no disk persistence; the browser build has no
+filesystem to persist to, and the store API is shaped so a
+backing store could be added later). Values are
+`INTEGER`/`REAL`/`TEXT`/`BLOB`/`NULL` with simple column
+affinity (INTEGER/REAL/TEXT/NONE by declared type), rowids
+with `INTEGER PRIMARY KEY [AUTOINCREMENT]` as a rowid alias,
+and SQLite-worded constraint errors (`UNIQUE constraint
+failed: Habits.name (code 1555)`).
+
+| Area | Real | Unsupported (fails loudly, naming the query) |
+|---|---|---|
+| DDL | `CREATE TABLE` (types, PK incl. table-level, `NOT NULL`, `UNIQUE`, literal `DEFAULT`s incl. `CURRENT_TIMESTAMP`), `DROP TABLE`, `CREATE INDEX` (parsed, registered, no-op), `DROP INDEX`, `ALTER TABLE … ADD COLUMN` / `RENAME TO` / `RENAME COLUMN` | `CREATE VIEW`/`TRIGGER`, `ALTER … DROP COLUMN` |
+| DML | `INSERT`/`REPLACE` (column lists, multi-row `VALUES`, `INSERT INTO … SELECT`, `OR REPLACE`/`OR IGNORE`), `UPDATE … SET … [WHERE]`, `DELETE … [WHERE]`, both with affected counts | — |
+| SELECT | projection (`*`, aliases, `DISTINCT`), `WHERE` (`=`,`!=`,`<`,`>`,`<=`,`>=`, `IS [NOT] NULL`, `LIKE`, `IN` list/subquery, `BETWEEN`, `AND`/`OR`/`NOT`, arithmetic, `||`), scalar subqueries, `EXISTS`, `GROUP BY` + `COUNT`/`SUM`/`AVG`/`MIN`/`MAX`/`TOTAL`/`GROUP_CONCAT`, `HAVING`, `ORDER BY`, `LIMIT`/`OFFSET` | JOINs, `WITH`/CTEs, `CASE`, `CAST`, correlated subqueries |
+| Functions | `length`, `lower`, `upper`, `substr`, `instr`, trim family, `replace`, `coalesce`, `ifnull`, `nullif`, `abs`, `round`, `typeof`, `hex`, `randomblob`, `zeroblob` | the rest |
+| Other | `PRAGMA user_version` (read/write), `PRAGMA table_info`, `BEGIN`/`COMMIT`/`ROLLBACK` | other pragmas |
+
+Transactions are honest: `BEGIN` pushes a deep snapshot of
+the store; `ROLLBACK` (or `endTransaction` without
+`setTransactionSuccessful`) restores it. Anything outside
+the table above raises `SQLiteException` (or
+`SQLiteConstraintException` for constraint failures) with
+the offending SQL in the message — never silently wrong
+rows. Two engine bugs were found by the new tests and fixed
+generically: `UPDATE` consumed `?` binds WHERE-before-SET
+(Android's `update()` shape silently matched zero rows), and
+unaliased aggregate columns are now labelled with their
+call text (`count(*)`), as SQLite does.
+
+### The Android API surface (`src/android/hle_db.rs`)
+
+- `SQLiteOpenHelper`: construction records (context, name,
+  version); `getWritableDatabase`/`getReadableDatabase` run
+  Android's callback order — `onConfigure` → `onCreate` /
+  `onUpgrade` / `onDowngrade` → `onOpen` — through real DEX
+  dispatch. The version stamp lands only **after** the
+  version callback returns, as on Android (uhabits' opener
+  `setVersion(8)`s a base version inside `onCreate`, then
+  migrates upward itself; stamping early corrupted that).
+- `SQLiteDatabase`: `execSQL` (both forms), `rawQuery` /
+  `query` (full overload family, `selectionArgs` binding),
+  `insert`/`insertOrThrow`/`replace`/`insertWithOnConflict`,
+  `update`/`delete` with where-args, `compileStatement` +
+  `SQLiteStatement` (bind*/execute/executeInsert/
+  executeUpdateDelete/simpleQueryForLong/String),
+  transactions, `getVersion`/`setVersion`, WAL toggles as
+  accepted no-ops.
+- `Cursor`: a snapshot-backed real object — `moveToFirst`/
+  `moveToNext`/`moveToPosition`, `getCount`,
+  `getColumnIndex[OrThrow]`, typed getters with
+  `AbstractCursor`-style conversions and
+  `CursorIndexOutOfBoundsException`.
+- `ContentValues` as a real map object; `Context.
+  getDatabasePath` / `openOrCreateDatabase` /
+  `deleteDatabase` / `databaseList` share the same stores.
+
+### The target app: uhabits 2.3.2
+
+Loop Habit Tracker (`org.isoron.uhabits`, versionCode
+20302, Apache-2.0, 10,757,869 bytes from F-Droid; single
+`classes.dex`, zero native libraries, no Play Services) —
+chosen because `HabitsDatabaseOpener` extends
+`SQLiteOpenHelper` directly (helper version 25), not Room.
+Three Room-based F-Droid candidates were rejected first
+(Secuso's Notes / To-Do List / Activity Tracker). The APK
+is committed as `testdata/uhabits.apk` under its Apache-2.0
+redistribution terms (see `testdata/README.md`) and pinned
+by `thirdparty_uhabits_apk_runs_on_sqlite`.
+
+Verified end-to-end (the regression test asserts each):
+
+- `HabitsApplication.onCreate()` completes — Dagger graph,
+  coroutines (`Dispatchers.Main` resolves), and the full
+  database lifecycle: the app loads its migration scripts
+  as **classpath resources** (`/migrations/09.sql` …
+  `25.sql`) and the engine replays the whole v9→25 chain
+  (DQS string literals, subqueries, `ALTER TABLE`, index
+  DDL) ending at tables `Habits`, `Events`, `Repetitions`,
+  store version 25.
+- First screen: `ListHabitsActivity` (reached through a
+  launcher **activity-alias**, now resolved to its
+  `targetActivity`) runs onCreate/onStart/onResume, builds
+  its options menu, and — first run — navigates to the
+  AppIntro intro, whose full layout inflates and attaches.
+- Skipping the intro returns to the habit list, which
+  renders its **DB-driven empty state** ("You have no
+  active habits") from `Repository.findAll` over the
+  migrated store, with the real menu ("Add habit",
+  "Settings", …).
+- The add-habit write flow stops one step later:
+  "Add habit" dispatches correctly
+  (`ListHabitsMenuBehavior.onCreateHabit`), but the habit-
+  type chooser is a **DialogFragment**, and fragment
+  transactions enqueued through `FragmentManager` never
+  execute in the current fragment model — the fragment is
+  instantiated, its dialog never materialises. That is a
+  fragment-subsystem gap, not a database one; the write
+  path itself is covered at the API level by the
+  `hle_db` roundtrip tests (insert/update/delete/cursor/
+  transaction rollback).
+
+### Generic gaps the app forced (all fixed generically)
+
+- **Field + method reflection completed**: DEX field
+  definitions and field annotations are parsed
+  (`Class.getDeclaredFields`/`getField(s)`), `Field.get/set`
+  + typed accessors run over the same storage as
+  `iget`/`iput`; annotation instances answer element values
+  with **`AnnotationDefault` fallbacks** and class-level
+  annotations are parsed (`getAnnotations`/`getAnnotation`)
+  — uhabits' `Repository` reads its table/column mapping
+  reflectively. `Method.invoke` now executes (DEX targets
+  through a bounded interpreter drain; framework targets
+  re-dispatched), and `getMethod(s)`/`getDeclaredMethod(s)`
+  consult the DEX method table.
+- **`java.util.stream` + `Optional`**: host pipelines
+  (`Stream.of`/filter/map/flatMap/skip/limit/distinct/
+  sorted, `Collectors` factories) evaluate eagerly;
+  function-carrying pipelines run their lambdas through
+  the interpreter; foreign collectors are driven through
+  the real supplier/accumulator/finisher protocol.
+- **Atomic family** (`AtomicInteger`/`Long`/`Boolean`/
+  `Reference` + the field updaters) with real CAS
+  semantics; **`Enum.valueOf(Class, String)`** over the
+  live enum universe; **`java.util.TimeZone`** (UTC model);
+  **`java.lang.Runtime`** singleton + memory constants;
+  **classpath resources** (`Class.getResourceAsStream` over
+  non-asset APK entries); **Context directory getters**
+  returning real `File` objects; `TimeUnit` as a builtin
+  enum; `Typeface` factories; `Animator` factories
+  (accepted, never ticked); `WindowInsetsController`.
+- **`class_is_a` interface walk ungated**: interface checks
+  now walk the whole superclass chain unconditionally
+  (fixes an AppCompat `Window$Callback` cast reached via a
+  DEX interface).
+- **LayoutInflater**: `inflate(res, parent)` (2-arg) now
+  actually attaches the inflated root to the parent.
+
+Tests: 259 → 276 (`cargo test --lib`), full `cargo test`
+green. New: 12 engine tests (incl. a replay of the
+constructs in uhabits' migration chain), 4 HLE
+database-surface tests, the uhabits end-to-end test.
+
+### Updated ranked blockers
+
+1. **Native `.so` libraries / JNI** — architectural,
+   unchanged; still the hard wall for most Play-store apps.
+2. **Fragment transaction execution** — `DialogFragment`
+   dialogs (uhabits' add-habit chooser) and other
+   asynchronously-committed fragment work never execute;
+   fragments render when driven synchronously by the
+   activity lifecycle, but the `FragmentManager` pending-
+   action queue is not drained.
+3. **Implicit intents / Storage Access Framework** —
+   file pickers and share flows (Editor's open/save).
+4. **Room** — the codegen+reflection surface over this
+   milestone's engine is now a smaller, separate project.
+5. **Canvas/custom-view drawing and the WebView engine** —
+   whole subsystems, deliberately untouched.
+6. **Service fidelity** — binder IPC beyond the `onBind`
+   object, process separation, sticky restart, ordered
+   broadcasts, TileService driving.
+7. **Preference dialogs** — ListPreference/
+   EditTextPreference chooser dialogs; category headers
+   as blank rows.
+8. Fidelity items: layout geometry (measured sizes are
+   0), disk-persisted SharedPreferences and databases,
+   `IntStream`/Spliterator plumbing, animator playback,
+   real time zones (all zones modelled as UTC).
+
+### Next (milestone 20 candidates)
+
+- Drain `FragmentManager` pending transactions (unlocks
+  DialogFragment dialogs across apps).
+- Preference chooser dialogs (ListPreference first).
+- A Room-based app on top of the milestone-19 engine.

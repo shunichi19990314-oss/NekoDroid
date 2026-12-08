@@ -2,13 +2,30 @@
 
 NekoDroid's browser APK path is a constrained HLE Dalvik runner. It is not full Android.
 
-## Supported now (Milestone 18)
+## Supported now (Milestone 19)
 
 | APK | Notes |
 |-----|-------|
 | `testdata/editor.apk` | Editor 1.98 (milestone 15) gains its **options menu** in milestone 16: the runner now drives `onCreateOptionsMenu` + `onPrepareOptionsMenu` (37 XML-inflated entries; prepare populates the charset/typeface submenus to 85 entries and checks the current settings), and menu selection dispatches `onOptionsItemSelected` — Highlight toggles its checked state across two selections, About opens its dialog. With `Build.VERSION.SDK_INT` now honestly 35, the first run also shows Editor's "Access all files" rationale dialog (dismissed with Cancel in the test). Still unreachable: file open/save flows (implicit intents / Storage Access Framework). Verified by the extended Rust test `thirdparty_editor_apk_launches_and_counts_words` |
 | `testdata/coffee.apk` | **The first third-party Kotlin APK**: **Coffee 2.27** by Mueller Matthias (`com.github.muellerma.coffee`, GPL-3.0, 2,798,019 bytes from F-Droid; single `classes.dex`, no native libraries, no Play Services; Kotlin stdlib + AndroidX AppCompat in the DEX). Milestone 16 stopped at AppCompat's Theme.AppCompat check; milestone 17 models theme resolution for real (arsc style bags, parent chains, `?attr` resolution, value-backed TypedArrays, platform drawable classes), and the launch **completes with no uncaught exception**: the AppCompat sub-decor inflates (Toolbar included), ViewBinding binds `activity_main`, and the first screen renders ("Turned off", "Toggle Coffee", "Add tile", "Settings", …). Milestone 18 executes **services**: the Toggle Coffee button drives the real `ForegroundService` (`startForegroundService` → `onCreate` → `onStartCommand` → `startForeground`), the status text flips to "Turned on", and a second click stops the service (`onDestroy`) and flips it back. `CoffeeApplication.onCreate` also completes now — the milestone-17 contained fault in `PreferenceManager.setDefaultValues` was five stacked generic gaps (no `Constructor` reflection model, a document string-pool bug in TypedArray materialisation, host dispatch hijacking DEX statics, unmodelled `TextUtils`, unmodelled `WeakHashMap`), all fixed; the preference defaults (`timeout="0"`, `allow_dimming=false`, `alternate_mode=false`) persist. **Settings renders**: PreferenceActivity + fragment + RecyclerView bind the real preference rows ("Stop Coffee automatically: Not set", "[ ] Allow screen dimming: …", "[ ] Alternate mode: …", "About Coffee"), and clicking the dimming switch persists `allow_dimming=true` and re-renders it checked. Not yet: the ListPreference/EditTextPreference chooser dialogs. Verified by the extended Rust test `thirdparty_coffee_kotlin_apk_renders_first_screen` |
 | `testdata/diary.apk` | **A third third-party APK**: **Diary 1.105** by Bill Farmer (`org.billthefarmer.diary`, GPL-3.0, 238,619 bytes from F-Droid; single `classes.dex`, no native libraries). Milestone 17 corrects the milestone-16 diagnosis: the markdown engine is **commonmark-java + autolink** (not flexmark), the APK has no `META-INF/services`/ServiceLoader usage at all, and the wall was an unmodelled `java.util.EnumSet`. With EnumSet, LinkedHashSet, ServiceLoader, the in-memory `java.io` layer and AssetManager in place, the launch **completes with no uncaught exception**: onCreate/onResume run, the options menu is created (18 items), the missing-entry `FileNotFoundException` is caught by the app itself, and the first screen renders the bundled `assets/help.md` parsed by the real commonmark engine. Verified by the Rust test `thirdparty_diary_apk_launches_and_renders_help` |
+| `testdata/uhabits.apk` | **The first database-backed third-party APK**: **uhabits (Loop Habit Tracker) 2.3.2** by Álinson S Xavier (`org.isoron.uhabits`, Apache-2.0, 10,757,869 bytes from F-Droid; single `classes.dex`, no native libraries, no Play Services; Kotlin + Dagger + AppCompat + kotlinx-coroutines). Milestone 19's target: `HabitsDatabaseOpener` extends `SQLiteOpenHelper` directly (version 25), and the launch runs the whole new stack — the app loads its bundled migration scripts as classpath resources and the milestone's real SQL engine replays the v9→25 chain (ending at tables `Habits`/`Events`/`Repetitions`, version 25), the helper lifecycle dispatches through DEX, and `Repository` reads the habit list through completed field/method/annotation reflection. `HabitsApplication.onCreate()` completes; the launcher activity-alias resolves to `ListHabitsActivity`, which renders behind the first-run AppIntro intro; skipping the intro shows the habit list's **DB-driven empty state** ("You have no active habits") with the real options menu. Not yet: the add-habit flow — its type chooser is a `DialogFragment`, and FragmentManager pending transactions do not execute yet. Verified by the Rust test `thirdparty_uhabits_apk_runs_on_sqlite` |
+
+Milestone 19 adds **a real SQLite slice and the database
+API**: a hand-written SQL engine (CREATE/INSERT/SELECT with
+WHERE/GROUP BY/aggregates/subqueries, UPDATE/DELETE,
+ALTER, snapshot transactions; unsupported constructs fail
+loudly) behind `SQLiteOpenHelper` (DEX-dispatched
+onCreate/onUpgrade/onOpen), `SQLiteDatabase`,
+snapshot `Cursor`s and `ContentValues`, plus completed
+field/method/annotation reflection, `java.util.stream`,
+and the atomic family. uhabits — a Kotlin app that uses
+SQLiteOpenHelper directly — migrates its real database
+in-app and renders its query-backed first screen. The
+SQL coverage table and ranked remaining blockers
+(native libraries, fragment transactions, implicit
+intents/SAF, Room, canvas/WebView, service fidelity,
+preference dialogs) are in MILESTONE.md.
 
 Milestone 18 adds **service execution and preference
 screens**: manifest `<service>` declarations feed a host-side

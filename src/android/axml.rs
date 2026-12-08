@@ -189,11 +189,21 @@ fn parse_binary_axml(data: &[u8]) -> Result<ManifestInfo> {
                                 }
                             }
                         }
-                        "activity" | "activity-alias" => {
-                            // activity-alias names its target activity.
+                        "activity" => {
+                            let name = el.attr("name");
+                            let theme = el.attr_ref("theme").unwrap_or(0);
+                            activity = Some((name, false, false, theme));
+                            in_intent_filter = false;
+                        }
+                        "activity-alias" => {
+                            // An alias's `android:name` is the
+                            // alias itself; the class that actually
+                            // runs is `android:targetActivity`
+                            // (fork milestone 19 — uhabits' launcher
+                            // is an alias for ListHabitsActivity).
                             let name = el
-                                .attr("name")
-                                .or_else(|| el.attr("targetActivity"));
+                                .attr("targetActivity")
+                                .or_else(|| el.attr("name"));
                             let theme = el.attr_ref("theme").unwrap_or(0);
                             activity = Some((name, false, false, theme));
                             in_intent_filter = false;

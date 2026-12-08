@@ -30,6 +30,22 @@ pub struct DexFile {
     /// Filled eagerly at parse time (annotation offsets are
     /// per-file and would not survive a merge).
     pub inner_class_flags: std::collections::HashMap<String, u32>,
+    /// Annotation element defaults (fork milestone 19): for each
+    /// annotation type, the elements of its
+    /// `dalvik.annotation.AnnotationDefault` class annotation —
+    /// what an element method returns when a use site does not
+    /// set the element (`@Column`'s `name` defaults to `""`,
+    /// and uhabits' `Repository` branches on exactly that).
+    /// Keyed by the annotation type's descriptor.
+    pub annotation_defaults:
+        std::collections::HashMap<String, Vec<(String, AnnValue)>>,
+    /// Class-level annotations per class (fork milestone 19),
+    /// for `Class.getAnnotations()` — uhabits' models carry
+    /// `@Table(name=...)` on the class, and its `Repository`
+    /// reads the table name reflectively. Keyed by the class's
+    /// descriptor; parsed eagerly like the field annotations.
+    pub class_annotations:
+        std::collections::HashMap<String, Vec<AnnotationData>>,
 }
 
 /// A parsed DEX `encoded_value`. Indices are into the owning DEX's
@@ -191,6 +207,16 @@ pub struct ClassDef {
     /// Field indices of the class's static fields, in `class_data`
     /// order — the keys `static_values` lines up against (milestone 8).
     pub static_fields: Vec<u32>,
+    /// All declared fields with access flags (fork milestone
+    /// 19): statics parallel to `static_fields`, plus the
+    /// instance fields `parse_class_data` used to discard.
+    /// Backs field reflection.
+    pub static_field_defs: Vec<FieldDef>,
+    pub instance_fields: Vec<FieldDef>,
+    /// Runtime-visible annotations on declared fields (fork
+    /// milestone 19), keyed by field index: what
+    /// `Field.getAnnotations()` reports.
+    pub field_annotations: std::collections::HashMap<u32, Vec<AnnotationData>>,
     /// The class def's `static_values` encoded array: compile-time
     /// constant initializers for the static fields (may be shorter
     /// than `static_fields`; trailing fields default to zero/null).
@@ -348,6 +374,14 @@ impl DexFile {
         // (fork milestone 18); see `DexFile::inner_class_flags`.
         let mut inner_class_flags: std::collections::HashMap<String, u32> =
             std::collections::HashMap::new();
+        let mut annotation_defaults: std::collections::HashMap<
+            String,
+            Vec<(String, AnnValue)>,
+        > = std::collections::HashMap::new();
+        let mut class_annotations: std::collections::HashMap<
+            String,
+            Vec<AnnotationData>,
+        > = std::collections::HashMap::new();
         for i in 0..class_defs_size {
             let base = class_defs_off + i * 32;
             let class_idx = read_u32(data, base)? as usize;
@@ -367,10 +401,30 @@ impl DexFile {
                 types.get(superclass_idx as usize).cloned()
             };
 
-            let (static_fields, direct_methods, virtual_methods) = if class_data_off == 0 {
-                (Vec::new(), Vec::new(), Vec::new())
+            let (
+                static_fields,
+                static_field_defs,
+                instance_fields,
+                direct_methods,
+                virtual_methods,
+            ) = if class_data_off == 0 {
+                (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new())
             } else {
                 parse_class_data(data, class_data_off as usize)?
+            };
+
+            // Field annotations from the class's annotations
+            // directory (fork milestone 19), for reflection.
+            let field_annotations = if annotations_off != 0 {
+                parse_field_annotations(
+                    data,
+                    &strings,
+                    &types,
+                    annotations_off as usize,
+                )
+                .unwrap_or_default()
+            } else {
+                std::collections::HashMap::new()
             };
 
             // static_values is an encoded_array parallel to the
@@ -413,6 +467,23 @@ impl DexFile {
                 ) {
                     inner_class_flags.insert(descriptor.clone(), flags as u32);
                 }
+                if let Some(defaults) = parse_annotation_defaults(
+                    data,
+                    &strings,
+                    &types,
+                    annotations_off as usize,
+                ) {
+                    annotation_defaults.insert(descriptor.clone(), defaults);
+                }
+                let anns = parse_class_annotations(
+                    data,
+                    &strings,
+                    &types,
+                    annotations_off as usize,
+                );
+                if !anns.is_empty() {
+                    class_annotations.insert(descriptor.clone(), anns);
+                }
             }
             classes.push(ClassDef {
                 descriptor,
@@ -421,6 +492,9 @@ impl DexFile {
                 interfaces,
                 class_data_off,
                 static_fields,
+                static_field_defs,
+                instance_fields,
+                field_annotations,
                 static_values,
                 direct_methods,
                 virtual_methods,
@@ -446,6 +520,8 @@ impl DexFile {
             method_handles,
             call_sites,
             inner_class_flags,
+            annotation_defaults,
+            class_annotations,
         })
     }
 
@@ -727,6 +803,40 @@ impl DexFile {
                 .iter()
                 .map(|&f| field_remap.get(f as usize).copied().unwrap_or(f))
                 .collect();
+            // Field reflection data (fork milestone 19): the
+            // declared-field lists and annotation keys carry
+            // field indices, remapped like `static_fields`; the
+            // annotation values carry table indices of their
+            // own, remapped by `remap_ann_value`.
+            for def in class
+                .static_field_defs
+                .iter_mut()
+                .chain(class.instance_fields.iter_mut())
+            {
+                def.field_idx = field_remap
+                    .get(def.field_idx as usize)
+                    .copied()
+                    .unwrap_or(def.field_idx);
+            }
+            class.field_annotations = class
+                .field_annotations
+                .into_iter()
+                .map(|(idx, anns)| {
+                    let idx = field_remap.get(idx as usize).copied().unwrap_or(idx);
+                    let anns = anns
+                        .into_iter()
+                        .map(|a| AnnotationData {
+                            type_desc: a.type_desc,
+                            elements: a
+                                .elements
+                                .into_iter()
+                                .map(|(n, v)| (n, remap_ann_value(&v, &maps)))
+                                .collect(),
+                        })
+                        .collect();
+                    (idx, anns)
+                })
+                .collect();
             class.static_values = class
                 .static_values
                 .iter()
@@ -764,6 +874,29 @@ impl DexFile {
         for (desc, flags) in other.inner_class_flags {
             self.inner_class_flags.entry(desc).or_insert(flags);
         }
+        // Annotation defaults are keyed by the annotation
+        // type's descriptor; their values carry table indices.
+        for (desc, elems) in other.annotation_defaults {
+            let elems = elems
+                .into_iter()
+                .map(|(n, v)| (n, remap_ann_value(&v, &maps)))
+                .collect();
+            self.annotation_defaults.entry(desc).or_insert(elems);
+        }
+        for (desc, anns) in other.class_annotations {
+            let anns = anns
+                .into_iter()
+                .map(|a| AnnotationData {
+                    type_desc: a.type_desc,
+                    elements: a
+                        .elements
+                        .into_iter()
+                        .map(|(n, v)| (n, remap_ann_value(&v, &maps)))
+                        .collect(),
+                })
+                .collect();
+            self.class_annotations.entry(desc).or_insert(anns);
+        }
     }
 }
 
@@ -781,6 +914,25 @@ struct Remap<'a> {
 impl Remap<'_> {
     fn get(&self, table: &[u32], idx: u32) -> u32 {
         table.get(idx as usize).copied().unwrap_or(idx)
+    }
+}
+
+/// Remap the table indices inside an annotation value (fork
+/// milestone 19), the `AnnValue` counterpart of
+/// `remap_encoded_value`.
+fn remap_ann_value(v: &AnnValue, maps: &Remap) -> AnnValue {
+    match v {
+        AnnValue::Simple(ev) => AnnValue::Simple(remap_encoded_value(ev, maps)),
+        AnnValue::Array(vals) => AnnValue::Array(
+            vals.iter().map(|x| remap_ann_value(x, maps)).collect(),
+        ),
+        AnnValue::Annotation(type_desc, elems) => AnnValue::Annotation(
+            type_desc.clone(),
+            elems
+                .iter()
+                .map(|(n, x)| (n.clone(), remap_ann_value(x, maps)))
+                .collect(),
+        ),
     }
 }
 
@@ -976,7 +1128,13 @@ fn payload_len(insns: &[u16], start: usize, op: u8) -> Option<usize> {
 fn parse_class_data(
     data: &[u8],
     mut off: usize,
-) -> Result<(Vec<u32>, Vec<EncodedMethod>, Vec<EncodedMethod>)> {
+) -> Result<(
+    Vec<u32>,
+    Vec<FieldDef>,
+    Vec<FieldDef>,
+    Vec<EncodedMethod>,
+    Vec<EncodedMethod>,
+)> {
     let (static_fields_size, n1) = read_uleb128(data, off)?;
     off += n1;
     let (instance_fields_size, n2) = read_uleb128(data, off)?;
@@ -989,17 +1147,29 @@ fn parse_class_data(
     // Encoded fields are (field_idx_diff, access_flags) pairs with
     // cumulative indices. The static ones are recorded: the class
     // def's `static_values` array lines up against them by position
-    // (milestone 8).
+    // (milestone 8). Since milestone 19 the instance fields and
+    // both lists' access flags are kept too (field reflection).
     let mut static_fields = Vec::with_capacity(static_fields_size as usize);
+    let mut static_field_defs = Vec::with_capacity(static_fields_size as usize);
+    let mut instance_fields = Vec::with_capacity(instance_fields_size as usize);
     let mut field_idx = 0u32;
     for i in 0..(static_fields_size + instance_fields_size) {
         let (diff, a) = read_uleb128(data, off)?;
         off += a;
-        let (_, b) = read_uleb128(data, off)?;
+        let (flags, b) = read_uleb128(data, off)?;
         off += b;
         field_idx = field_idx.wrapping_add(diff);
         if i < static_fields_size {
             static_fields.push(field_idx);
+            static_field_defs.push(FieldDef {
+                field_idx,
+                access_flags: flags,
+            });
+        } else {
+            instance_fields.push(FieldDef {
+                field_idx,
+                access_flags: flags,
+            });
         }
     }
 
@@ -1047,7 +1217,7 @@ fn parse_class_data(
         });
     }
 
-    Ok((static_fields, direct, virtuals))
+    Ok((static_fields, static_field_defs, instance_fields, direct, virtuals))
 }
 
 fn parse_code_item(data: &[u8], off: usize) -> Result<CodeItem> {
@@ -1205,16 +1375,41 @@ fn parse_encoded_value(data: &[u8], off: usize) -> Result<(EncodedValue, usize)>
 /// arrays, and sub-annotations as (element name, value) pairs.
 /// `parse_encoded_value` covers the leaves but rejects the
 /// annotation type (0x1d) itself, hence this parallel walker.
-enum AnnValue {
+#[derive(Debug, Clone, PartialEq)]
+pub enum AnnValue {
     Simple(EncodedValue),
     Array(Vec<AnnValue>),
-    Annotation(Vec<(String, AnnValue)>),
+    /// A sub-annotation: its type descriptor and elements.
+    Annotation(String, Vec<(String, AnnValue)>),
+}
+
+/// One annotation on a class member (fork milestone 19): its
+/// type descriptor and its element values, as written in the
+/// DEX. Backs `Field.getAnnotations()` reflection — uhabits'
+/// `Repository` maps model fields to database columns through
+/// exactly this data.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AnnotationData {
+    pub type_desc: String,
+    pub elements: Vec<(String, AnnValue)>,
+}
+
+/// A field declared by a class (fork milestone 19): its index
+/// into the DEX field table plus its access flags. The class
+/// def's `static_fields` predates this and stays the VM's
+/// static-initialisation key list; these defs (static and
+/// instance) back `Class.getDeclaredFields()` reflection.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FieldDef {
+    pub field_idx: u32,
+    pub access_flags: u32,
 }
 
 fn parse_ann_value(
     data: &[u8],
     off: usize,
     strings: &[String],
+    types: &[String],
 ) -> Option<(AnnValue, usize)> {
     let b = *data.get(off)?;
     match b & 0x1f {
@@ -1223,19 +1418,20 @@ fn parse_ann_value(
             let mut pos = off + 1 + n;
             let mut vals = Vec::with_capacity(count as usize);
             for _ in 0..count {
-                let (v, np) = parse_ann_value(data, pos, strings)?;
+                let (v, np) = parse_ann_value(data, pos, strings, types)?;
                 vals.push(v);
                 pos = np;
             }
             Some((AnnValue::Array(vals), pos))
         }
         0x1d => {
-            // Sub-annotation: a type index (consumed; the caller
-            // knows which annotation it asked for), then the
-            // element list.
-            let (_type_idx, n) = read_uleb128(data, off + 1).ok()?;
-            let (elems, end) = parse_annotation_body(data, off + 1 + n, strings)?;
-            Some((AnnValue::Annotation(elems), end))
+            // Sub-annotation: a type index, then the element
+            // list. The type is kept (milestone 19) so nested
+            // annotations can be materialised by reflection.
+            let (type_idx, n) = read_uleb128(data, off + 1).ok()?;
+            let type_desc = types.get(type_idx as usize).cloned()?;
+            let (elems, end) = parse_annotation_body(data, off + 1 + n, strings, types)?;
+            Some((AnnValue::Annotation(type_desc, elems), end))
         }
         _ => {
             let (v, end) = parse_encoded_value(data, off).ok()?;
@@ -1252,6 +1448,7 @@ fn parse_annotation_body(
     data: &[u8],
     off: usize,
     strings: &[String],
+    types: &[String],
 ) -> Option<(Vec<(String, AnnValue)>, usize)> {
     let (count, n) = read_uleb128(data, off).ok()?;
     let mut pos = off + n;
@@ -1259,7 +1456,7 @@ fn parse_annotation_body(
     for _ in 0..count {
         let (name_idx, n) = read_uleb128(data, pos).ok()?;
         pos += n;
-        let (v, np) = parse_ann_value(data, pos, strings)?;
+        let (v, np) = parse_ann_value(data, pos, strings, types)?;
         pos = np;
         let name = strings.get(name_idx as usize).cloned()?;
         elems.push((name, v));
@@ -1298,7 +1495,7 @@ fn parse_inner_class_flags(
         {
             continue;
         }
-        let (elems, _) = parse_annotation_body(data, start + n, strings)?;
+        let (elems, _) = parse_annotation_body(data, start + n, strings, types)?;
         for (ename, val) in &elems {
             if ename == "accessFlags" {
                 if let AnnValue::Simple(EncodedValue::Int(f)) = val {
@@ -1308,6 +1505,150 @@ fn parse_inner_class_flags(
         }
     }
     None
+}
+
+/// Extract an annotation type's element defaults from its
+/// class annotations (fork milestone 19): the
+/// `dalvik.annotation.AnnotationDefault` annotation's `value`
+/// element is a sub-annotation of the type itself whose
+/// elements are the defaults. Same walking pattern as
+/// `parse_inner_class_flags`.
+fn parse_annotation_defaults(
+    data: &[u8],
+    strings: &[String],
+    types: &[String],
+    annotations_off: usize,
+) -> Option<Vec<(String, AnnValue)>> {
+    let set_off = read_u32(data, annotations_off).ok()?;
+    if set_off == 0 {
+        return None;
+    }
+    let set_off = set_off as usize;
+    let count = read_u32(data, set_off).ok()?;
+    for i in 0..count as usize {
+        let item_off = read_u32(data, set_off + 4 + i * 4).ok()?;
+        let start = item_off as usize + 1;
+        let (type_idx, n) = read_uleb128(data, start).ok()?;
+        if types.get(type_idx as usize).map(|s| s.as_str())
+            != Some("Ldalvik/annotation/AnnotationDefault;")
+        {
+            continue;
+        }
+        let (elems, _) = parse_annotation_body(data, start + n, strings, types)?;
+        for (ename, val) in elems {
+            if ename == "value" {
+                if let AnnValue::Annotation(_, defaults) = val {
+                    return Some(defaults);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Parse one class's own annotations from its annotations
+/// directory (fork milestone 19): the directory's first word
+/// is the class annotation set, whose items are a visibility
+/// byte plus an encoded annotation each. Malformed entries
+/// are skipped, as with the field annotations.
+fn parse_class_annotations(
+    data: &[u8],
+    strings: &[String],
+    types: &[String],
+    annotations_off: usize,
+) -> Vec<AnnotationData> {
+    let mut out = Vec::new();
+    let Ok(set_off) = read_u32(data, annotations_off) else {
+        return out;
+    };
+    if set_off == 0 {
+        return out;
+    }
+    let set_off = set_off as usize;
+    let Ok(count) = read_u32(data, set_off) else {
+        return out;
+    };
+    for i in 0..count as usize {
+        let Ok(item_off) = read_u32(data, set_off + 4 + i * 4) else {
+            continue;
+        };
+        let start = item_off as usize + 1;
+        let Ok((type_idx, n)) = read_uleb128(data, start) else {
+            continue;
+        };
+        let Some(type_desc) = types.get(type_idx as usize) else {
+            continue;
+        };
+        let Some((elements, _)) =
+            parse_annotation_body(data, start + n, strings, types)
+        else {
+            continue;
+        };
+        out.push(AnnotationData {
+            type_desc: type_desc.clone(),
+            elements,
+        });
+    }
+    out
+}
+
+/// Parse the field annotations of one class from its
+/// annotations directory (fork milestone 19): the directory's
+/// field list pairs each annotated field index with an
+/// annotation set; each set item is a visibility byte plus an
+/// encoded annotation. Malformed entries are skipped — the
+/// data is advisory metadata for reflection, never worth
+/// failing a load over.
+fn parse_field_annotations(
+    data: &[u8],
+    strings: &[String],
+    types: &[String],
+    annotations_off: usize,
+) -> Option<std::collections::HashMap<u32, Vec<AnnotationData>>> {
+    let fields_size = read_u32(data, annotations_off + 4).ok()? as usize;
+    let mut out: std::collections::HashMap<u32, Vec<AnnotationData>> =
+        std::collections::HashMap::new();
+    for i in 0..fields_size {
+        let base = annotations_off + 16 + i * 8;
+        let (Ok(field_idx), Ok(set_off)) = (read_u32(data, base), read_u32(data, base + 4))
+        else {
+            continue;
+        };
+        if set_off == 0 {
+            continue;
+        }
+        let set_off = set_off as usize;
+        let Ok(count) = read_u32(data, set_off) else {
+            continue;
+        };
+        let mut anns = Vec::new();
+        for j in 0..count as usize {
+            let Ok(item_off) = read_u32(data, set_off + 4 + j * 4) else {
+                continue;
+            };
+            // annotation_item: one visibility byte, then the
+            // encoded_annotation (type index, then elements).
+            let start = item_off as usize + 1;
+            let Some((type_idx, n)) = read_uleb128(data, start).ok() else {
+                continue;
+            };
+            let Some(type_desc) = types.get(type_idx as usize) else {
+                continue;
+            };
+            let Some((elems, _)) = parse_annotation_body(data, start + n, strings, types)
+            else {
+                continue;
+            };
+            anns.push(AnnotationData {
+                type_desc: type_desc.clone(),
+                elements: elems,
+            });
+        }
+        if !anns.is_empty() {
+            out.insert(field_idx, anns);
+        }
+    }
+    Some(out)
 }
 
 /// Read an encoded_value sized payload: `value_arg + 1` little-endian

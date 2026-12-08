@@ -41,6 +41,14 @@ pub struct LoadedApk {
     /// their path *inside* `assets/` (`help.md`, not
     /// `assets/help.md`) — what `AssetManager.open` reads.
     pub assets: HashMap<String, Vec<u8>>,
+    /// Classpath resources (fork milestone 19): every ZIP entry
+    /// not claimed by a more specific channel (DEX, manifest,
+    /// arsc, `res/*.xml`, `META-INF/services/*`, `assets/*`),
+    /// keyed by its full entry path (`migrations/09.sql`) — what
+    /// `Class.getResourceAsStream` / `ClassLoader` resource
+    /// lookups read. `lib/` entries (native code) and oversized
+    /// entries (> 8 MiB) are skipped.
+    pub classpath_resources: HashMap<String, Vec<u8>>,
     pub dex: DexFile,
     pub apk_size: usize,
     /// Parsed `resources.arsc` + compiled resource files (fork
@@ -67,6 +75,7 @@ pub fn load_apk_bytes(apk_bytes: &[u8]) -> Result<LoadedApk> {
     let mut res_files: HashMap<String, Vec<u8>> = HashMap::new();
     let mut service_providers: HashMap<String, Vec<String>> = HashMap::new();
     let mut assets: HashMap<String, Vec<u8>> = HashMap::new();
+    let mut classpath_resources: HashMap<String, Vec<u8>> = HashMap::new();
 
     for i in 0..archive.len() {
         let mut file = archive
@@ -120,6 +129,20 @@ pub fn load_apk_bytes(apk_bytes: &[u8]) -> Result<LoadedApk> {
                     .map_err(|e| AndroidError::NotZip(e.to_string()))?;
                 assets.insert(rel.to_string(), buf);
             }
+        } else if !name.ends_with('/')
+            && !name.starts_with("lib/")
+            && !name.starts_with("res/")
+            && file.size() <= 8 * 1024 * 1024
+        {
+            // Classpath resources (fork milestone 19): anything
+            // else the app bundled at the archive root or in a
+            // plain directory (migration SQL, config files,
+            // `META-INF` metadata) stays reachable through
+            // `getResourceAsStream`.
+            let mut buf = Vec::new();
+            file.read_to_end(&mut buf)
+                .map_err(|e| AndroidError::NotZip(e.to_string()))?;
+            classpath_resources.insert(name, buf);
         }
     }
 
@@ -189,6 +212,7 @@ pub fn load_apk_bytes(apk_bytes: &[u8]) -> Result<LoadedApk> {
         services,
         service_providers,
         assets,
+        classpath_resources,
         dex,
         apk_size: apk_bytes.len(),
         resources,

@@ -67,3 +67,24 @@ Added in milestone 16:
   through the real Calendar/DateFormat model, and stops inside
   the bundled flexmark MarkdownView on an unmodelled
   ServiceLoader-discovered option (`linkTypes must not be null`).
+
+Added in milestone 19:
+
+- `uhabits.apk` — a **third-party** APK: **uhabits (Loop
+  Habit Tracker) 2.3.2** (versionCode 20302) by Álinson
+  S Xavier, package `org.isoron.uhabits`, **Apache-2.0**
+  (binary redistributed under the Apache License 2.0 as a
+  fixture). Source: https://github.com/iSoron/uhabits —
+  downloaded from
+  https://f-droid.org/repo/org.isoron.uhabits_20302.apk
+  (10,757,869 bytes; single `classes.dex`, no native
+  libraries, no Play Services; Kotlin + Dagger + AppCompat
+  + kotlinx-coroutines in the DEX). Used by
+  `thirdparty_uhabits_apk_runs_on_sqlite` in
+  `src/android/runtime.rs`: the app's `SQLiteOpenHelper`
+  (database version 25) opens `uhabits.db`, its bundled
+  migration scripts (`/migrations/09.sql` … `25.sql`,
+  loaded as classpath resources) replay through the SQL
+  engine to the final schema, and the habit list renders
+  its database-driven empty state behind the first-run
+  intro.

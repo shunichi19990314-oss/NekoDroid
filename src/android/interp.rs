@@ -65,6 +65,72 @@ pub struct Vm {
     /// Re-entrancy guard for `drain_sync_inits` (fork milestone
     /// 17), the ServiceLoader provider-constructor drain.
     draining_sync_inits: bool,
+    /// Re-entrancy guard for `drain_db_callbacks` (fork
+    /// milestone 19), the SQLiteOpenHelper lifecycle drain.
+    draining_db_callbacks: bool,
+}
+
+/// Resolve a DEX annotation value into the host's
+/// index-free form (fork milestone 19): strings, types and
+/// enum constants become the values reflection hands out.
+fn dex_ann_value(
+    dex: &DexFile,
+    v: &crate::android::dex::AnnValue,
+) -> crate::android::hle::DexAnnValue {
+    use crate::android::dex::AnnValue;
+    use crate::android::hle::DexAnnValue;
+    match v {
+        AnnValue::Simple(ev) => dex_ann_simple(dex, ev),
+        AnnValue::Array(vals) => DexAnnValue::Array(
+            vals.iter().map(|x| dex_ann_value(dex, x)).collect(),
+        ),
+        AnnValue::Annotation(type_desc, elems) => {
+            DexAnnValue::Annotation(crate::android::hle::DexAnnotation {
+                type_desc: type_desc.clone(),
+                elements: elems
+                    .iter()
+                    .map(|(n, x)| (n.clone(), dex_ann_value(dex, x)))
+                    .collect(),
+            })
+        }
+    }
+}
+
+fn dex_ann_simple(
+    dex: &DexFile,
+    ev: &crate::android::dex::EncodedValue,
+) -> crate::android::hle::DexAnnValue {
+    use crate::android::dex::EncodedValue;
+    use crate::android::hle::DexAnnValue;
+    match ev {
+        EncodedValue::Str(i) => DexAnnValue::Str(
+            dex.strings.get(*i as usize).cloned().unwrap_or_default(),
+        ),
+        EncodedValue::Byte(b) => DexAnnValue::Int(*b as i64),
+        EncodedValue::Short(s) => DexAnnValue::Int(*s as i64),
+        EncodedValue::Char(c) => DexAnnValue::Int(*c as i64),
+        EncodedValue::Int(i) => DexAnnValue::Int(*i as i64),
+        EncodedValue::Long(l) => DexAnnValue::Int(*l),
+        EncodedValue::Float(f) => DexAnnValue::Float(*f),
+        EncodedValue::Double(d) => DexAnnValue::Double(*d),
+        EncodedValue::Boolean(b) => DexAnnValue::Bool(*b),
+        EncodedValue::Type(t) => DexAnnValue::Class(
+            dex.types.get(*t as usize).cloned().unwrap_or_default(),
+        ),
+        EncodedValue::Enum(f) | EncodedValue::Field(f) => {
+            match dex.fields.get(*f as usize) {
+                Some(fid) => {
+                    DexAnnValue::Enum(fid.class.clone(), fid.name.clone())
+                }
+                None => DexAnnValue::Null,
+            }
+        }
+        EncodedValue::Array(vals) => DexAnnValue::Array(
+            vals.iter().map(|x| dex_ann_simple(dex, x)).collect(),
+        ),
+        EncodedValue::Null => DexAnnValue::Null,
+        _ => DexAnnValue::Null,
+    }
 }
 
 impl Vm {
@@ -121,6 +187,109 @@ impl Vm {
                 host.dex_constructors.insert(class.descriptor.clone(), ctors);
             }
         }
+        // Declared fields and their annotations (fork milestone
+        // 19), backing `Class.getDeclaredFields()` reflection:
+        // names/types resolve through the field table, annotation
+        // element values through the string/type/field tables.
+        for class in &dex.classes {
+            if is_boot_classpath(&class.descriptor) {
+                continue; // shadow def; framework fields are HLE-side
+            }
+            if let Some(sup) = &class.superclass {
+                host.dex_parents
+                    .insert(class.descriptor.clone(), sup.clone());
+            }
+            let mut infos = Vec::new();
+            for (defs, is_static) in [
+                (&class.static_field_defs, true),
+                (&class.instance_fields, false),
+            ] {
+                for def in defs {
+                    let Some(fid) = dex.fields.get(def.field_idx as usize) else {
+                        continue;
+                    };
+                    let annotations = class
+                        .field_annotations
+                        .get(&def.field_idx)
+                        .map(|anns| {
+                            anns.iter()
+                                .map(|a| crate::android::hle::DexAnnotation {
+                                    type_desc: a.type_desc.clone(),
+                                    elements: a
+                                        .elements
+                                        .iter()
+                                        .map(|(n, v)| {
+                                            (n.clone(), dex_ann_value(&dex, v))
+                                        })
+                                        .collect(),
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    infos.push(crate::android::hle::DexFieldInfo {
+                        field_idx: def.field_idx,
+                        name: fid.name.clone(),
+                        type_desc: fid.type_desc.clone(),
+                        access_flags: def.access_flags,
+                        is_static,
+                        annotations,
+                    });
+                }
+            }
+            if !infos.is_empty() {
+                host.dex_fields.insert(class.descriptor.clone(), infos);
+            }
+        }
+        // Declared methods per class (fork milestone 19),
+        // backing `Class.getDeclaredMethod(s)` reflection.
+        for class in &dex.classes {
+            if is_boot_classpath(&class.descriptor) {
+                continue;
+            }
+            let mut infos = Vec::new();
+            for em in class.direct_methods.iter().chain(class.virtual_methods.iter())
+            {
+                let Some(mid) = dex.methods.get(em.method_idx as usize) else {
+                    continue;
+                };
+                infos.push(crate::android::hle::DexMethodInfo {
+                    method_idx: em.method_idx,
+                    name: mid.name.clone(),
+                    params: mid.proto.parameters.clone(),
+                    ret: mid.proto.return_type.clone(),
+                    access_flags: em.access_flags,
+                });
+            }
+            if !infos.is_empty() {
+                host.dex_methods.insert(class.descriptor.clone(), infos);
+            }
+        }
+        // Annotation element defaults (fork milestone 19).
+        for (type_desc, elems) in &dex.annotation_defaults {
+            host.annotation_defaults.insert(
+                type_desc.clone(),
+                elems
+                    .iter()
+                    .map(|(n, v)| (n.clone(), dex_ann_value(&dex, v)))
+                    .collect(),
+            );
+        }
+        // Class-level annotations (fork milestone 19).
+        for (desc, anns) in &dex.class_annotations {
+            host.class_annotations.insert(
+                desc.clone(),
+                anns.iter()
+                    .map(|a| crate::android::hle::DexAnnotation {
+                        type_desc: a.type_desc.clone(),
+                        elements: a
+                            .elements
+                            .iter()
+                            .map(|(n, v)| (n.clone(), dex_ann_value(&dex, v)))
+                            .collect(),
+                    })
+                    .collect(),
+            );
+        }
         Self {
             dex,
             host,
@@ -133,6 +302,7 @@ impl Vm {
             initializing: std::collections::HashSet::new(),
             draining_view_inits: false,
             draining_sync_inits: false,
+            draining_db_callbacks: false,
         }
     }
 
@@ -494,6 +664,132 @@ impl Vm {
         }
         if self.halt_reason.is_none() && self.stack.len() == depth {
             self.halted = false;
+        }
+    }
+
+    /// Run the `SQLiteOpenHelper` lifecycle callbacks queued by
+    /// the HLE `getWritableDatabase` (fork milestone 19): the
+    /// same bounded pattern as `drain_sync_inits` — each callback
+    /// is a DEX method on the app's helper subclass, pushed above
+    /// the current stack and stepped to completion, so the
+    /// database the caller is about to use has really been
+    /// created/upgraded/opened. A callback that faults leaves the
+    /// halt in place: on a real device an exception escaping
+    /// `onCreate` crashes the app the same way.
+    fn drain_db_callbacks(&mut self) {
+        if self.draining_db_callbacks || self.host.pending_db_callbacks.is_empty() {
+            return;
+        }
+        self.draining_db_callbacks = true;
+        while let Some(cb) = self.host.pending_db_callbacks.pop_front() {
+            if self.halted {
+                break;
+            }
+            self.run_db_callback(&cb);
+        }
+        self.draining_db_callbacks = false;
+    }
+
+    fn run_db_callback(&mut self, cb: &crate::android::hle::DbCallback) {
+        use crate::android::hle::DbCallbackKind;
+        const DB_CLASS: &str = "Landroid/database/sqlite/SQLiteDatabase;";
+        let (name, params, args): (&str, &[&str], Vec<Value>) = match cb.kind {
+            DbCallbackKind::Configure => {
+                ("onConfigure", &[DB_CLASS][..], vec![cb.helper, cb.db])
+            }
+            DbCallbackKind::Create => {
+                ("onCreate", &[DB_CLASS][..], vec![cb.helper, cb.db])
+            }
+            DbCallbackKind::Upgrade(old, new) => (
+                "onUpgrade",
+                &[DB_CLASS, "I", "I"][..],
+                vec![cb.helper, cb.db, Value::Int(old), Value::Int(new)],
+            ),
+            DbCallbackKind::Downgrade(old, new) => (
+                "onDowngrade",
+                &[DB_CLASS, "I", "I"][..],
+                vec![cb.helper, cb.db, Value::Int(old), Value::Int(new)],
+            ),
+            DbCallbackKind::Open => {
+                ("onOpen", &[DB_CLASS][..], vec![cb.helper, cb.db])
+            }
+        };
+        let Some((midx, code)) = self.dex_body_for(cb.helper, name, params, "V") else {
+            // No DEX body: onConfigure/onOpen default to no-ops in
+            // the framework, which a skip matches. onCreate is
+            // abstract and onUpgrade's framework default throws —
+            // a helper reaching here without one is an app bug
+            // Android would surface, so surface it.
+            if matches!(
+                cb.kind,
+                DbCallbackKind::Create
+                    | DbCallbackKind::Upgrade(..)
+                    | DbCallbackKind::Downgrade(..)
+            ) {
+                self.halted = true;
+                if self.halt_reason.is_none() {
+                    self.halt_reason = Some(format!(
+                        "SQLiteOpenHelper.{name} is not implemented by {}",
+                        crate::android::hle::dotted_name(
+                            &self.host.class_of(cb.helper).unwrap_or_default()
+                        )
+                    ));
+                }
+            }
+            return;
+        };
+        let depth = self.stack.len();
+        if self.push_frame(midx, code, &args, 0).is_err() {
+            return;
+        }
+        let mut budget: u64 = 0;
+        while self.stack.len() > depth && !self.halted {
+            match self.step() {
+                Ok(_) => {}
+                Err(e) => {
+                    self.halted = true;
+                    if self.halt_reason.is_none() {
+                        self.halt_reason = Some(format!(
+                            "SQLiteOpenHelper.{name} failed: {e}"
+                        ));
+                    }
+                    break;
+                }
+            }
+            budget += 1;
+            if budget > 1_000_000 {
+                self.halted = true;
+                self.halt_reason = Some(format!(
+                    "SQLiteOpenHelper.{name} did not terminate"
+                ));
+                break;
+            }
+        }
+        // The benign empty-stack stop (see `ensure_initialized`).
+        if self.halt_reason.is_none() && self.stack.len() == depth {
+            self.halted = false;
+        }
+        // Android stamps the helper's version onto the database
+        // once a version callback has completed (and only then —
+        // the callback itself may setVersion() an intermediate
+        // base version and migrate upward on its own, as
+        // uhabits' opener does).
+        if self.halt_reason.is_none()
+            && matches!(
+                cb.kind,
+                DbCallbackKind::Create
+                    | DbCallbackKind::Upgrade(..)
+                    | DbCallbackKind::Downgrade(..)
+            )
+        {
+            if let (Some(name), Some(version)) = (
+                self.host.database_name_of(cb.db),
+                self.host.helper_version_of(cb.helper),
+            ) {
+                if let Some(store) = self.host.databases.get_mut(&name) {
+                    store.version = version;
+                }
+            }
         }
     }
 
@@ -1712,18 +2008,24 @@ impl Vm {
         if self.super_chain_contains(sub, sup) {
             return true;
         }
-        if self.is_interface_type(sup) {
-            // Check the interfaces of `sub` and of each superclass.
-            let mut cur = Some(sub.to_string());
-            for _ in 0..128 {
-                let Some(c) = cur else { break };
-                for iface in self.interfaces_of(&c) {
-                    if self.interface_is_a(&iface, sup, 0) {
-                        return true;
-                    }
+        // Check the interfaces of `sub` and of each superclass.
+        // This walk used to be gated on `sup` being a *known*
+        // interface, which silently failed casts to framework
+        // interfaces the builtin table does not list (fork
+        // milestone 19: `android.view.Window$Callback`, reached
+        // through AppCompat's `WindowCallbackWrapper`). The
+        // walk itself is exact — it compares descriptors — so
+        // an ordinary class target simply never matches an
+        // interface entry.
+        let mut cur = Some(sub.to_string());
+        for _ in 0..128 {
+            let Some(c) = cur else { break };
+            for iface in self.interfaces_of(&c) {
+                if self.interface_is_a(&iface, sup, 0) {
+                    return true;
                 }
-                cur = self.parent_of(&c);
             }
+            cur = self.parent_of(&c);
         }
         false
     }
@@ -1775,16 +2077,6 @@ impl Vm {
             }
         }
         out
-    }
-
-    /// Is this type descriptor an interface? DEX class defs carry the
-    /// ACC_INTERFACE flag (0x0200); well-known framework interfaces
-    /// are tabulated.
-    fn is_interface_type(&self, desc: &str) -> bool {
-        if let Some(def) = self.dex.class_def(desc) {
-            return def.access_flags & 0x0200 != 0;
-        }
-        builtin_is_interface(desc)
     }
 
     fn parent_of(&self, class: &str) -> Option<String> {
@@ -2432,6 +2724,17 @@ impl Vm {
                 self.dispatch_exception(exc);
                 return Ok(());
             }
+            // Stream terminal operations (fork milestone 19):
+            // the HLE recorded one that needs real DEX function
+            // calls; execute it now, still inside the invoke,
+            // and substitute its result for the placeholder.
+            let ret = if self.host.pending_stream_terminal.is_some() {
+                self.exec_pending_stream_terminal().unwrap_or(ret)
+            } else if self.host.pending_reflect_invoke.is_some() {
+                self.exec_pending_reflect_invoke().unwrap_or(ret)
+            } else {
+                ret
+            };
             self.result = ret;
             self.stack[frame_idx].pc += insn.size;
             // Inflation constructors (fork milestone 17): if the
@@ -2449,6 +2752,11 @@ impl Vm {
             // instances whose constructors must run before the
             // caller uses them.
             self.drain_sync_inits();
+            // SQLiteOpenHelper lifecycle callbacks (fork
+            // milestone 19): an HLE `getWritableDatabase` may have
+            // queued `onCreate` & friends, which must complete
+            // before the caller touches the database.
+            self.drain_db_callbacks();
             self.result = saved_result;
             return Ok(());
         }
@@ -3535,6 +3843,463 @@ impl Vm {
         Some(self.result)
     }
 
+    /// Call a `java.util.function` object synchronously from
+    /// inside an invoke (fork milestone 19): host lambda objects
+    /// dispatch through the LambdaMetafactory machinery, DEX
+    /// classes through `call_dex_bounded`. Used by the stream
+    /// terminal executor below.
+    fn call_function_bounded(
+        &mut self,
+        recv: Value,
+        name: &str,
+        params: &[&str],
+        ret: &str,
+        args: &[Value],
+    ) -> Option<Value> {
+        if let Some(lam) = self.host.lambda_info(recv) {
+            if lam.sam_name == name && lam.sam_params.len() == params.len() {
+                let sam_args: Vec<Value> = args.iter().skip(1).copied().collect();
+                let (em, call_args, ov) = self.lambda_target(&lam, &sam_args).ok()??;
+                let code = em.code.clone()?;
+                let depth = self.stack.len();
+                if self.push_frame(em.method_idx, code, &call_args, 0).is_err() {
+                    return None;
+                }
+                if let Some(ov) = ov {
+                    if let Some(top) = self.stack.last_mut() {
+                        top.return_override = Some(ov);
+                    }
+                }
+                let mut budget: u64 = 0;
+                while self.stack.len() > depth && !self.halted {
+                    match self.step() {
+                        Ok(_) => {}
+                        Err(e) => {
+                            self.halted = true;
+                            if self.halt_reason.is_none() {
+                                self.halt_reason = Some(format!(
+                                    "stream function call to {name} failed: {e}"
+                                ));
+                            }
+                            break;
+                        }
+                    }
+                    budget += 1;
+                    if budget > 1_000_000 {
+                        self.halted = true;
+                        self.halt_reason = Some(format!(
+                            "stream function call to {name} did not terminate"
+                        ));
+                        break;
+                    }
+                }
+                if self.halt_reason.is_some() || self.stack.len() != depth {
+                    return None;
+                }
+                return Some(self.result);
+            }
+        }
+        self.call_dex_bounded(recv, name, params, ret, args)
+    }
+
+    /// Apply a stream pipeline's stages, calling DEX function
+    /// objects where a stage carries one (fork milestone 19).
+    fn apply_stream_ops_vm(
+        &mut self,
+        elems: Vec<Value>,
+        ops: &[crate::android::hle::StreamOp],
+    ) -> Option<Vec<Value>> {
+        use crate::android::hle::StreamOp;
+        const OBJ: &str = "Ljava/lang/Object;";
+        let mut out = elems;
+        for op in ops {
+            match op {
+                StreamOp::Map(f) => {
+                    let f = *f;
+                    let mut next = Vec::with_capacity(out.len());
+                    for e in out {
+                        next.push(self.call_function_bounded(
+                            f,
+                            "apply",
+                            &[OBJ],
+                            OBJ,
+                            &[f, e],
+                        )?);
+                    }
+                    out = next;
+                }
+                StreamOp::Filter(p) => {
+                    let p = *p;
+                    let mut next = Vec::new();
+                    for e in out {
+                        let keep = self.call_function_bounded(
+                            p,
+                            "test",
+                            &[OBJ],
+                            "Z",
+                            &[p, e],
+                        )?;
+                        if keep.as_int() != 0 {
+                            next.push(e);
+                        }
+                    }
+                    out = next;
+                }
+                StreamOp::Peek(c) => {
+                    let c = *c;
+                    for e in &out {
+                        self.call_function_bounded(
+                            c,
+                            "accept",
+                            &[OBJ],
+                            "V",
+                            &[c, *e],
+                        )?;
+                    }
+                }
+                StreamOp::FlatMap(f) => {
+                    let f = *f;
+                    let mut next = Vec::new();
+                    for e in out {
+                        let sub = self.call_function_bounded(
+                            f,
+                            "apply",
+                            &[OBJ],
+                            "Ljava/util/stream/Stream;",
+                            &[f, e],
+                        )?;
+                        if sub == Value::Obj(0) {
+                            continue;
+                        }
+                        let (sub_elems, sub_ops) = self.host.stream_parts(sub)?;
+                        let applied = self.apply_stream_ops_vm(sub_elems, &sub_ops)?;
+                        next.extend(applied);
+                    }
+                    out = next;
+                }
+                StreamOp::Sorted(Some(cmp)) => {
+                    let cmp = *cmp;
+                    // Insertion sort: pipelines are short, and a
+                    // comparator call per comparison keeps the
+                    // borrow story simple.
+                    for i in 1..out.len() {
+                        let mut j = i;
+                        while j > 0 {
+                            let c = self.call_function_bounded(
+                                cmp,
+                                "compare",
+                                &[OBJ, OBJ],
+                                "I",
+                                &[cmp, out[j - 1], out[j]],
+                            )?;
+                            if c.as_int() > 0 {
+                                out.swap(j - 1, j);
+                                j -= 1;
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                }
+                host_op => {
+                    out = self
+                        .host
+                        .apply_host_stream_ops(out, std::slice::from_ref(host_op))?;
+                }
+            }
+        }
+        Some(out)
+    }
+
+    /// Execute a stream terminal operation the HLE recorded in
+    /// `pending_stream_terminal` (fork milestone 19): apply the
+    /// pipeline with real DEX function calls, then run the
+    /// terminal action. Returns the value the invoke should
+    /// answer, or `None` to keep the HLE's placeholder (a
+    /// degraded but non-fatal outcome; a hard fault halts the
+    /// VM with its reason, as a throwing terminal would).
+    fn exec_pending_stream_terminal(&mut self) -> Option<Value> {
+        use crate::android::hle::StreamTerminal;
+        const OBJ: &str = "Ljava/lang/Object;";
+        let term = self.host.pending_stream_terminal.take()?;
+        match term {
+            StreamTerminal::OptionalIfPresent { value, consumer } => {
+                self.call_function_bounded(
+                    consumer,
+                    "accept",
+                    &[OBJ],
+                    "V",
+                    &[consumer, value],
+                )?;
+                None
+            }
+            StreamTerminal::OptionalOrElseGet { supplier } => self
+                .call_function_bounded(supplier, "get", &[], OBJ, &[supplier]),
+            StreamTerminal::Collect { stream, collector } => {
+                let (elems, ops) = self.host.stream_parts(stream)?;
+                let applied = self.apply_stream_ops_vm(elems, &ops)?;
+                if let Some(hc) = self.host.is_host_collector(collector) {
+                    return self.host.finish_host_collect(&hc, applied);
+                }
+                // The Collector protocol, driven for real:
+                // supplier → accumulator per element → finisher.
+                let supplier = self.call_function_bounded(
+                    collector,
+                    "supplier",
+                    &[],
+                    "Ljava/util/function/Supplier;",
+                    &[collector],
+                )?;
+                let container = self.call_function_bounded(
+                    supplier,
+                    "get",
+                    &[],
+                    OBJ,
+                    &[supplier],
+                )?;
+                let accumulator = self.call_function_bounded(
+                    collector,
+                    "accumulator",
+                    &[],
+                    "Ljava/util/function/BiConsumer;",
+                    &[collector],
+                )?;
+                for e in applied {
+                    self.call_function_bounded(
+                        accumulator,
+                        "accept",
+                        &[OBJ, OBJ],
+                        "V",
+                        &[accumulator, container, e],
+                    )?;
+                }
+                let finisher = self.call_function_bounded(
+                    collector,
+                    "finisher",
+                    &[],
+                    "Ljava/util/function/Function;",
+                    &[collector],
+                )?;
+                self.call_function_bounded(
+                    finisher,
+                    "apply",
+                    &[OBJ],
+                    OBJ,
+                    &[finisher, container],
+                )
+            }
+            StreamTerminal::ForEach { stream, consumer } => {
+                let (elems, ops) = self.host.stream_parts(stream)?;
+                let applied = self.apply_stream_ops_vm(elems, &ops)?;
+                for e in applied {
+                    self.call_function_bounded(
+                        consumer,
+                        "accept",
+                        &[OBJ],
+                        "V",
+                        &[consumer, e],
+                    )?;
+                }
+                Some(Value::Int(0))
+            }
+            StreamTerminal::AnyMatch { stream, predicate }
+            | StreamTerminal::AllMatch { stream, predicate }
+            | StreamTerminal::NoneMatch { stream, predicate } => {
+                enum MatchKind {
+                    Any,
+                    All,
+                    None,
+                }
+                let kind = match &term {
+                    StreamTerminal::AnyMatch { .. } => MatchKind::Any,
+                    StreamTerminal::AllMatch { .. } => MatchKind::All,
+                    _ => MatchKind::None,
+                };
+                let (elems, ops) = self.host.stream_parts(stream)?;
+                let applied = self.apply_stream_ops_vm(elems, &ops)?;
+                let mut any_hit = false;
+                let mut all_hit = true;
+                for e in applied {
+                    let hit = self.call_function_bounded(
+                        predicate,
+                        "test",
+                        &[OBJ],
+                        "Z",
+                        &[predicate, e],
+                    )?;
+                    if hit.as_int() != 0 {
+                        any_hit = true;
+                        if matches!(kind, MatchKind::Any | MatchKind::None) {
+                            break;
+                        }
+                    } else {
+                        all_hit = false;
+                        if matches!(kind, MatchKind::All) {
+                            break;
+                        }
+                    }
+                }
+                let result = match kind {
+                    MatchKind::Any => any_hit,
+                    MatchKind::All => all_hit,
+                    MatchKind::None => !any_hit,
+                };
+                Some(Value::Int(result as i32))
+            }
+            StreamTerminal::Reduce {
+                stream,
+                identity,
+                op,
+                wrap_optional,
+            } => {
+                let (elems, ops) = self.host.stream_parts(stream)?;
+                let applied = self.apply_stream_ops_vm(elems, &ops)?;
+                let mut iter = applied.into_iter();
+                let mut acc = match identity {
+                    Some(id) => id,
+                    None => match iter.next() {
+                        Some(first) => first,
+                        None => return Some(self.host.alloc_optional(None)),
+                    },
+                };
+                for e in iter {
+                    acc = self.call_function_bounded(
+                        op,
+                        "apply",
+                        &[OBJ, OBJ],
+                        OBJ,
+                        &[op, acc, e],
+                    )?;
+                }
+                if wrap_optional {
+                    Some(self.host.alloc_optional(Some(acc)))
+                } else {
+                    Some(acc)
+                }
+            }
+            StreamTerminal::Min { stream, comparator }
+            | StreamTerminal::Max { stream, comparator } => {
+                let want_max = matches!(term, StreamTerminal::Max { .. });
+                let (elems, ops) = self.host.stream_parts(stream)?;
+                let applied = self.apply_stream_ops_vm(elems, &ops)?;
+                let mut best: Option<Value> = None;
+                for e in applied {
+                    best = Some(match best {
+                        None => e,
+                        Some(b) => {
+                            let c = self
+                                .call_function_bounded(
+                                    comparator,
+                                    "compare",
+                                    &[OBJ, OBJ],
+                                    "I",
+                                    &[comparator, b, e],
+                                )
+                                .map(|v| v.as_int())
+                                .unwrap_or_else(|| {
+                                    self.host.natural_cmp(b, e) as i32
+                                });
+                            if (want_max && c < 0) || (!want_max && c > 0) {
+                                e
+                            } else {
+                                b
+                            }
+                        }
+                    });
+                }
+                Some(self.host.alloc_optional(best))
+            }
+            StreamTerminal::Iterator { stream } => {
+                let (elems, ops) = self.host.stream_parts(stream)?;
+                let applied = self.apply_stream_ops_vm(elems, &ops)?;
+                let list = self.host.alloc_list_snapshot(applied);
+                Some(self.host.alloc_iterator(
+                    crate::android::hle::IterSource::ListOf(list),
+                ))
+            }
+            StreamTerminal::ToArray { stream } => {
+                let (elems, ops) = self.host.stream_parts(stream)?;
+                let applied = self.apply_stream_ops_vm(elems, &ops)?;
+                Some(self.host.alloc_array_elems_typed(
+                    applied,
+                    Some("Ljava/lang/Object;".to_string()),
+                ))
+            }
+            StreamTerminal::Count { stream } => {
+                let (elems, ops) = self.host.stream_parts(stream)?;
+                let applied = self.apply_stream_ops_vm(elems, &ops)?;
+                Some(Value::Wide(applied.len() as i64))
+            }
+            StreamTerminal::First { stream } => {
+                let (elems, ops) = self.host.stream_parts(stream)?;
+                let applied = self.apply_stream_ops_vm(elems, &ops)?;
+                Some(self.host.alloc_optional(applied.into_iter().next()))
+            }
+        }
+    }
+
+    /// Execute a reflective invocation the HLE recorded in
+    /// `pending_reflect_invoke` (fork milestone 19): push the
+    /// target method's frame by index and step until it returns
+    /// — the bounded pattern of `call_dex_bounded`, keyed by
+    /// method index because reflection already resolved it.
+    /// Primitive results are boxed, as `Method.invoke` requires.
+    fn exec_pending_reflect_invoke(&mut self) -> Option<Value> {
+        use crate::android::hle::ReflectInvoke;
+        let ri = self.host.pending_reflect_invoke.take()?;
+        match ri {
+            ReflectInvoke::Method {
+                method_idx,
+                ret,
+                args,
+            } => {
+                let em = find_encoded(&self.dex, method_idx)?;
+                let code = em.code.clone()?;
+                let depth = self.stack.len();
+                if self.push_frame(method_idx, code, &args, 0).is_err() {
+                    return None;
+                }
+                let mut budget: u64 = 0;
+                while self.stack.len() > depth && !self.halted {
+                    match self.step() {
+                        Ok(_) => {}
+                        Err(e) => {
+                            self.halted = true;
+                            if self.halt_reason.is_none() {
+                                self.halt_reason = Some(format!(
+                                    "reflective invoke failed: {e}"
+                                ));
+                            }
+                            break;
+                        }
+                    }
+                    budget += 1;
+                    if budget > 1_000_000 {
+                        self.halted = true;
+                        self.halt_reason =
+                            Some("reflective invoke did not terminate".into());
+                        break;
+                    }
+                }
+                if self.halt_reason.is_some() || self.stack.len() != depth {
+                    return None;
+                }
+                let raw = self.result;
+                match ret.as_str() {
+                    "V" => Some(Value::Obj(0)),
+                    "Z" | "B" | "C" | "S" | "I" | "J" | "F" | "D" => {
+                        Some(self.host.box_for_type(&ret, raw))
+                    }
+                    _ => Some(raw),
+                }
+            }
+            // Constructors keep the milestone-18 mechanism
+            // (`pending_sync_inits`); nothing records this
+            // variant today.
+            ReflectInvoke::Constructor { .. } => None,
+        }
+    }
+
     /// Materialise `iterator()` / `listIterator()` for a
     /// DEX-implemented list whose iterator is inherited from a
     /// framework collection base (fork milestone 18; see the
@@ -4029,6 +4794,50 @@ fn builtin_parent(class: &str) -> Option<&'static str> {
         "Ljava/lang/IllegalStateException;" => "Ljava/lang/RuntimeException;",
         "Ljava/lang/UnsupportedOperationException;" => "Ljava/lang/RuntimeException;",
         "Ljava/util/NoSuchElementException;" => "Ljava/lang/RuntimeException;",
+        // Database family (fork milestone 19): the SQLite
+        // exception chain (so catch (SQLException) and catch
+        // (RuntimeException) both see engine failures) and the
+        // framework classes the HLE database surface reports.
+        "Landroid/database/SQLException;" => "Ljava/lang/RuntimeException;",
+        "Landroid/database/sqlite/SQLiteException;" => {
+            "Landroid/database/SQLException;"
+        }
+        "Landroid/database/sqlite/SQLiteConstraintException;" => {
+            "Landroid/database/sqlite/SQLiteException;"
+        }
+        "Landroid/database/sqlite/SQLiteDoneException;" => {
+            "Landroid/database/sqlite/SQLiteException;"
+        }
+        "Landroid/database/sqlite/SQLiteCantOpenDatabaseException;" => {
+            "Landroid/database/sqlite/SQLiteException;"
+        }
+        "Landroid/database/CursorIndexOutOfBoundsException;" => {
+            "Ljava/lang/IndexOutOfBoundsException;"
+        }
+        // Reflection family (fork milestone 19).
+        "Ljava/lang/NoSuchFieldException;" => "Ljava/lang/Exception;",
+        "Ljava/lang/NoSuchMethodException;" => {
+            "Ljava/lang/ReflectiveOperationException;"
+        }
+        "Ljava/lang/ReflectiveOperationException;" => "Ljava/lang/Exception;",
+        "Ljava/lang/reflect/Field;" => "Ljava/lang/reflect/AccessibleObject;",
+        "Ljava/lang/reflect/Method;" => "Ljava/lang/reflect/AccessibleObject;",
+        "Ljava/lang/reflect/Constructor;" => "Ljava/lang/reflect/AccessibleObject;",
+        "Ljava/lang/reflect/AccessibleObject;" => "Ljava/lang/Object;",
+        "Landroid/database/sqlite/SQLiteOpenHelper;" => "Ljava/lang/Object;",
+        "Landroid/database/sqlite/SQLiteDatabase;" => "Ljava/lang/Object;",
+        "Landroid/database/sqlite/SQLiteClosable;" => "Ljava/lang/Object;",
+        "Landroid/database/sqlite/SQLiteProgram;" => {
+            "Landroid/database/sqlite/SQLiteClosable;"
+        }
+        "Landroid/database/sqlite/SQLiteStatement;" => {
+            "Landroid/database/sqlite/SQLiteProgram;"
+        }
+        "Landroid/database/sqlite/SQLiteCursor;" => {
+            "Landroid/database/AbstractCursor;"
+        }
+        "Landroid/database/AbstractCursor;" => "Ljava/lang/Object;",
+        "Landroid/content/ContentValues;" => "Ljava/lang/Object;",
         "Ljava/util/InputMismatchException;" => "Ljava/util/NoSuchElementException;",
         "Ljava/util/IllegalFormatException;" => "Ljava/lang/IllegalArgumentException;",
         "Ljava/nio/charset/UnsupportedCharsetException;" => {
@@ -4110,6 +4919,12 @@ fn builtin_parent(class: &str) -> Option<&'static str> {
         "Landroid/app/Activity;" => "Landroid/content/ContextThemeWrapper;",
         "Landroid/content/ContextThemeWrapper;" => "Landroid/content/ContextWrapper;",
         "Landroid/content/ContextWrapper;" => "Landroid/content/Context;",
+        // Application and Service are ContextWrappers too (fork
+        // milestone 19): without these, an app casting its own
+        // Application subclass to Context — Dagger modules do
+        // exactly that — failed check-cast.
+        "Landroid/app/Application;" => "Landroid/content/ContextWrapper;",
+        "Landroid/app/Service;" => "Landroid/content/ContextWrapper;",
         "Landroid/content/Context;" => "Ljava/lang/Object;",
         "Landroid/view/View;" => "Ljava/lang/Object;",
         "Landroid/view/ViewGroup;" => "Landroid/view/View;",
@@ -4296,6 +5111,9 @@ fn builtin_interfaces(class: &str) -> &'static [&'static str] {
         ],
         "Landroid/widget/ListAdapter;" => &["Landroid/widget/Adapter;"],
         "Landroid/widget/SpinnerAdapter;" => &["Landroid/widget/Adapter;"],
+        // Database cursor family (fork milestone 19).
+        "Landroid/database/sqlite/SQLiteCursor;" => &["Landroid/database/Cursor;"],
+        "Landroid/database/AbstractCursor;" => &["Landroid/database/Cursor;"],
         "Landroid/app/AlertDialog;" => &["Landroid/content/DialogInterface;"],
         "Landroid/app/Dialog;" => &["Landroid/content/DialogInterface;"],
         _ => &[],
@@ -4304,32 +5122,6 @@ fn builtin_interfaces(class: &str) -> &'static [&'static str] {
 
 /// Is this descriptor a well-known interface type (not present in the
 /// DEX, so `class_is_a` cannot learn it from a class def)?
-fn builtin_is_interface(class: &str) -> bool {
-    matches!(
-        class,
-        "Ljava/lang/CharSequence;"
-            | "Ljava/io/Serializable;"
-            | "Ljava/lang/Comparable;"
-            | "Ljava/lang/Cloneable;"
-            | "Landroid/view/View$OnClickListener;"
-            | "Ljava/util/List;"
-            | "Ljava/util/Collection;"
-            | "Ljava/util/Set;"
-            | "Ljava/util/Map;"
-            | "Ljava/util/Map$Entry;"
-            | "Ljava/util/Iterator;"
-            | "Ljava/util/ListIterator;"
-            | "Ljava/util/Iterable;"
-            | "Ljava/util/RandomAccess;"
-            | "Landroid/widget/Adapter;"
-            | "Landroid/widget/ListAdapter;"
-            | "Landroid/widget/SpinnerAdapter;"
-            | "Landroid/widget/Filterable;"
-            | "Landroid/content/DialogInterface;"
-            | "Landroid/widget/AdapterView$OnItemClickListener;"
-    )
-}
-
 /// Apply the load-time narrowing of the sub-int field opcodes: boolean
 /// reads mask to 0/1, byte/short sign-extend, char zero-extends. Object and
 /// plain int loads pass through unchanged.
@@ -4420,6 +5212,8 @@ mod tests {
             method_handles: Vec::new(),
             call_sites: Vec::new(),
             inner_class_flags: Default::default(),
+            annotation_defaults: Default::default(),
+            class_annotations: Default::default(),
         })
     }
 
@@ -4728,6 +5522,9 @@ mod tests {
                     interfaces: Vec::new(),
                     class_data_off: 0,
                     static_fields: Vec::new(),
+                    static_field_defs: Vec::new(),
+                    instance_fields: Vec::new(),
+                    field_annotations: std::collections::HashMap::new(),
                     static_values: Vec::new(),
                     direct_methods: vec![
                         // twice(v1) = v1 + v1 via add-int/2addr
@@ -4805,6 +5602,9 @@ mod tests {
                     interfaces: Vec::new(),
                     class_data_off: 0,
                     static_fields: Vec::new(),
+                    static_field_defs: Vec::new(),
+                    instance_fields: Vec::new(),
+                    field_annotations: std::collections::HashMap::new(),
                     static_values: Vec::new(),
                     direct_methods: vec![
                         // <init>: const/4 v0, 7; iput v0, v1(this),
@@ -4830,6 +5630,8 @@ mod tests {
             ],
             call_sites: Vec::new(),
             inner_class_flags: Default::default(),
+            annotation_defaults: Default::default(),
+            class_annotations: Default::default(),
         }
     }
 

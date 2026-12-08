@@ -31,6 +31,7 @@ impl AppRuntime {
         // (milestone 17).
         vm.host.service_providers = apk.service_providers.clone();
         vm.host.assets = apk.assets.clone();
+        vm.host.classpath_resources = apk.classpath_resources.clone();
         // Manifest <service> declarations (fork milestone 18):
         // the components the service registry may instantiate.
         vm.host.manifest_services = apk.services.clone();
@@ -3807,5 +3808,95 @@ mod tests {
                 &text[..text.len().min(200)]
             );
         }
+    }
+
+    #[test]
+    fn thirdparty_uhabits_apk_runs_on_sqlite() {
+        // Milestone 19: uhabits (Loop Habit Tracker) 2.3.2
+        // (versionCode 20302, org.isoron.uhabits, Apache-2.0,
+        // 10,757,869 bytes, single classes.dex, no native
+        // libraries, no Play Services), from F-Droid (see
+        // testdata/README.md). The milestone's target app: it
+        // uses SQLiteOpenHelper directly (HabitsDatabaseOpener,
+        // database version 25), so the launch exercises the
+        // whole new stack — the SQL engine replays the app's
+        // bundled migration chain (migrations/09.sql … 25.sql,
+        // loaded as classpath resources), the helper lifecycle
+        // runs through DEX dispatch, and the app's Repository
+        // reads the habit list reflectively (field/annotation
+        // reflection over its model classes) before the first
+        // screen renders. Kotlin + Dagger + AppCompat +
+        // kotlinx-coroutines throughout.
+        let bytes = std::fs::read("testdata/uhabits.apk")
+            .expect("testdata/uhabits.apk (uhabits 2.3.2 from F-Droid, Apache-2.0)");
+        let mut rt = AppRuntime::load(&bytes).expect("load uhabits apk");
+        assert_eq!(rt.apk.package_name, "org.isoron.uhabits");
+        assert_eq!(
+            rt.apk.launcher_activity.as_deref(),
+            Some("Lorg/isoron/uhabits/activities/habits/list/ListHabitsActivity;")
+        );
+        rt.launch().expect("launch");
+        for _ in 0..80 {
+            let _ = rt.run_batch(20_000).expect("run");
+            if rt.vm.halted {
+                break;
+            }
+        }
+        assert!(
+            rt.vm.halt_reason.is_none(),
+            "the launch completes without an uncaught exception, got: {:?}; logs: {}",
+            rt.vm.halt_reason,
+            rt.logs_text()
+        );
+        // The database was opened by the app's own
+        // SQLiteOpenHelper and migrated to the final schema:
+        // the migration chain's surviving tables.
+        let db = rt
+            .vm
+            .host
+            .databases
+            .get("uhabits.db")
+            .expect("uhabits.db opened by HabitsDatabaseOpener");
+        let mut tables: Vec<&str> =
+            db.tables.iter().map(|t| t.name.as_str()).collect();
+        tables.sort();
+        assert_eq!(tables, ["Events", "Habits", "Repetitions"]);
+        assert_eq!(db.version, 25, "helper version after migrations");
+        // The first screen is the habit list over a fresh
+        // (empty) database, behind the first-run intro: skip
+        // the intro and the list renders its DB-driven empty
+        // state with the app's real options menu.
+        assert!(rt.click(0x7f09_020e), "intro skip button (R.id.skip)");
+        for _ in 0..80 {
+            let _ = rt.run_batch(20_000).expect("run");
+            if rt.vm.halted {
+                break;
+            }
+        }
+        assert!(rt.vm.halt_reason.is_none());
+        let canvas = rt.canvas_text();
+        assert!(
+            canvas.contains("You have no active habits"),
+            "the habit list renders its empty state from the query; canvas: {canvas}"
+        );
+        let items = rt.menu_items();
+        let titles: Vec<&str> =
+            items.iter().map(|m| m.title.as_str()).collect();
+        assert!(
+            titles.contains(&"Add habit") && titles.contains(&"Settings"),
+            "the list's options menu is built: {titles:?}"
+        );
+        // And the store answers the app's own count query.
+        let db = rt.vm.host.databases.get_mut("uhabits.db").unwrap();
+        let out = crate::android::sqlite::execute(
+            db,
+            "SELECT count(*) FROM Habits",
+            &[],
+        )
+        .expect("count query");
+        assert_eq!(
+            format!("{out:?}"),
+            "Query { columns: [\"count(*)\"], rows: [[Int(0)]] }"
+        );
     }
 }

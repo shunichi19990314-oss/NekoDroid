@@ -3,6 +3,47 @@
 use crate::android::dex::{HandleKind, MethodId};
 use crate::apkrt::binxml::ResValue;
 
+/// One declared field of a DEX class, as reflection sees it
+/// (fork milestone 19): filled by `Vm::new` from the class def,
+/// with the field's annotations resolved against the DEX's
+/// string/type/field tables.
+#[derive(Debug, Clone)]
+pub struct DexFieldInfo {
+    pub field_idx: u32,
+    pub name: String,
+    pub type_desc: String,
+    pub access_flags: u32,
+    pub is_static: bool,
+    pub annotations: Vec<DexAnnotation>,
+}
+
+/// One annotation on a DEX field (fork milestone 19), resolved:
+/// element values are `DexAnnValue`s, not raw table indices.
+#[derive(Debug, Clone)]
+pub struct DexAnnotation {
+    pub type_desc: String,
+    pub elements: Vec<(String, DexAnnValue)>,
+}
+
+/// An annotation element value with all DEX table indices
+/// resolved (fork milestone 19).
+#[derive(Debug, Clone)]
+pub enum DexAnnValue {
+    Str(String),
+    Int(i64),
+    Bool(bool),
+    Double(f64),
+    Float(f32),
+    /// A class literal element: the type descriptor.
+    Class(String),
+    /// An enum constant element: (enum class descriptor,
+    /// constant name).
+    Enum(String, String),
+    Array(Vec<DexAnnValue>),
+    Annotation(DexAnnotation),
+    Null,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct HleHost {
     pub logs: Vec<String>,
@@ -125,6 +166,22 @@ pub struct HleHost {
     /// every activity in it, which is what makes a visit counter
     /// survive navigation. Nothing is persisted to disk.
     pub prefs: std::collections::HashMap<String, std::collections::BTreeMap<String, StoredValue>>,
+    /// SQLite databases (fork milestone 19), keyed by database
+    /// name: the tables behind every `SQLiteDatabase` handle of
+    /// that name. In-memory only, living for the `AppRuntime`
+    /// session — the database analogue of the `prefs` stores.
+    pub databases: std::collections::HashMap<String, crate::android::sqlite::Database>,
+    /// `SQLiteOpenHelper` instance state (fork milestone 19),
+    /// keyed by the helper object's slot: what its constructor
+    /// recorded and the handle it opened. See `DbHelperState`.
+    pub db_helpers: std::collections::HashMap<u32, DbHelperState>,
+    /// Helper lifecycle callbacks waiting for the interpreter
+    /// (fork milestone 19): `onConfigure` / `onCreate` /
+    /// `onUpgrade` / `onDowngrade` / `onOpen` are DEX methods on
+    /// the app's helper subclass, so the HLE `getWritableDatabase`
+    /// queues them and the interpreter drains the queue right
+    /// after the call, before the caller's next instruction.
+    pub pending_db_callbacks: std::collections::VecDeque<DbCallback>,
     /// State of the deterministic `Math.random()` sequence (fork
     /// milestone 11): a splitmix64 counter, so `random()` returns
     /// valid doubles in [0, 1) that differ per call but are
@@ -177,6 +234,41 @@ pub struct HleHost {
     /// `Constructor.setAccessible`.
     pub dex_constructors:
         std::collections::HashMap<String, Vec<(Vec<String>, bool)>>,
+    /// Declared fields of every DEX class (fork milestone 19),
+    /// filled by `Vm::new`: class descriptor → field infos with
+    /// annotations resolved against the DEX's tables. Backs
+    /// `Class.getDeclaredFields()` and the `Field` reflection
+    /// surface — uhabits' `Repository` builds its SQL from
+    /// `@Column`-annotated model fields.
+    pub dex_fields: std::collections::HashMap<String, Vec<DexFieldInfo>>,
+    /// Superclass of every DEX class (fork milestone 19),
+    /// filled by `Vm::new`, for the reflection walks that cross
+    /// class boundaries (`Class.getFields`, `getField`).
+    pub dex_parents: std::collections::HashMap<String, String>,
+    /// Annotation element defaults (fork milestone 19), filled
+    /// by `Vm::new` from the DEX's `AnnotationDefault` metadata:
+    /// annotation type descriptor → default element values, the
+    /// fallback when an annotation use site omits an element.
+    pub annotation_defaults:
+        std::collections::HashMap<String, Vec<(String, DexAnnValue)>>,
+    /// A stream terminal operation waiting for the VM to
+    /// execute it with DEX function calls (fork milestone 19);
+    /// set by `try_invoke_stream`, consumed by the VM inside
+    /// the invoke that produced it.
+    pub pending_stream_terminal: Option<StreamTerminal>,
+    /// Class-level annotations per DEX class (fork milestone
+    /// 19), filled by `Vm::new`, behind `Class.getAnnotations()`
+    /// and friends.
+    pub class_annotations:
+        std::collections::HashMap<String, Vec<DexAnnotation>>,
+    /// Declared methods per DEX class (fork milestone 19),
+    /// filled by `Vm::new`, behind `Class.getDeclaredMethod(s)`
+    /// reflection.
+    pub dex_methods: std::collections::HashMap<String, Vec<DexMethodInfo>>,
+    /// A reflective invocation waiting for the VM to execute
+    /// it (fork milestone 19); set by `Method.invoke` /
+    /// `Constructor.newInstance`, consumed inside the invoke.
+    pub pending_reflect_invoke: Option<ReflectInvoke>,
     /// The manifest's `<service>` class descriptors (fork
     /// milestone 18), seeded by `AppRuntime::load`: the
     /// components the service registry may instantiate.
@@ -257,6 +349,8 @@ pub struct HleHost {
     /// when it is null, so the HLE hands out a real (plain
     /// instance) object from the start.
     pub application: Option<Value>,
+    /// The `java.lang.Runtime` singleton (fork milestone 19).
+    pub runtime_instance: Option<Value>,
     /// Per-activity `Window` objects (fork milestone 16), keyed
     /// by the activity object's key, like `activity_menus`.
     pub windows: std::collections::HashMap<u32, Value>,
@@ -363,6 +457,10 @@ pub struct HleHost {
     /// The APK's bundled assets (fork milestone 17), seeded by
     /// `AppRuntime::load`: path inside `assets/` → bytes.
     pub assets: std::collections::HashMap<String, Vec<u8>>,
+    /// Classpath resources (fork milestone 19), seeded by
+    /// `AppRuntime::load`: full ZIP entry path → bytes, behind
+    /// `Class.getResourceAsStream` and the ClassLoader lookups.
+    pub classpath_resources: std::collections::HashMap<String, Vec<u8>>,
     /// The in-memory file store (fork milestone 17): file path →
     /// contents, behind the `java.io` stream surface. A fresh
     /// store is a fresh install — nothing persists across
@@ -393,6 +491,120 @@ pub struct HleHost {
     /// (a member class's `static` bit lives there), else the
     /// class def's own flags.
     pub dex_modifiers: std::collections::HashMap<String, u32>,
+}
+
+/// One stage of a `java.util.stream.Stream` pipeline (fork
+/// milestone 19). Function-valued stages carry the function
+/// object as a host `Value`: host-evaluable stages (distinct,
+/// natural sort, skip, limit) apply in the HLE, while function
+/// stages are applied by the VM at terminal time (see
+/// `StreamTerminal`), which can call DEX function objects
+/// synchronously.
+#[derive(Debug, Clone, PartialEq)]
+pub enum StreamOp {
+    Map(Value),
+    Filter(Value),
+    FlatMap(Value),
+    Peek(Value),
+    Distinct,
+    /// `None` = natural ordering.
+    Sorted(Option<Value>),
+    Skip(i64),
+    Limit(i64),
+}
+
+/// A stream terminal operation the HLE cannot finish on its
+/// own because it must call DEX function objects (fork
+/// milestone 19). The host records it in
+/// `HleHost::pending_stream_terminal` and returns a placeholder;
+/// the VM executes it inside the invoke (via
+/// `call_dex_bounded`) and substitutes the real result.
+#[derive(Debug, Clone)]
+pub enum StreamTerminal {
+    /// Apply the pipeline, then run the `Collector` protocol
+    /// (a foreign/DEX collector, or a host collector whose
+    /// pipeline had function stages).
+    Collect { stream: Value, collector: Value },
+    ForEach { stream: Value, consumer: Value },
+    AnyMatch { stream: Value, predicate: Value },
+    AllMatch { stream: Value, predicate: Value },
+    NoneMatch { stream: Value, predicate: Value },
+    Reduce {
+        stream: Value,
+        identity: Option<Value>,
+        op: Value,
+        /// The one-argument `reduce(op)` form answers an
+        /// `Optional`; the identity forms answer the raw value.
+        wrap_optional: bool,
+    },
+    Min { stream: Value, comparator: Value },
+    Max { stream: Value, comparator: Value },
+    /// Apply the pipeline and answer an iterator over the
+    /// materialised elements.
+    Iterator { stream: Value },
+    /// Apply the pipeline and answer the elements as an array.
+    ToArray { stream: Value },
+    /// Apply the pipeline and answer its length (a `long`).
+    Count { stream: Value },
+    /// Apply the pipeline and answer its first element as an
+    /// `Optional`.
+    First { stream: Value },
+    /// `Optional.ifPresent(consumer)`: run the consumer on the
+    /// value when present; the invoke's own result stands.
+    OptionalIfPresent { value: Value, consumer: Value },
+    /// `Optional.orElseGet(supplier)`: answer the supplier's
+    /// result.
+    OptionalOrElseGet { supplier: Value },
+}
+
+/// One declared method of a DEX class, as reflection sees it
+/// (fork milestone 19): filled by `Vm::new` from the class def
+/// and the DEX method table, behind `Class.getDeclaredMethod`
+/// and `Method.invoke`.
+#[derive(Debug, Clone)]
+pub struct DexMethodInfo {
+    pub method_idx: u32,
+    pub name: String,
+    pub params: Vec<String>,
+    pub ret: String,
+    pub access_flags: u32,
+}
+
+/// A reflective invocation the VM must execute (fork milestone
+/// 19): `Method.invoke` / `Constructor.newInstance` on a
+/// DEX-implemented target. The host records it in
+/// `HleHost::pending_reflect_invoke` with the target's method
+/// index and the already-unboxed arguments (receiver first);
+/// the VM runs it inside the invoke and substitutes the
+/// result (for a constructor, the new instance).
+#[derive(Debug, Clone)]
+pub enum ReflectInvoke {
+    Method {
+        method_idx: u32,
+        /// Return type descriptor, for boxing the raw result.
+        ret: String,
+        args: Vec<Value>,
+    },
+    Constructor {
+        method_idx: u32,
+        instance: Value,
+        args: Vec<Value>,
+    },
+}
+
+/// The host-implemented `java.util.stream.Collector` shapes
+/// (fork milestone 19), produced by the `Collectors` factory
+/// methods the HLE serves.
+#[derive(Debug, Clone, PartialEq)]
+pub enum HostCollector {
+    ToList,
+    ToSet,
+    Joining {
+        delimiter: String,
+        prefix: String,
+        suffix: String,
+    },
+    Counting,
 }
 
 /// One running service's record (fork milestone 18).
@@ -830,6 +1042,32 @@ pub enum HleObject {
         kind: HandleKind,
         target_idx: u32,
     },
+    /// An `android.graphics.Typeface` (fork milestone 19):
+    /// just the style bits — this host does not rasterise
+    /// glyphs, but `createFromAsset` and friends must return a
+    /// real object (uhabits' icon font load null-checks it).
+    Typeface { style: i32 },
+    /// An `android.view.WindowInsetsController` (fork milestone
+    /// 19): a no-op handle — system-bar visibility calls land
+    /// here and do nothing, as befits a host with no system UI.
+    WindowInsetsController,
+    /// An `android.animation` animator (fork milestone 19):
+    /// `ValueAnimator` / `ObjectAnimator` / `AnimatorSet`.
+    /// Animations never progress in this host (there is no
+    /// frame clock); the object exists so construction-time
+    /// wiring (listeners, durations, interpolators) works and
+    /// `start()` is a no-op, matching how the host treats other
+    /// time-based UI.
+    Animator { class: String },
+    /// A `java.util.concurrent.atomic.*FieldUpdater` (fork
+    /// milestone 19): the target class + field it updates,
+    /// resolved against the DEX field table at creation.
+    /// `kind` is 0 = reference, 1 = int, 2 = long.
+    FieldUpdater {
+        field_idx: Option<u32>,
+        type_desc: String,
+        kind: u8,
+    },
     /// A `java.lang.reflect.Method` handle (fork milestone 17),
     /// produced by `Class.getMethod` / `getDeclaredMethod` for
     /// the framework methods the host actually models (see
@@ -841,6 +1079,14 @@ pub enum HleObject {
         name: String,
         params: Vec<String>,
         accessible: bool,
+        /// The DEX method index when the method is implemented
+        /// in the loaded DEX (fork milestone 19); 0 for a
+        /// framework method the HLE dispatches directly.
+        method_idx: u32,
+        /// The method's return type descriptor.
+        ret: String,
+        /// DEX access flags (0 for framework entries).
+        access_flags: u32,
     },
     /// A `java.lang.reflect.Constructor` handle (fork milestone
     /// 18), produced by `Class.getConstructor` /
@@ -861,6 +1107,58 @@ pub enum HleObject {
     /// resolved at load. Exists so code can hold and pass method
     /// types; nothing in the current surface interprets it further.
     MethodType(crate::android::dex::ProtoId),
+    /// A `java.lang.reflect.Field` handle (fork milestone 19),
+    /// produced by `Class.getDeclaredFields` / `getField` from
+    /// the DEX's declared fields (`dex_fields`). `field_idx` is
+    /// the merged-DEX field index — the same key the VM's
+    /// instance-field storage uses, so reflective `get`/`set`
+    /// read and write the object's real fields.
+    ReflectField {
+        class: String,
+        field_idx: u32,
+        name: String,
+        type_desc: String,
+        access_flags: u32,
+        accessible: bool,
+    },
+    /// A materialised annotation instance (fork milestone 19):
+    /// the object `Field.getAnnotations()` hands out and app
+    /// code invokes element methods on (`@Column.name()`).
+    /// Elements stay in their resolved DEX form and are
+    /// converted to host values at call time, where the element
+    /// method's return type is known.
+    AnnotationInstance {
+        type_desc: String,
+        elements: Vec<(String, DexAnnValue)>,
+    },
+    /// A `java.util.stream.Stream` (fork milestone 19): the
+    /// source elements plus the pipeline stages recorded so
+    /// far. Terminal operations either evaluate in the host
+    /// (function-free pipelines) or are handed to the VM via
+    /// `pending_stream_terminal`.
+    Stream {
+        elems: Vec<Value>,
+        ops: Vec<StreamOp>,
+    },
+    /// A host-implemented `java.util.stream.Collector` (fork
+    /// milestone 19), from the `Collectors` factories.
+    StreamCollector(HostCollector),
+    /// A `java.util.Optional` (fork milestone 19).
+    OptionalVal(Option<Value>),
+    /// A `java.util.TimeZone` (fork milestone 19): just the
+    /// zone ID — this host models every zone as UTC-like
+    /// (offset 0, no DST), which keeps date math deterministic
+    /// in the sandbox.
+    TimeZone { id: String },
+    /// The `java.util.concurrent.atomic` scalar family (fork
+    /// milestone 19): real values behind real CAS semantics —
+    /// Kotlin's `ConstrainedOnceSequence` gates its single
+    /// iteration on `AtomicBoolean.compareAndSet`, and a stub
+    /// `false` makes the *first* use throw.
+    AtomicInt(i32),
+    AtomicLong(i64),
+    AtomicBool(bool),
+    AtomicRef(Value),
     /// An `android.app.AlertDialog` (fork milestone 12): the state
     /// an `AlertDialog$Builder` accumulated, copied at `create()`.
     /// `show()` records the dialog on the host (`current_dialog`);
@@ -1155,7 +1453,77 @@ pub enum HleObject {
     /// A `java.util.Date` (fork milestone 16): epoch
     /// milliseconds.
     Date(i64),
+    /// An `android.database.sqlite.SQLiteDatabase` handle (fork
+    /// milestone 19): the database name; the tables live in the
+    /// host's `databases` store, shared by every handle opened on
+    /// the same name, as the file would be. `open` flips to false
+    /// on `close()`; operations on a closed handle raise
+    /// `IllegalStateException`, as Android's do.
+    SqliteDatabase {
+        name: String,
+        open: bool,
+    },
+    /// An `android.database.Cursor` snapshot (fork milestone 19):
+    /// the column names and rows a query produced, materialised
+    /// at query time (a cursor does not see later writes, matching
+    /// Android's windowed snapshot closely enough for app code),
+    /// plus the current position (-1 = before first) and the
+    /// closed flag.
+    SqliteCursor {
+        columns: Vec<String>,
+        rows: Vec<Vec<crate::android::sqlite::DbValue>>,
+        pos: i32,
+        closed: bool,
+    },
+    /// An `android.content.ContentValues` (fork milestone 19):
+    /// insertion-ordered key/value pairs, the shape `insert` /
+    /// `update` consume and the `getAs*` accessors read.
+    ContentValues(Vec<(String, crate::android::sqlite::DbValue)>),
+    /// A compiled `android.database.sqlite.SQLiteStatement` (fork
+    /// milestone 19): the database name, the SQL text, and the
+    /// 1-based bindings accumulated by the `bind*` calls.
+    SqliteStatement {
+        db: String,
+        sql: String,
+        bindings: std::collections::BTreeMap<i32, crate::android::sqlite::DbValue>,
+    },
     Null,
+}
+
+/// The recorded state of one `SQLiteOpenHelper` instance (fork
+/// milestone 19), keyed in `HleHost::db_helpers` by the helper
+/// object's slot: the name and version its constructor received,
+/// and the database handle it has opened (the same handle is
+/// returned by every `getWritableDatabase` / `getReadableDatabase`
+/// call until `close()`, as in Android).
+#[derive(Debug, Clone)]
+pub struct DbHelperState {
+    pub name: Option<String>,
+    pub version: i32,
+    pub db: Option<Value>,
+}
+
+/// A lifecycle callback a `SQLiteOpenHelper` subclass is owed
+/// (fork milestone 19), queued by the HLE `getWritableDatabase`
+/// and drained by the interpreter right after the call returns —
+/// the `pending_sync_inits` pattern: HLE code cannot run DEX, but
+/// the callback must have completed before the caller's next
+/// instruction uses the database, which is exactly when the
+/// drain runs.
+#[derive(Debug, Clone)]
+pub struct DbCallback {
+    pub helper: Value,
+    pub db: Value,
+    pub kind: DbCallbackKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum DbCallbackKind {
+    Configure,
+    Create,
+    Upgrade(i32, i32),
+    Downgrade(i32, i32),
+    Open,
 }
 
 /// The state of an `AlertDialog` / its builder (fork milestone 12):
@@ -1670,11 +2038,56 @@ impl HleHost {
             HleObject::MethodHandle { .. } => {
                 Some("Ljava/lang/invoke/MethodHandle;".to_string())
             }
+            HleObject::Typeface { .. } => {
+                Some("Landroid/graphics/Typeface;".to_string())
+            }
+            HleObject::Animator { class } => Some(class.clone()),
+            HleObject::WindowInsetsController => {
+                Some("Landroid/view/WindowInsetsController;".to_string())
+            }
+            HleObject::FieldUpdater { kind, .. } => Some(
+                match kind {
+                    1 => "Ljava/util/concurrent/atomic/AtomicIntegerFieldUpdater;",
+                    2 => "Ljava/util/concurrent/atomic/AtomicLongFieldUpdater;",
+                    _ => "Ljava/util/concurrent/atomic/AtomicReferenceFieldUpdater;",
+                }
+                .to_string(),
+            ),
             HleObject::ReflectMethod { .. } => {
                 Some("Ljava/lang/reflect/Method;".to_string())
             }
             HleObject::ReflectConstructor { .. } => {
                 Some("Ljava/lang/reflect/Constructor;".to_string())
+            }
+            HleObject::ReflectField { .. } => {
+                Some("Ljava/lang/reflect/Field;".to_string())
+            }
+            HleObject::AnnotationInstance { type_desc, .. } => {
+                Some(type_desc.clone())
+            }
+            HleObject::Stream { .. } => {
+                Some("Ljava/util/stream/Stream;".to_string())
+            }
+            HleObject::StreamCollector(_) => {
+                Some("Ljava/util/stream/Collector;".to_string())
+            }
+            HleObject::OptionalVal(_) => {
+                Some("Ljava/util/Optional;".to_string())
+            }
+            HleObject::TimeZone { .. } => {
+                Some("Ljava/util/TimeZone;".to_string())
+            }
+            HleObject::AtomicInt(_) => {
+                Some("Ljava/util/concurrent/atomic/AtomicInteger;".to_string())
+            }
+            HleObject::AtomicLong(_) => {
+                Some("Ljava/util/concurrent/atomic/AtomicLong;".to_string())
+            }
+            HleObject::AtomicBool(_) => {
+                Some("Ljava/util/concurrent/atomic/AtomicBoolean;".to_string())
+            }
+            HleObject::AtomicRef(_) => {
+                Some("Ljava/util/concurrent/atomic/AtomicReference;".to_string())
             }
             HleObject::MethodType(_) => {
                 Some("Ljava/lang/invoke/MethodType;".to_string())
@@ -1756,6 +2169,18 @@ impl HleHost {
                 Some("Ljava/text/SimpleDateFormat;".to_string())
             }
             HleObject::FilePath(_) => Some("Ljava/io/File;".to_string()),
+            HleObject::SqliteDatabase { .. } => {
+                Some("Landroid/database/sqlite/SQLiteDatabase;".to_string())
+            }
+            HleObject::SqliteCursor { .. } => {
+                Some("Landroid/database/sqlite/SQLiteCursor;".to_string())
+            }
+            HleObject::ContentValues(_) => {
+                Some("Landroid/content/ContentValues;".to_string())
+            }
+            HleObject::SqliteStatement { .. } => {
+                Some("Landroid/database/sqlite/SQLiteStatement;".to_string())
+            }
             HleObject::Calendar(_) => Some("Ljava/util/Calendar;".to_string()),
             HleObject::Date(_) => Some("Ljava/util/Date;".to_string()),
             HleObject::SystemService(name) => Some(match name.as_str() {
@@ -3223,7 +3648,7 @@ impl HleHost {
     }
 
     /// Slot index of the object behind `v`, if it is a live object ref.
-    fn obj_slot(&self, v: Value) -> Option<usize> {
+    pub(crate) fn obj_slot(&self, v: Value) -> Option<usize> {
         match v {
             Value::Obj(i) if i > 0 => {
                 let slot = (i - 1) as usize;
@@ -3301,6 +3726,26 @@ impl HleHost {
                         format!("{}@{:x}", dotted_name(&info.iface), slot + 1)
                     }
                     HleObject::Class(desc) => format!("class {}", dotted_name(desc)),
+                    HleObject::TimeZone { id } => id.clone(),
+                    HleObject::FieldUpdater { .. } => {
+                        format!("FieldUpdater@{:x}", slot + 1)
+                    }
+                    HleObject::Typeface { style } => {
+                        format!("Typeface[style={style}]@{:x}", slot + 1)
+                    }
+                    HleObject::Animator { class } => {
+                        format!("{}@{:x}", dotted_name(class), slot + 1)
+                    }
+                    HleObject::WindowInsetsController => {
+                        format!("WindowInsetsController@{:x}", slot + 1)
+                    }
+                    HleObject::AtomicInt(n) => n.to_string(),
+                    HleObject::AtomicLong(n) => n.to_string(),
+                    HleObject::AtomicBool(b) => b.to_string(),
+                    HleObject::AtomicRef(v) => match v {
+                        Value::Obj(0) => "null".to_string(),
+                        other => format!("ref@{:x}", other.as_int()),
+                    },
                     HleObject::Bundle(map) => format!("Bundle[{}]", map.len()),
                     HleObject::Intent { component, .. } => match component {
                         Some(c) => format!("Intent -> {}", dotted_name(c)),
@@ -3553,6 +3998,41 @@ impl HleHost {
                         format!("SimpleDateFormat@{:x}({p})", slot + 1)
                     }
                     HleObject::FilePath(p) => format!("File({p})"),
+                    HleObject::ReflectField { name, .. } => {
+                        format!("Field[{name}]@{:x}", slot + 1)
+                    }
+                    HleObject::AnnotationInstance { type_desc, .. } => {
+                        format!("@{}@{:x}", dotted_name(type_desc), slot + 1)
+                    }
+                    HleObject::Stream { elems, ops } => {
+                        format!(
+                            "Stream[{} elems, {} ops]@{:x}",
+                            elems.len(),
+                            ops.len(),
+                            slot + 1
+                        )
+                    }
+                    HleObject::StreamCollector(_) => {
+                        format!("Collector@{:x}", slot + 1)
+                    }
+                    HleObject::OptionalVal(v) => match v {
+                        Some(inner) => {
+                            format!("Optional[{}]", self.value_of_string(*inner))
+                        }
+                        None => "Optional.empty".to_string(),
+                    },
+                    HleObject::SqliteDatabase { name, .. } => {
+                        format!("SQLiteDatabase[{name}]@{:x}", slot + 1)
+                    }
+                    HleObject::SqliteCursor { rows, pos, .. } => {
+                        format!("SQLiteCursor[{}/{}]@{:x}", pos, rows.len(), slot + 1)
+                    }
+                    HleObject::ContentValues(entries) => {
+                        format!("ContentValues[{} entries]", entries.len())
+                    }
+                    HleObject::SqliteStatement { sql, .. } => {
+                        format!("SQLiteStatement[{sql}]@{:x}", slot + 1)
+                    }
                     HleObject::Calendar(ms) => format!(
                         "{}",
                         crate::android::hle_calendar::format_date(*ms)
@@ -3871,6 +4351,52 @@ impl HleHost {
 
         // java.util.Calendar / java.util.Date (fork milestone 16).
         if let Some(v) = self.try_invoke_calendar(method, args) {
+            return Some(v);
+        }
+
+        // android.database.sqlite + ContentValues (fork
+        // milestone 19): SQLiteOpenHelper / SQLiteDatabase /
+        // Cursor / SQLiteStatement over the real SQL engine.
+        if let Some(v) = self.try_invoke_sqlite(method, args) {
+            return Some(v);
+        }
+
+        // java.lang.Runtime (fork milestone 19).
+        if let Some(v) = self.try_invoke_runtime(method, args) {
+            return Some(v);
+        }
+
+        // java.util.concurrent.TimeUnit (fork milestone 19): a
+        // framework enum whose constants no DEX <clinit> will
+        // ever create here.
+        if let Some(v) = self.try_invoke_time_unit(method, args) {
+            return Some(v);
+        }
+
+        // Annotation instances (fork milestone 19): element
+        // methods on objects `Field.getAnnotations()` produced.
+        if let Some(v) = self.try_invoke_annotation(method, args) {
+            return Some(v);
+        }
+        if let Some(v) = self.try_invoke_stream(method, args) {
+            return Some(v);
+        }
+        if let Some(v) = self.try_invoke_time_zone(method, args) {
+            return Some(v);
+        }
+        if let Some(v) = self.try_invoke_atomic(method, args) {
+            return Some(v);
+        }
+        if let Some(v) = self.try_invoke_field_updater(method, args) {
+            return Some(v);
+        }
+        if let Some(v) = self.try_invoke_typeface(method, args) {
+            return Some(v);
+        }
+        if let Some(v) = self.try_invoke_animator(method, args) {
+            return Some(v);
+        }
+        if let Some(v) = self.try_invoke_insets_controller(method, args) {
             return Some(v);
         }
 
@@ -6163,8 +6689,32 @@ impl HleHost {
                 let name = self.string_content(*args.get(1)?)?;
                 Some(self.class_for_name(&name))
             }
+            "getResourceAsStream" => {
+                let name = self.string_content(*args.get(1)?)?;
+                let path = name.trim_start_matches('/').to_string();
+                Some(self.open_classpath_resource(&path))
+            }
             "getParent" => Some(Value::Obj(0)),
             _ => None,
+        }
+    }
+
+    /// Open a classpath resource (fork milestone 19) as a real
+    /// `InputStream` over the APK entry's bytes, or null when
+    /// the archive has no such entry — the `getResourceAsStream`
+    /// contract. `path` is the entry path with no leading slash.
+    pub fn open_classpath_resource(&mut self, path: &str) -> Value {
+        match self.classpath_resources.get(path).cloned() {
+            Some(data) => {
+                self.objects.push(HleObject::InputStream {
+                    class: "Ljava/io/ByteArrayInputStream;".to_string(),
+                    data,
+                    pos: 0,
+                    mark: None,
+                });
+                Value::Obj(self.objects.len() as u32)
+            }
+            None => Value::Obj(0),
         }
     }
 
@@ -6259,11 +6809,32 @@ impl HleHost {
         }
         let res_id = args.get(1)?.as_int();
         let root = args.get(2).copied().unwrap_or(Value::Obj(0));
-        let attach = args.get(3).map(|v| v.as_int() != 0).unwrap_or(false);
+        // The two-argument form attaches when a root is given
+        // (that is its documented contract); only the
+        // three-argument form carries an explicit flag.
+        let attach = if method.proto.parameters.len() >= 3 {
+            args.get(3).map(|v| v.as_int() != 0).unwrap_or(false)
+        } else {
+            !Self::is_null_ref(root)
+        };
         let view = self
             .inflate_layout(res_id as u32)
             .unwrap_or_else(|| self.alloc_view("Landroid/widget/FrameLayout;"));
         if attach && !Self::is_null_ref(root) {
+            // Attach for real (fork milestone 19): the inflated
+            // root becomes a child of the given parent, and the
+            // parent is the result — the two-argument
+            // `inflate(res, parent)` form AppCompat's
+            // `setContentView` uses. This previously returned
+            // the parent without attaching, orphaning the whole
+            // inflated tree (uhabits' intro layout inflated
+            // fine, then `findViewById(R.id.indicator_container)`
+            // on the activity rightly found nothing).
+            if let Some(pslot) = self.obj_slot(root) {
+                if let HleObject::View { children, .. } = &mut self.objects[pslot] {
+                    children.push(view);
+                }
+            }
             return Some(root);
         }
         Some(view)
@@ -6300,6 +6871,30 @@ impl HleHost {
     /// (`toString()` is NOT final and is deliberately left to
     /// DEX dispatch / the stub.)
     fn try_invoke_enum(&mut self, method: &MethodId, args: &[Value]) -> Option<Value> {
+        // `Enum.valueOf(Class, String)` (fork milestone 19):
+        // the static every DEX enum's generated `valueOf`
+        // delegates to. The constants are the class's instances
+        // with `enum_info` entries (captured at `Enum.<init>`),
+        // in ordinal order; an unknown name raises
+        // IllegalArgumentException, as ART does — uhabits'
+        // preference readers catch exactly that to fall back to
+        // a default order.
+        if method.name == "valueOf" && method.proto.parameters.len() == 2 {
+            let class = self.class_descriptor(*args.first()?)?;
+            let wanted = self.string_content(*args.get(1)?)?;
+            for v in self.enum_universe(&class) {
+                if let Some((n, _)) = self.enum_info.get(&self.obj_key(v)?) {
+                    if *n == wanted {
+                        return Some(v);
+                    }
+                }
+            }
+            self.raise_exception(
+                "Ljava/lang/IllegalArgumentException;",
+                format!("No enum constant {}.{}", dotted_name(&class), wanted),
+            );
+            return Some(Value::Obj(0));
+        }
         match method.name.as_str() {
             "<init>" => {
                 let recv = *args.first()?;
@@ -8353,6 +8948,15 @@ impl HleHost {
                 Some(Value::Int(0))
             }
             "getDecorView" => Some(self.window_decor(slot)),
+            // `Window.getInsetsController` (fork milestone 19):
+            // a no-op controller object — AndroidX's
+            // WindowInsetsControllerCompat calls straight into
+            // it during activity setup (AppIntro's
+            // `showStatusBar`), and the null was fatal there.
+            "getInsetsController" => {
+                self.objects.push(HleObject::WindowInsetsController);
+                Some(Value::Obj(self.objects.len() as u32))
+            }
             // `Window.findViewById` (fork milestone 17): searches
             // the decor tree, like the activity form but rooted
             // at the window — AppCompat's createSubDecor looks
@@ -8591,6 +9195,14 @@ impl HleHost {
     fn try_invoke_handler(&mut self, method: &MethodId, args: &[Value]) -> Option<Value> {
         if method.class != "Landroid/os/Handler;" {
             return None;
+        }
+        // The static factories (fork milestone 19): the first
+        // argument is the looper (these are statics — no
+        // receiver precedes it).
+        if method.name == "createAsync" || method.name == "create" {
+            let looper = *args.first()?;
+            self.objects.push(HleObject::Handler { looper });
+            return Some(Value::Obj(self.objects.len() as u32));
         }
         let recv = *args.first()?;
         if method.name == "<init>" {
@@ -9150,6 +9762,289 @@ impl HleHost {
     /// lengths/timestamps zero, matching an empty folder; byte
     /// streams over file contents are the documented wall
     /// behind this model.
+    /// `java.lang.Runtime` (fork milestone 19): the singleton and
+    /// the queries startup code actually makes — coroutines and
+    /// WorkManager ask `availableProcessors()` while initializing,
+    /// and a null `getRuntime()` used to NPE whole applications.
+    /// Memory figures are plausible constants; `exit`/`halt` are
+    /// deliberately no-ops (a guest asking to die must not kill
+    /// the host page), and `exec` raises IOException like a device
+    /// that cannot spawn the process.
+    fn try_invoke_runtime(&mut self, method: &MethodId, args: &[Value]) -> Option<Value> {
+        if method.class != "Ljava/lang/Runtime;" {
+            return None;
+        }
+        let name = method.name.as_str();
+        Some(match name {
+            "getRuntime" => {
+                if self.runtime_instance.is_none() {
+                    let v = self.alloc_instance("Ljava/lang/Runtime;".to_string());
+                    self.runtime_instance = Some(v);
+                }
+                self.runtime_instance.unwrap()
+            }
+            "<init>" => Value::Int(0),
+            "availableProcessors" => Value::Int(4),
+            "maxMemory" => Value::Wide(256 * 1024 * 1024),
+            "totalMemory" => Value::Wide(64 * 1024 * 1024),
+            "freeMemory" => Value::Wide(32 * 1024 * 1024),
+            "gc" | "runFinalization" | "traceInstructions" | "traceMethodCalls" => {
+                Value::Int(0)
+            }
+            "exit" | "halt" => Value::Int(0),
+            "addShutdownHook" => Value::Int(0),
+            "removeShutdownHook" => Value::Int(1),
+            "exec" => {
+                self.raise_exception(
+                    "Ljava/io/IOException;",
+                    "Cannot run program in the NekoDroid sandbox".to_string(),
+                );
+                Value::Obj(0)
+            }
+            _ => return None,
+        })
+    }
+
+    /// `java.util.concurrent.TimeUnit` (fork milestone 19): the
+    /// seven constants as host-created enum instances (registered
+    /// in `enum_info`, so `name()`/`ordinal()`/`compareTo` work
+    /// through the generic Enum path), `valueOf`/`values`, and
+    /// the conversion family with the JDK's saturating
+    /// arithmetic. Coroutines, WorkManager and OkHttp all reach
+    /// for TimeUnit during startup; the generic stub answered
+    /// null and NPE'd whole applications.
+    fn try_invoke_time_unit(&mut self, method: &MethodId, args: &[Value]) -> Option<Value> {
+        const CLASS: &str = "Ljava/util/concurrent/TimeUnit;";
+        const NAMES: [&str; 7] = [
+            "NANOSECONDS",
+            "MICROSECONDS",
+            "MILLISECONDS",
+            "SECONDS",
+            "MINUTES",
+            "HOURS",
+            "DAYS",
+        ];
+        /// Nanoseconds per unit, indexed by ordinal.
+        const NANOS: [i64; 7] = [
+            1,
+            1_000,
+            1_000_000,
+            1_000_000_000,
+            60_000_000_000,
+            3_600_000_000_000,
+            86_400_000_000_000,
+        ];
+        fn convert(value: i64, from: usize, to: usize) -> i64 {
+            let f = NANOS[from];
+            let t = NANOS[to];
+            if f >= t {
+                value.saturating_mul(f / t)
+            } else {
+                value / (t / f)
+            }
+        }
+        if method.class != CLASS {
+            return None;
+        }
+        let name = method.name.as_str();
+        match name {
+            "valueOf" => {
+                let wanted = self.string_content(*args.first()?)?;
+                let ord = NAMES.iter().position(|n| *n == wanted)?;
+                Some(self.time_unit_constant(ord))
+            }
+            "values" => {
+                let all: Vec<Value> = (0..7).map(|o| self.time_unit_constant(o)).collect();
+                Some(self.alloc_array_elems_typed(all, Some(CLASS.to_string())))
+            }
+            "toNanos" | "toMicros" | "toMillis" | "toSeconds" | "toMinutes" | "toHours"
+            | "toDays" => {
+                let recv = *args.first()?;
+                let (_, ord) = self.enum_info.get(&self.obj_key(recv)?)?.clone();
+                let v = wide_pair(args, 1);
+                let target = match name {
+                    "toNanos" => 0,
+                    "toMicros" => 1,
+                    "toMillis" => 2,
+                    "toSeconds" => 3,
+                    "toMinutes" => 4,
+                    "toHours" => 5,
+                    _ => 6,
+                };
+                Some(Value::Wide(convert(v, ord as usize, target)))
+            }
+            "convert" => {
+                let recv = *args.first()?;
+                let (_, dest) = self.enum_info.get(&self.obj_key(recv)?)?.clone();
+                let v = wide_pair(args, 1);
+                let src_obj = *args.get(3)?;
+                let (_, src) = self.enum_info.get(&self.obj_key(src_obj)?)?.clone();
+                Some(Value::Wide(convert(v, src as usize, dest as usize)))
+            }
+            "sleep" | "timedWait" | "timedJoin" => Some(Value::Int(0)),
+            _ => None,
+        }
+    }
+
+    /// Get-or-create the `TimeUnit` constant with the given
+    /// ordinal (fork milestone 19), registered in `enum_info`
+    /// like a DEX-created enum constant.
+    fn time_unit_constant(&mut self, ordinal: usize) -> Value {
+        const CLASS: &str = "Ljava/util/concurrent/TimeUnit;";
+        const NAMES: [&str; 7] = [
+            "NANOSECONDS",
+            "MICROSECONDS",
+            "MILLISECONDS",
+            "SECONDS",
+            "MINUTES",
+            "HOURS",
+            "DAYS",
+        ];
+        for (i, obj) in self.objects.iter().enumerate() {
+            if let HleObject::Instance { class, .. } = obj {
+                if class == CLASS {
+                    let v = Value::Obj((i + 1) as u32);
+                    if let Some((_, o)) = self.enum_info.get(&((i + 1) as u32)) {
+                        if *o == ordinal as i32 {
+                            return v;
+                        }
+                    }
+                }
+            }
+        }
+        let v = self.alloc_instance(CLASS.to_string());
+        if let Some(key) = self.obj_key(v) {
+            self.enum_info
+                .insert(key, (NAMES[ordinal].to_string(), ordinal as i32));
+        }
+        v
+    }
+
+    /// Annotation instances (fork milestone 19): the objects
+    /// behind `Field.getAnnotations()`. Element methods answer
+    /// from the stored element values, converted to the called
+    /// method's return type, falling back to the annotation
+    /// type's declared defaults (`AnnotationDefault` metadata,
+    /// parsed by the DEX layer); `annotationType` and the
+    /// `Object` basics behave as the JDK specifies.
+    fn try_invoke_annotation(&mut self, method: &MethodId, args: &[Value]) -> Option<Value> {
+        let recv = *args.first()?;
+        let slot = self.obj_slot(recv)?;
+        let (type_desc, elements) = match &self.objects[slot] {
+            HleObject::AnnotationInstance {
+                type_desc,
+                elements,
+            } => (type_desc.clone(), elements.clone()),
+            _ => return None,
+        };
+        match method.name.as_str() {
+            "annotationType" => Some(self.alloc_class(type_desc)),
+            "toString" => {
+                let parts: Vec<String> = elements
+                    .iter()
+                    .map(|(n, _)| format!("{n}=…"))
+                    .collect();
+                Some(self.alloc_string(format!(
+                    "@{}({})",
+                    dotted_name(&type_desc),
+                    parts.join(", ")
+                )))
+            }
+            "hashCode" => Some(Value::Int(slot as i32 + 1)),
+            "equals" => {
+                let other = *args.get(1)?;
+                Some(Value::Int((recv == other) as i32))
+            }
+            name => {
+                // The element the use site set wins; otherwise
+                // the annotation type's declared default applies
+                // (the `AnnotationDefault` metadata).
+                let v = elements
+                    .iter()
+                    .find(|(n, _)| n == name)
+                    .map(|(_, v)| v.clone())
+                    .or_else(|| {
+                        self.annotation_defaults
+                            .get(&type_desc)
+                            .and_then(|defs| {
+                                defs.iter().find(|(n, _)| n == name)
+                            })
+                            .map(|(_, v)| v.clone())
+                    })?;
+                Some(self.ann_value_to_host(&v, &method.proto.return_type))
+            }
+        }
+    }
+
+    /// Convert a resolved annotation element value to the host
+    /// value an element method with return type `ret` returns.
+    fn ann_value_to_host(&mut self, v: &DexAnnValue, ret: &str) -> Value {
+        match v {
+            DexAnnValue::Str(s) => self.alloc_string(s.clone()),
+            DexAnnValue::Int(i) => match ret {
+                "J" => Value::Wide(*i),
+                _ => Value::Int(*i as i32),
+            },
+            DexAnnValue::Bool(b) => Value::Int(*b as i32),
+            DexAnnValue::Double(d) => Value::Wide(d.to_bits() as i64),
+            DexAnnValue::Float(f) => Value::Int(f.to_bits() as i32),
+            DexAnnValue::Class(desc) => self.alloc_class(desc.clone()),
+            DexAnnValue::Enum(class, name) => self.ann_enum_constant(class, name),
+            DexAnnValue::Array(vals) => {
+                let component = ret.strip_prefix('[').unwrap_or("Ljava/lang/Object;");
+                let elems: Vec<Value> = vals
+                    .iter()
+                    .map(|x| self.ann_value_to_host(x, component))
+                    .collect();
+                self.alloc_array_elems_typed(elems, Some(component.to_string()))
+            }
+            DexAnnValue::Annotation(a) => {
+                self.objects.push(HleObject::AnnotationInstance {
+                    type_desc: a.type_desc.clone(),
+                    elements: a.elements.clone(),
+                });
+                Value::Obj(self.objects.len() as u32)
+            }
+            DexAnnValue::Null => Value::Obj(0),
+        }
+    }
+
+    /// The enum constant an annotation element names (fork
+    /// milestone 19): the same host-created-constant pattern as
+    /// `TimeUnit` — an instance of the enum class registered in
+    /// `enum_info` with the constant's name and its ordinal
+    /// among the class's own-type static fields.
+    fn ann_enum_constant(&mut self, class: &str, name: &str) -> Value {
+        for (i, obj) in self.objects.iter().enumerate() {
+            if let HleObject::Instance { class: c, .. } = obj {
+                if c == class {
+                    let v = Value::Obj((i + 1) as u32);
+                    if let Some((n, _)) = self.enum_info.get(&((i + 1) as u32)) {
+                        if n == name {
+                            return v;
+                        }
+                    }
+                }
+            }
+        }
+        let ordinal = self
+            .dex_fields
+            .get(class)
+            .map(|fields| {
+                fields
+                    .iter()
+                    .filter(|f| f.is_static && f.type_desc == class)
+                    .position(|f| f.name == name)
+                    .unwrap_or(0) as i32
+            })
+            .unwrap_or(0);
+        let v = self.alloc_instance(class.to_string());
+        if let Some(key) = self.obj_key(v) {
+            self.enum_info.insert(key, (name.to_string(), ordinal));
+        }
+        v
+    }
+
     fn try_invoke_file(&mut self, method: &MethodId, args: &[Value]) -> Option<Value> {
         if method.class != "Ljava/io/File;" {
             return None;
@@ -10322,6 +11217,30 @@ impl HleHost {
             // The app class loader (fork milestone 16): a real
             // handle whose loadClass resolves like forName.
             "getClassLoader" => Some(self.app_class_loader()),
+            // Classpath resources (fork milestone 19): a leading
+            // '/' makes the name absolute; otherwise it resolves
+            // against the class's own package, per the Javadoc.
+            // uhabits' MigrationHelper reads its migration SQL
+            // exactly this way (`/migrations/09.sql`).
+            "getResourceAsStream" => {
+                let raw = self.string_content(*args.get(1)?)?;
+                let path = if let Some(abs) = raw.strip_prefix('/') {
+                    abs.to_string()
+                } else {
+                    let pkg = desc
+                        .trim_start_matches('L')
+                        .trim_end_matches(';')
+                        .rsplit_once('/')
+                        .map(|(p, _)| p.to_string())
+                        .unwrap_or_default();
+                    if pkg.is_empty() {
+                        raw.clone()
+                    } else {
+                        format!("{pkg}/{raw}")
+                    }
+                };
+                Some(self.open_classpath_resource(&path))
+            }
             "getSimpleName" => {
                 let dotted = dotted_name(&desc);
                 let simple = dotted
@@ -10374,20 +11293,87 @@ impl HleHost {
                 Some(Value::Int(!self.enum_universe(&target).is_empty() as i32))
             }
             "getMethod" | "getDeclaredMethod" => {
+                let declared_only = method.name == "getDeclaredMethod";
                 let name = self.string_content(*args.get(1)?)?;
                 let params = self.class_array_descriptors(*args.get(2)?);
+                // DEX-implemented methods first (fork milestone
+                // 19): the loaded DEX's own table, walking the
+                // superclass chain for the non-declared form.
+                let mut cur = Some(desc.clone());
+                while let Some(c) = cur {
+                    if let Some(infos) = self.dex_methods.get(&c).cloned() {
+                        if let Some(info) = infos.iter().find(|m| {
+                            m.name == name
+                                && m.params == params
+                                && (declared_only || m.access_flags & 0x1 != 0)
+                        }) {
+                            self.objects.push(HleObject::ReflectMethod {
+                                class: c.clone(),
+                                name: info.name.clone(),
+                                params: info.params.clone(),
+                                accessible: false,
+                                method_idx: info.method_idx,
+                                ret: info.ret.clone(),
+                                access_flags: info.access_flags,
+                            });
+                            return Some(Value::Obj(self.objects.len() as u32));
+                        }
+                    }
+                    if declared_only {
+                        break;
+                    }
+                    cur = self.dex_parents.get(&c).cloned();
+                }
                 match framework_reflect_method(&desc, &name, &params) {
-                    Some((declaring, params)) => {
+                    Some((declaring, params, ret)) => {
                         self.objects.push(HleObject::ReflectMethod {
                             class: declaring.to_string(),
                             name,
                             params,
                             accessible: false,
+                            method_idx: 0,
+                            ret: ret.to_string(),
+                            access_flags: 0x1,
                         });
                         Some(Value::Obj(self.objects.len() as u32))
                     }
                     None => Some(Value::Obj(0)),
                 }
+            }
+            "getMethods" | "getDeclaredMethods" => {
+                let declared_only = method.name == "getDeclaredMethods";
+                let mut elems = Vec::new();
+                let mut cur = Some(desc.clone());
+                while let Some(c) = cur {
+                    if let Some(infos) = self.dex_methods.get(&c).cloned() {
+                        for info in &infos {
+                            if info.name == "<init>" || info.name == "<clinit>" {
+                                continue;
+                            }
+                            if !declared_only && info.access_flags & 0x1 == 0 {
+                                continue;
+                            }
+                            self.objects.push(HleObject::ReflectMethod {
+                                class: c.clone(),
+                                name: info.name.clone(),
+                                params: info.params.clone(),
+                                accessible: false,
+                                method_idx: info.method_idx,
+                                ret: info.ret.clone(),
+                                access_flags: info.access_flags,
+                            });
+                            elems.push(Value::Obj(self.objects.len() as u32));
+                        }
+                    }
+                    if declared_only {
+                        break;
+                    }
+                    cur = self.dex_parents.get(&c).cloned();
+                }
+                Some(self.alloc_array_elems_typed(
+                    elems,
+                    Some("Ljava/lang/reflect/Method;".to_string()),
+                ))
             }
             // Constructor reflection over DEX classes (fork
             // milestone 18): resolved against the constructors
@@ -10462,6 +11448,124 @@ impl HleHost {
             "isMemberClass" => Some(Value::Int(
                 (desc.contains('$') && !is_anonymous_class(&desc)) as i32,
             )),
+            // Field reflection over DEX classes (fork milestone
+            // 19): `getDeclaredFields` returns every field the
+            // class declares (from `dex_fields`, filled by
+            // `Vm::new`); `getFields` walks the superclass chain
+            // keeping public fields, subclass first, shadowed
+            // names dropped. Classes the DEX does not define
+            // answer empty arrays (framework fields are not
+            // tabulated). `getField`/`getDeclaredField` raise a
+            // catchable `NoSuchFieldException` on a miss, as ART
+            // does.
+            "getDeclaredFields" => {
+                let infos = self
+                    .dex_fields
+                    .get(&desc)
+                    .cloned()
+                    .unwrap_or_default();
+                let mut elems = Vec::with_capacity(infos.len());
+                for info in &infos {
+                    elems.push(self.reflect_field(&desc, info));
+                }
+                Some(self.alloc_array_elems_typed(
+                    elems,
+                    Some("Ljava/lang/reflect/Field;".to_string()),
+                ))
+            }
+            "getFields" => {
+                let mut elems = Vec::new();
+                let mut seen: std::collections::HashSet<String> =
+                    std::collections::HashSet::new();
+                let mut cur = Some(desc.clone());
+                while let Some(c) = cur {
+                    if let Some(infos) = self.dex_fields.get(&c).cloned() {
+                        for info in &infos {
+                            if info.access_flags & 0x1 != 0
+                                && seen.insert(info.name.clone())
+                            {
+                                elems.push(self.reflect_field(&c, info));
+                            }
+                        }
+                    }
+                    cur = self.dex_parents.get(&c).cloned();
+                }
+                Some(self.alloc_array_elems_typed(
+                    elems,
+                    Some("Ljava/lang/reflect/Field;".to_string()),
+                ))
+            }
+            "getDeclaredField" | "getField" => {
+                let declared_only = method.name == "getDeclaredField";
+                let wanted = self.string_content(*args.get(1)?)?;
+                let mut found: Option<Value> = None;
+                let mut cur = Some(desc.clone());
+                while let Some(c) = cur {
+                    if let Some(infos) = self.dex_fields.get(&c).cloned() {
+                        if let Some(info) = infos.iter().find(|f| {
+                            f.name == wanted && (declared_only || f.access_flags & 0x1 != 0)
+                        }) {
+                            found = Some(self.reflect_field(&c, info));
+                            break;
+                        }
+                    }
+                    if declared_only {
+                        break;
+                    }
+                    cur = self.dex_parents.get(&c).cloned();
+                }
+                match found {
+                    Some(v) => Some(v),
+                    None => {
+                        self.raise_exception(
+                            "Ljava/lang/NoSuchFieldException;",
+                            format!("{}: {}", dotted_name(&desc), wanted),
+                        );
+                        Some(Value::Obj(0))
+                    }
+                }
+            }
+            // Class-level annotations (fork milestone 19):
+            // `@Table` and friends on the class itself, behind
+            // `Repository.getTableName` and similar reflective
+            // readers.
+            "getAnnotations" | "getDeclaredAnnotations" => {
+                let anns = self
+                    .class_annotations
+                    .get(&desc)
+                    .cloned()
+                    .unwrap_or_default();
+                let mut elems = Vec::new();
+                for ann in &anns {
+                    elems.push(self.reflect_annotation(ann));
+                }
+                Some(self.alloc_array_elems_typed(
+                    elems,
+                    Some("Ljava/lang/annotation/Annotation;".to_string()),
+                ))
+            }
+            "getAnnotation" | "getDeclaredAnnotation" => {
+                let want = self.class_descriptor(*args.get(1)?)?;
+                let found = self
+                    .class_annotations
+                    .get(&desc)
+                    .and_then(|anns| {
+                        anns.iter().find(|a| a.type_desc == want).cloned()
+                    });
+                match found {
+                    Some(ann) => Some(self.reflect_annotation(&ann)),
+                    None => Some(Value::Obj(0)),
+                }
+            }
+            "isAnnotationPresent" => {
+                let want = self.class_descriptor(*args.get(1)?)?;
+                let present = self
+                    .class_annotations
+                    .get(&desc)
+                    .map(|anns| anns.iter().any(|a| a.type_desc == want))
+                    .unwrap_or(false);
+                Some(Value::Int(present as i32))
+            }
             // `Class.getModifiers()` (fork milestone 18): the
             // DEX-recorded flags (InnerClasses annotation first,
             // class def second — see `HleHost::dex_modifiers`).
@@ -10535,6 +11639,1217 @@ impl HleHost {
     /// in the table are internal-state-only on a real device
     /// (the decor fits-system-windows flag), so a no-op invoke
     /// is the honest observable behaviour here.
+    // ---------- java.util.stream / Optional (fork milestone 19) ----------
+
+    fn alloc_stream(&mut self, elems: Vec<Value>, ops: Vec<StreamOp>) -> Value {
+        self.objects.push(HleObject::Stream { elems, ops });
+        Value::Obj(self.objects.len() as u32)
+    }
+
+    pub(crate) fn alloc_optional(&mut self, v: Option<Value>) -> Value {
+        self.objects.push(HleObject::OptionalVal(v));
+        Value::Obj(self.objects.len() as u32)
+    }
+
+    pub(crate) fn stream_parts(&self, v: Value) -> Option<(Vec<Value>, Vec<StreamOp>)> {
+        match &self.objects[self.obj_slot(v)?] {
+            HleObject::Stream { elems, ops } => Some((elems.clone(), ops.clone())),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn is_host_collector(&self, v: Value) -> Option<HostCollector> {
+        match &self.objects[self.obj_slot(v)?] {
+            HleObject::StreamCollector(c) => Some(c.clone()),
+            _ => None,
+        }
+    }
+
+    /// Whether a pipeline contains a stage only the VM can
+    /// apply (a DEX function object).
+    fn stream_ops_need_vm(ops: &[StreamOp]) -> bool {
+        ops.iter().any(|op| {
+            matches!(
+                op,
+                StreamOp::Map(_)
+                    | StreamOp::Filter(_)
+                    | StreamOp::FlatMap(_)
+                    | StreamOp::Peek(_)
+                    | StreamOp::Sorted(Some(_))
+            )
+        })
+    }
+
+    /// Apply the host-evaluable stages of a pipeline. Returns
+    /// `None` when a stage needs the VM (a function object).
+    pub(crate) fn apply_host_stream_ops(
+        &self,
+        elems: Vec<Value>,
+        ops: &[StreamOp],
+    ) -> Option<Vec<Value>> {
+        let mut out = elems;
+        for op in ops {
+            match op {
+                StreamOp::Distinct => {
+                    let mut seen: Vec<Value> = Vec::new();
+                    out.retain(|v| {
+                        if seen.iter().any(|s| self.values_equal(*s, *v)) {
+                            false
+                        } else {
+                            seen.push(*v);
+                            true
+                        }
+                    });
+                }
+                StreamOp::Sorted(None) => {
+                    out.sort_by(|a, b| self.natural_cmp(*a, *b));
+                }
+                StreamOp::Skip(n) => {
+                    let n = (*n).max(0) as usize;
+                    out = out.into_iter().skip(n).collect();
+                }
+                StreamOp::Limit(n) => {
+                    let n = (*n).max(0) as usize;
+                    out.truncate(n);
+                }
+                _ => return None,
+            }
+        }
+        Some(out)
+    }
+
+    /// Finish a host `Collector` over materialised elements.
+    pub(crate) fn finish_host_collect(
+        &mut self,
+        collector: &HostCollector,
+        elems: Vec<Value>,
+    ) -> Option<Value> {
+        match collector {
+            HostCollector::ToList => Some(self.alloc_list_snapshot(elems)),
+            HostCollector::ToSet => {
+                let mut uniq: Vec<Value> = Vec::new();
+                for e in elems {
+                    if !uniq.iter().any(|u| self.values_equal(*u, e)) {
+                        uniq.push(e);
+                    }
+                }
+                self.objects.push(HleObject::LinkedHashSet(uniq));
+                Some(Value::Obj(self.objects.len() as u32))
+            }
+            HostCollector::Joining {
+                delimiter,
+                prefix,
+                suffix,
+            } => {
+                let parts: Vec<String> = elems
+                    .iter()
+                    .map(|v| match v {
+                        Value::Obj(0) => "null".to_string(),
+                        _ => self.value_of_string(*v),
+                    })
+                    .collect();
+                Some(self.alloc_string(format!(
+                    "{}{}{}",
+                    prefix,
+                    parts.join(delimiter),
+                    suffix
+                )))
+            }
+            HostCollector::Counting => Some(Value::Wide(elems.len() as i64)),
+        }
+    }
+
+    /// `java.util.TimeZone` (fork milestone 19): every zone is
+    /// modelled as UTC-like (raw offset 0, no daylight saving),
+    /// so `getDefault()` never returns the null that Kotlin's
+    /// null-checks reject. Zone IDs are carried verbatim.
+    fn try_invoke_time_zone(
+        &mut self,
+        method: &MethodId,
+        args: &[Value],
+    ) -> Option<Value> {
+        let name = method.name.as_str();
+        if method.class == "Ljava/util/TimeZone;" {
+            match name {
+                "getDefault" => {
+                    self.objects.push(HleObject::TimeZone {
+                        id: "UTC".to_string(),
+                    });
+                    return Some(Value::Obj(self.objects.len() as u32));
+                }
+                "getTimeZone" => {
+                    let id = self
+                        .string_content(*args.first()?)
+                        .unwrap_or_else(|| "UTC".to_string());
+                    self.objects.push(HleObject::TimeZone { id });
+                    return Some(Value::Obj(self.objects.len() as u32));
+                }
+                "getAvailableIDs" => {
+                    let utc = self.alloc_string("UTC".to_string());
+                    return Some(self.alloc_array_elems_typed(
+                        vec![utc],
+                        Some("Ljava/lang/String;".to_string()),
+                    ));
+                }
+                "setDefault" => return Some(Value::Int(0)),
+                _ => {}
+            }
+        }
+        let recv = *args.first()?;
+        let slot = self.obj_slot(recv)?;
+        let HleObject::TimeZone { id } = &self.objects[slot] else {
+            return None;
+        };
+        let id = id.clone();
+        match name {
+            "getID" => Some(self.alloc_string(id)),
+            "getRawOffset" => Some(Value::Int(0)),
+            "getOffset" => Some(Value::Int(0)),
+            "useDaylightTime" | "observesDaylightTime" | "inDaylightTime" => {
+                Some(Value::Int(0))
+            }
+            "getDSTSavings" => Some(Value::Int(0)),
+            "getDisplayName" => Some(self.alloc_string(id)),
+            "setID" => {
+                let new_id = self
+                    .string_content(*args.get(1)?)
+                    .unwrap_or_else(|| "UTC".to_string());
+                if let HleObject::TimeZone { id } = &mut self.objects[slot] {
+                    *id = new_id;
+                }
+                Some(Value::Int(0))
+            }
+            "clone" => {
+                self.objects.push(HleObject::TimeZone { id });
+                Some(Value::Obj(self.objects.len() as u32))
+            }
+            _ => None,
+        }
+    }
+
+    /// The `java.util.concurrent.atomic` scalar family (fork
+    /// milestone 19): constructors morph the freshly allocated
+    /// instance into the atomic variant, and the operations run
+    /// with real single-threaded CAS semantics (this VM is
+    /// single-threaded, so CAS is exact). The function-taking
+    /// operations (`getAndUpdate`, `accumulateAndGet`, …) are
+    /// not modelled and fall through.
+    fn try_invoke_atomic(
+        &mut self,
+        method: &MethodId,
+        args: &[Value],
+    ) -> Option<Value> {
+        let kind = match method.class.as_str() {
+            "Ljava/util/concurrent/atomic/AtomicInteger;" => 0,
+            "Ljava/util/concurrent/atomic/AtomicLong;" => 1,
+            "Ljava/util/concurrent/atomic/AtomicBoolean;" => 2,
+            "Ljava/util/concurrent/atomic/AtomicReference;" => 3,
+            _ => return None,
+        };
+        let recv = *args.first()?;
+        let slot = self.obj_slot(recv)?;
+        let name = method.name.as_str();
+        if name == "<init>" {
+            let initial = match kind {
+                0 => HleObject::AtomicInt(
+                    args.get(1).map(|v| v.as_int()).unwrap_or(0),
+                ),
+                1 => HleObject::AtomicLong(wide_pair(args, 1)),
+                2 => HleObject::AtomicBool(
+                    args.get(1).map(|v| v.as_int()).unwrap_or(0) != 0,
+                ),
+                _ => HleObject::AtomicRef(
+                    args.get(1).copied().unwrap_or(Value::Obj(0)),
+                ),
+            };
+            self.objects[slot] = initial;
+            return Some(Value::Int(0));
+        }
+        // An atomic whose <init> was stubbed (or a subclass
+        // instance) still behaves as its default value.
+        let morph = match (&self.objects[slot], kind) {
+            (HleObject::AtomicInt(_), 0)
+            | (HleObject::AtomicLong(_), 1)
+            | (HleObject::AtomicBool(_), 2)
+            | (HleObject::AtomicRef(_), 3) => None,
+            _ => Some(match kind {
+                0 => HleObject::AtomicInt(0),
+                1 => HleObject::AtomicLong(0),
+                2 => HleObject::AtomicBool(false),
+                _ => HleObject::AtomicRef(Value::Obj(0)),
+            }),
+        };
+        if let Some(m) = morph {
+            self.objects[slot] = m;
+        }
+        if name == "toString" {
+            let text = match &self.objects[slot] {
+                HleObject::AtomicInt(n) => n.to_string(),
+                HleObject::AtomicLong(n) => n.to_string(),
+                HleObject::AtomicBool(b) => b.to_string(),
+                HleObject::AtomicRef(v) => self.value_of_string(*v),
+                _ => return None,
+            };
+            return Some(self.alloc_string(text));
+        }
+        match &mut self.objects[slot] {
+            HleObject::AtomicInt(cur) => {
+                let expect = args.get(1).map(|v| v.as_int()).unwrap_or(0);
+                let update = args.get(2).map(|v| v.as_int()).unwrap_or(0);
+                match name {
+                    "get" | "intValue" => Some(Value::Int(*cur)),
+                    "longValue" => Some(Value::Wide(*cur as i64)),
+                    "set" | "lazySet" => {
+                        *cur = expect;
+                        Some(Value::Int(0))
+                    }
+                    "getAndSet" => {
+                        let old = *cur;
+                        *cur = expect;
+                        Some(Value::Int(old))
+                    }
+                    "compareAndSet" | "weakCompareAndSet"
+                    | "compareAndSetPlain" | "weakCompareAndSetPlain" => {
+                        if *cur == expect {
+                            *cur = update;
+                            Some(Value::Int(1))
+                        } else {
+                            Some(Value::Int(0))
+                        }
+                    }
+                    "getAndIncrement" => {
+                        let old = *cur;
+                        *cur = old.wrapping_add(1);
+                        Some(Value::Int(old))
+                    }
+                    "getAndDecrement" => {
+                        let old = *cur;
+                        *cur = old.wrapping_sub(1);
+                        Some(Value::Int(old))
+                    }
+                    "incrementAndGet" => {
+                        *cur = cur.wrapping_add(1);
+                        Some(Value::Int(*cur))
+                    }
+                    "decrementAndGet" => {
+                        *cur = cur.wrapping_sub(1);
+                        Some(Value::Int(*cur))
+                    }
+                    "getAndAdd" => {
+                        let old = *cur;
+                        *cur = old.wrapping_add(expect);
+                        Some(Value::Int(old))
+                    }
+                    "addAndGet" => {
+                        *cur = cur.wrapping_add(expect);
+                        Some(Value::Int(*cur))
+                    }
+                    _ => None,
+                }
+            }
+            HleObject::AtomicLong(cur) => {
+                let expect = wide_pair(args, 1);
+                let update = wide_pair(args, 3);
+                match name {
+                    "get" | "longValue" => Some(Value::Wide(*cur)),
+                    "intValue" => Some(Value::Int(*cur as i32)),
+                    "set" | "lazySet" => {
+                        *cur = expect;
+                        Some(Value::Int(0))
+                    }
+                    "getAndSet" => {
+                        let old = *cur;
+                        *cur = expect;
+                        Some(Value::Wide(old))
+                    }
+                    "compareAndSet" | "weakCompareAndSet"
+                    | "compareAndSetPlain" | "weakCompareAndSetPlain" => {
+                        if *cur == expect {
+                            *cur = update;
+                            Some(Value::Int(1))
+                        } else {
+                            Some(Value::Int(0))
+                        }
+                    }
+                    "getAndIncrement" => {
+                        let old = *cur;
+                        *cur = old.wrapping_add(1);
+                        Some(Value::Wide(old))
+                    }
+                    "getAndDecrement" => {
+                        let old = *cur;
+                        *cur = old.wrapping_sub(1);
+                        Some(Value::Wide(old))
+                    }
+                    "incrementAndGet" => {
+                        *cur = cur.wrapping_add(1);
+                        Some(Value::Wide(*cur))
+                    }
+                    "decrementAndGet" => {
+                        *cur = cur.wrapping_sub(1);
+                        Some(Value::Wide(*cur))
+                    }
+                    "getAndAdd" => {
+                        let old = *cur;
+                        *cur = old.wrapping_add(expect);
+                        Some(Value::Wide(old))
+                    }
+                    "addAndGet" => {
+                        *cur = cur.wrapping_add(expect);
+                        Some(Value::Wide(*cur))
+                    }
+                    _ => None,
+                }
+            }
+            HleObject::AtomicBool(cur) => {
+                let expect = args.get(1).map(|v| v.as_int()).unwrap_or(0) != 0;
+                let update = args.get(2).map(|v| v.as_int()).unwrap_or(0) != 0;
+                match name {
+                    "get" | "booleanValue" => Some(Value::Int(*cur as i32)),
+                    "set" | "lazySet" => {
+                        *cur = expect;
+                        Some(Value::Int(0))
+                    }
+                    "getAndSet" => {
+                        let old = *cur;
+                        *cur = expect;
+                        Some(Value::Int(old as i32))
+                    }
+                    "compareAndSet" | "weakCompareAndSet"
+                    | "compareAndSetPlain" | "weakCompareAndSetPlain" => {
+                        if *cur == expect {
+                            *cur = update;
+                            Some(Value::Int(1))
+                        } else {
+                            Some(Value::Int(0))
+                        }
+                    }
+                    _ => None,
+                }
+            }
+            HleObject::AtomicRef(cur) => {
+                let expect = args.get(1).copied().unwrap_or(Value::Obj(0));
+                let update = args.get(2).copied().unwrap_or(Value::Obj(0));
+                match name {
+                    "get" => Some(*cur),
+                    "set" | "lazySet" => {
+                        *cur = expect;
+                        Some(Value::Int(0))
+                    }
+                    "getAndSet" => {
+                        let old = *cur;
+                        *cur = expect;
+                        Some(old)
+                    }
+                    "compareAndSet" | "weakCompareAndSet"
+                    | "compareAndSetPlain" | "weakCompareAndSetPlain" => {
+                        if *cur == expect {
+                            *cur = update;
+                            Some(Value::Int(1))
+                        } else {
+                            Some(Value::Int(0))
+                        }
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// The `java.util.concurrent.atomic.*FieldUpdater` family
+    /// (fork milestone 19): `newUpdater` resolves the named
+    /// field against the DEX field table, and the operations
+    /// read/write the target object's instance storage through
+    /// the same helpers field reflection uses. kotlinx-
+    /// coroutines' `JobSupport` gates parent-handle wiring on
+    /// these updaters, so a null updater was fatal there.
+    fn try_invoke_field_updater(
+        &mut self,
+        method: &MethodId,
+        args: &[Value],
+    ) -> Option<Value> {
+        let kind: u8 = match method.class.as_str() {
+            "Ljava/util/concurrent/atomic/AtomicReferenceFieldUpdater;" => 0,
+            "Ljava/util/concurrent/atomic/AtomicIntegerFieldUpdater;" => 1,
+            "Ljava/util/concurrent/atomic/AtomicLongFieldUpdater;" => 2,
+            _ => {
+                // Instance calls route by receiver kind below.
+                let recv = *args.first()?;
+                let slot = self.obj_slot(recv)?;
+                match &self.objects[slot] {
+                    HleObject::FieldUpdater { kind, .. } => *kind,
+                    _ => return None,
+                }
+            }
+        };
+        let name = method.name.as_str();
+        if name == "newUpdater" {
+            // (Class, [Class,] String): the class and field name
+            // are the first and last arguments in every form.
+            let class = self.class_descriptor(*args.first()?)?;
+            let field_name = self.string_content(*args.last()?)?;
+            let (field_idx, type_desc) = self
+                .dex_fields
+                .get(&class)
+                .and_then(|infos| {
+                    infos.iter().find(|i| i.name == field_name).map(|i| {
+                        (Some(i.field_idx), i.type_desc.clone())
+                    })
+                })
+                .unwrap_or((
+                    None,
+                    match kind {
+                        1 => "I".to_string(),
+                        2 => "J".to_string(),
+                        _ => "Ljava/lang/Object;".to_string(),
+                    },
+                ));
+            self.objects.push(HleObject::FieldUpdater {
+                field_idx,
+                type_desc,
+                kind,
+            });
+            return Some(Value::Obj(self.objects.len() as u32));
+        }
+        let recv = *args.first()?;
+        let slot = self.obj_slot(recv)?;
+        let HleObject::FieldUpdater {
+            field_idx,
+            type_desc,
+            ..
+        } = &self.objects[slot]
+        else {
+            return None;
+        };
+        let (field_idx, type_desc) = (*field_idx, type_desc.clone());
+        let Some(field_idx) = field_idx else {
+            // Unresolvable field: answer defaults rather than
+            // faulting (the updater's class metadata was not in
+            // the DEX — a framework class's field).
+            return match name {
+                "get" | "getAndSet" => Some(match kind {
+                    2 => Value::Wide(0),
+                    1 => Value::Int(0),
+                    _ => Value::Obj(0),
+                }),
+                "compareAndSet" | "weakCompareAndSet" => Some(Value::Int(1)),
+                _ => Some(Value::Int(0)),
+            };
+        };
+        let target = *args.get(1)?;
+        match name {
+            "get" => Some(self.reflect_read(field_idx, false, &type_desc, target)),
+            "set" | "lazySet" => {
+                let v = match kind {
+                    2 => Value::Wide(wide_pair(args, 2)),
+                    _ => *args.get(2)?,
+                };
+                self.reflect_write(field_idx, false, target, v);
+                Some(Value::Int(0))
+            }
+            "compareAndSet" | "weakCompareAndSet" => {
+                let cur = self.reflect_read(field_idx, false, &type_desc, target);
+                let (expect, update) = match kind {
+                    2 => (
+                        Value::Wide(wide_pair(args, 2)),
+                        Value::Wide(wide_pair(args, 4)),
+                    ),
+                    _ => (*args.get(2)?, *args.get(3)?),
+                };
+                if cur == expect {
+                    self.reflect_write(field_idx, false, target, update);
+                    Some(Value::Int(1))
+                } else {
+                    Some(Value::Int(0))
+                }
+            }
+            "getAndSet" => {
+                let cur = self.reflect_read(field_idx, false, &type_desc, target);
+                let v = match kind {
+                    2 => Value::Wide(wide_pair(args, 2)),
+                    _ => *args.get(2)?,
+                };
+                self.reflect_write(field_idx, false, target, v);
+                Some(cur)
+            }
+            "getAndIncrement" | "getAndDecrement" | "incrementAndGet"
+            | "decrementAndGet" | "getAndAdd" | "addAndGet" => {
+                let cur = self.reflect_read(field_idx, false, &type_desc, target);
+                let delta = match name {
+                    "getAndIncrement" | "incrementAndGet" => 1,
+                    "getAndDecrement" | "decrementAndGet" => -1,
+                    _ => match kind {
+                        2 => wide_pair(args, 2),
+                        _ => args.get(2).map(|v| v.as_int() as i64).unwrap_or(0),
+                    },
+                };
+                let (old, new) = match kind {
+                    2 => {
+                        let o = match cur {
+                            Value::Wide(w) => w,
+                            v => v.as_int() as i64,
+                        };
+                        (Value::Wide(o), Value::Wide(o.wrapping_add(delta)))
+                    }
+                    _ => {
+                        let o = cur.as_int();
+                        (
+                            Value::Int(o),
+                            Value::Int(o.wrapping_add(delta as i32)),
+                        )
+                    }
+                };
+                self.reflect_write(field_idx, false, target, new);
+                Some(if name.starts_with("get") { old } else { new })
+            }
+            _ => None,
+        }
+    }
+
+    /// `android.graphics.Typeface` (fork milestone 19): the
+    /// factories answer real Typeface objects carrying style
+    /// bits; there is no glyph rasterisation behind them.
+    fn try_invoke_typeface(
+        &mut self,
+        method: &MethodId,
+        args: &[Value],
+    ) -> Option<Value> {
+        if method.class != "Landroid/graphics/Typeface;" {
+            // Instance calls route by receiver kind.
+            let recv = *args.first()?;
+            let slot = self.obj_slot(recv)?;
+            if !matches!(self.objects[slot], HleObject::Typeface { .. }) {
+                return None;
+            }
+        }
+        let name = method.name.as_str();
+        match name {
+            "createFromAsset" | "createFromFile" => {
+                self.objects.push(HleObject::Typeface { style: 0 });
+                Some(Value::Obj(self.objects.len() as u32))
+            }
+            "create" => {
+                // create(String, int) / create(Typeface, int):
+                // the style is the last argument in both forms.
+                let style = args.last().map(|v| v.as_int()).unwrap_or(0);
+                self.objects.push(HleObject::Typeface { style });
+                Some(Value::Obj(self.objects.len() as u32))
+            }
+            "defaultFromStyle" => {
+                let style = args.first().map(|v| v.as_int()).unwrap_or(0);
+                self.objects.push(HleObject::Typeface { style });
+                Some(Value::Obj(self.objects.len() as u32))
+            }
+            "getStyle" => {
+                let recv = *args.first()?;
+                match &self.objects[self.obj_slot(recv)?] {
+                    HleObject::Typeface { style } => Some(Value::Int(*style)),
+                    _ => None,
+                }
+            }
+            "isBold" | "isItalic" => {
+                let recv = *args.first()?;
+                match &self.objects[self.obj_slot(recv)?] {
+                    HleObject::Typeface { style } => {
+                        let bit = if name == "isBold" { 1 } else { 2 };
+                        Some(Value::Int((*style & bit != 0) as i32))
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// `android.animation` (fork milestone 19): animator
+    /// factories answer real animator objects; playback never
+    /// progresses (no frame clock), so listeners never fire and
+    /// `isRunning` stays false — construction-time wiring is
+    /// what apps like uhabits' charts depend on.
+    fn try_invoke_animator(
+        &mut self,
+        method: &MethodId,
+        args: &[Value],
+    ) -> Option<Value> {
+        let class = method.class.as_str();
+        let is_animator_class = matches!(
+            class,
+            "Landroid/animation/ValueAnimator;"
+                | "Landroid/animation/ObjectAnimator;"
+                | "Landroid/animation/AnimatorSet;"
+                | "Landroid/animation/Animator;"
+        );
+        if !is_animator_class {
+            let recv = *args.first()?;
+            let slot = self.obj_slot(recv)?;
+            if !matches!(self.objects[slot], HleObject::Animator { .. }) {
+                return None;
+            }
+        }
+        let name = method.name.as_str();
+        match name {
+            "ofFloat" | "ofInt" | "ofObject" | "ofArgb" | "ofPropertyValuesHolder" => {
+                let cls = if class == "Landroid/animation/Animator;" {
+                    "Landroid/animation/ValueAnimator;".to_string()
+                } else {
+                    class.to_string()
+                };
+                self.objects.push(HleObject::Animator { class: cls });
+                Some(Value::Obj(self.objects.len() as u32))
+            }
+            "<init>" => {
+                let recv = *args.first()?;
+                if self.convert_fresh_instance(
+                    recv,
+                    HleObject::Animator {
+                        class: class.to_string(),
+                    },
+                ) {
+                    return Some(Value::Int(0));
+                }
+                None
+            }
+            "start" | "cancel" | "end" | "pause" | "resume" | "reverse"
+            | "addUpdateListener" | "removeUpdateListener" | "addListener"
+            | "removeListener" | "removeAllListeners" | "removeAllUpdateListeners"
+            | "addPauseListener" | "removePauseListener" | "setTarget"
+            | "setFloatValues" | "setIntValues" | "setObjectValues"
+            | "setValues" | "setEvaluator" | "setKeyframes" | "play"
+            | "playTogether" | "playSequentially" | "setupStartValues"
+            | "setupEndValues" => Some(Value::Int(0)),
+            "setDuration" | "setStartDelay" => {
+                let recv = *args.first()?;
+                Some(recv)
+            }
+            "getDuration" | "getStartDelay" => Some(Value::Wide(0)),
+            "setInterpolator" | "setRepeatCount" | "setRepeatMode"
+            | "setCurrentFraction" | "setCurrentPlayTime" => Some(Value::Int(0)),
+            "getCurrentPlayTime" => Some(Value::Wide(0)),
+            "isRunning" | "isStarted" | "isPaused" => Some(Value::Int(0)),
+            "getAnimatedValue" | "getAnimatedFraction" => {
+                Some(Value::Int(0))
+            }
+            "getInterpolator" => Some(Value::Obj(0)),
+            "clone" => {
+                let recv = *args.first()?;
+                let cls = match &self.objects[self.obj_slot(recv)?] {
+                    HleObject::Animator { class } => class.clone(),
+                    _ => return None,
+                };
+                self.objects.push(HleObject::Animator { class: cls });
+                Some(Value::Obj(self.objects.len() as u32))
+            }
+            _ => None,
+        }
+    }
+
+    /// `android.view.WindowInsetsController` (fork milestone
+    /// 19): every call is a no-op — there is no system UI whose
+    /// bars could be shown, hidden or styled.
+    fn try_invoke_insets_controller(
+        &mut self,
+        method: &MethodId,
+        args: &[Value],
+    ) -> Option<Value> {
+        let recv = *args.first()?;
+        let slot = self.obj_slot(recv)?;
+        if !matches!(self.objects[slot], HleObject::WindowInsetsController) {
+            return None;
+        }
+        match method.name.as_str() {
+            "getSystemBarsBehavior" | "getSystemBarsAppearance" => {
+                Some(Value::Int(0))
+            }
+            _ => Some(Value::Int(0)),
+        }
+    }
+
+    /// `java.util.stream` + `java.util.Optional` (fork milestone
+    /// 19). Pipelines are recorded as (source elements, stages);
+    /// function-free pipelines evaluate in the host, everything
+    /// else is handed to the VM through
+    /// `pending_stream_terminal`, which can call the DEX
+    /// function objects (lambdas, method references, collector
+    /// implementations like commons-lang3's `LangCollectors`)
+    /// synchronously. `IntStream`/`LongStream`/`DoubleStream`
+    /// and `Spliterator` plumbing are not modelled.
+    fn try_invoke_stream(
+        &mut self,
+        method: &MethodId,
+        args: &[Value],
+    ) -> Option<Value> {
+        let name = method.name.as_str();
+        let class = method.class.as_str();
+        // ---- statics and factories ----
+        match (class, name) {
+            ("Ljava/util/stream/Stream;", "of") => {
+                let first = *args.first()?;
+                let elems = if method
+                    .proto
+                    .parameters
+                    .first()
+                    .map(|p| p.starts_with('['))
+                    .unwrap_or(false)
+                {
+                    self.array_elems(first)
+                } else {
+                    vec![first]
+                };
+                return Some(self.alloc_stream(elems, Vec::new()));
+            }
+            ("Ljava/util/stream/Stream;", "empty") => {
+                return Some(self.alloc_stream(Vec::new(), Vec::new()));
+            }
+            ("Ljava/util/stream/Stream;", "concat") => {
+                let (e1, o1) = self.stream_parts(*args.first()?)?;
+                let (e2, o2) = self.stream_parts(*args.get(1)?)?;
+                if !o1.is_empty() || !o2.is_empty() {
+                    return None;
+                }
+                let mut elems = e1;
+                elems.extend(e2);
+                return Some(self.alloc_stream(elems, Vec::new()));
+            }
+            ("Ljava/util/Arrays;", "stream") => {
+                let arr = *args.first()?;
+                let mut elems = self.array_elems(arr);
+                if method.proto.parameters.len() >= 3 {
+                    let from = args.get(1)?.as_int().max(0) as usize;
+                    let to = args.get(2)?.as_int().max(0) as usize;
+                    elems = elems
+                        .into_iter()
+                        .enumerate()
+                        .filter(|(i, _)| *i >= from && *i < to)
+                        .map(|(_, v)| v)
+                        .collect();
+                }
+                return Some(self.alloc_stream(elems, Vec::new()));
+            }
+            ("Ljava/util/stream/Collectors;", _) => {
+                let collector = match name {
+                    "toList" => HostCollector::ToList,
+                    "toSet" => HostCollector::ToSet,
+                    "counting" => HostCollector::Counting,
+                    "joining" => {
+                        let text = |i: usize| -> String {
+                            args.get(i)
+                                .map(|v| self.value_of_string(*v))
+                                .unwrap_or_default()
+                        };
+                        match method.proto.parameters.len() {
+                            0 => HostCollector::Joining {
+                                delimiter: String::new(),
+                                prefix: String::new(),
+                                suffix: String::new(),
+                            },
+                            1 => HostCollector::Joining {
+                                delimiter: text(0),
+                                prefix: String::new(),
+                                suffix: String::new(),
+                            },
+                            _ => HostCollector::Joining {
+                                delimiter: text(0),
+                                prefix: text(1),
+                                suffix: text(2),
+                            },
+                        }
+                    }
+                    _ => return None,
+                };
+                self.objects.push(HleObject::StreamCollector(collector));
+                return Some(Value::Obj(self.objects.len() as u32));
+            }
+            ("Ljava/util/Optional;", "of") => {
+                let v = *args.first()?;
+                if v == Value::Obj(0) {
+                    self.raise_exception(
+                        "Ljava/lang/NullPointerException;",
+                        String::new(),
+                    );
+                    return Some(Value::Obj(0));
+                }
+                return Some(self.alloc_optional(Some(v)));
+            }
+            ("Ljava/util/Optional;", "ofNullable") => {
+                let v = *args.first()?;
+                return Some(self.alloc_optional(if v == Value::Obj(0) {
+                    None
+                } else {
+                    Some(v)
+                }));
+            }
+            ("Ljava/util/Optional;", "empty") => {
+                return Some(self.alloc_optional(None));
+            }
+            _ => {}
+        }
+        let recv = *args.first()?;
+        // ---- Optional instance methods ----
+        if let Some(slot) = self.obj_slot(recv) {
+            if let HleObject::OptionalVal(inner) = &self.objects[slot] {
+                let inner = *inner;
+                return match name {
+                    "get" => match inner {
+                        Some(v) => Some(v),
+                        None => {
+                            self.raise_exception(
+                                "Ljava/util/NoSuchElementException;",
+                                "No value present".to_string(),
+                            );
+                            Some(Value::Obj(0))
+                        }
+                    },
+                    "isPresent" => Some(Value::Int(inner.is_some() as i32)),
+                    "isEmpty" => Some(Value::Int(inner.is_none() as i32)),
+                    "orElse" => Some(inner.unwrap_or(*args.get(1)?)),
+                    "orElseGet" => match inner {
+                        Some(v) => Some(v),
+                        None => {
+                            self.pending_stream_terminal =
+                                Some(StreamTerminal::OptionalOrElseGet {
+                                    supplier: *args.get(1)?,
+                                });
+                            Some(Value::Obj(0))
+                        }
+                    },
+                    "ifPresent" => {
+                        if let Some(v) = inner {
+                            self.pending_stream_terminal =
+                                Some(StreamTerminal::OptionalIfPresent {
+                                    value: v,
+                                    consumer: *args.get(1)?,
+                                });
+                        }
+                        Some(Value::Int(0))
+                    }
+                    "equals" => {
+                        let other = *args.get(1)?;
+                        let eq = match self.obj_slot(other) {
+                            Some(s2) => match &self.objects[s2] {
+                                HleObject::OptionalVal(o) => match (inner, *o) {
+                                    (None, None) => true,
+                                    (Some(a), Some(b)) => {
+                                        self.values_equal(a, b)
+                                    }
+                                    _ => false,
+                                },
+                                _ => false,
+                            },
+                            None => false,
+                        };
+                        Some(Value::Int(eq as i32))
+                    }
+                    "hashCode" => Some(Value::Int(match inner {
+                        Some(v) => self.value_hash(v),
+                        None => 0,
+                    })),
+                    "toString" => Some(self.alloc_string(match inner {
+                        Some(v) => {
+                            format!("Optional[{}]", self.value_of_string(v))
+                        }
+                        None => "Optional.empty".to_string(),
+                    })),
+                    _ => None,
+                };
+            }
+        }
+        // ---- Stream instance methods ----
+        let (elems, ops) = self.stream_parts(recv)?;
+        let needs_vm = Self::stream_ops_need_vm(&ops);
+        let mut with_op = |op: StreamOp| {
+            let mut ops = ops.clone();
+            ops.push(op);
+            self.alloc_stream(elems.clone(), ops)
+        };
+        match name {
+            "map" => Some(with_op(StreamOp::Map(*args.get(1)?))),
+            "filter" => Some(with_op(StreamOp::Filter(*args.get(1)?))),
+            "flatMap" => Some(with_op(StreamOp::FlatMap(*args.get(1)?))),
+            "peek" => Some(with_op(StreamOp::Peek(*args.get(1)?))),
+            "distinct" => Some(with_op(StreamOp::Distinct)),
+            "sorted" => {
+                let cmp = if method.proto.parameters.is_empty() {
+                    None
+                } else {
+                    Some(*args.get(1)?)
+                };
+                Some(with_op(StreamOp::Sorted(cmp)))
+            }
+            "skip" => Some(with_op(StreamOp::Skip(wide_pair(args, 1)))),
+            "limit" => Some(with_op(StreamOp::Limit(wide_pair(args, 1)))),
+            "sequential" | "parallel" | "unordered" | "onClose" => Some(recv),
+            "close" => Some(Value::Int(0)),
+            "isParallel" => Some(Value::Int(0)),
+            "iterator" => {
+                if needs_vm {
+                    self.pending_stream_terminal =
+                        Some(StreamTerminal::Iterator { stream: recv });
+                    Some(Value::Obj(0))
+                } else {
+                    let applied = self.apply_host_stream_ops(elems, &ops)?;
+                    let list = self.alloc_list_snapshot(applied);
+                    Some(self.alloc_iterator(IterSource::ListOf(list)))
+                }
+            }
+            "count" => {
+                if needs_vm {
+                    self.pending_stream_terminal =
+                        Some(StreamTerminal::Count { stream: recv });
+                    Some(Value::Wide(0))
+                } else {
+                    let applied = self.apply_host_stream_ops(elems, &ops)?;
+                    Some(Value::Wide(applied.len() as i64))
+                }
+            }
+            "toArray" => {
+                if method.proto.parameters.is_empty() {
+                    if needs_vm {
+                        self.pending_stream_terminal =
+                            Some(StreamTerminal::ToArray { stream: recv });
+                        Some(Value::Obj(0))
+                    } else {
+                        let applied = self.apply_host_stream_ops(elems, &ops)?;
+                        Some(self.alloc_array_elems_typed(
+                            applied,
+                            Some("Ljava/lang/Object;".to_string()),
+                        ))
+                    }
+                } else {
+                    // toArray(IntFunction): the generator is a DEX
+                    // function; not modelled.
+                    None
+                }
+            }
+            "collect" => {
+                let collector = *args.get(1)?;
+                if !needs_vm {
+                    if let Some(hc) = self.is_host_collector(collector) {
+                        let applied = self.apply_host_stream_ops(elems, &ops)?;
+                        return self.finish_host_collect(&hc, applied);
+                    }
+                }
+                self.pending_stream_terminal = Some(StreamTerminal::Collect {
+                    stream: recv,
+                    collector,
+                });
+                Some(Value::Obj(0))
+            }
+            "forEach" | "forEachOrdered" => {
+                if elems.is_empty() && !needs_vm {
+                    return Some(Value::Int(0));
+                }
+                self.pending_stream_terminal = Some(StreamTerminal::ForEach {
+                    stream: recv,
+                    consumer: *args.get(1)?,
+                });
+                Some(Value::Int(0))
+            }
+            "anyMatch" | "allMatch" | "noneMatch" => {
+                if elems.is_empty() && !needs_vm {
+                    return Some(Value::Int(match name {
+                        "anyMatch" => 0,
+                        _ => 1,
+                    }));
+                }
+                let predicate = *args.get(1)?;
+                self.pending_stream_terminal = Some(match name {
+                    "anyMatch" => StreamTerminal::AnyMatch {
+                        stream: recv,
+                        predicate,
+                    },
+                    "allMatch" => StreamTerminal::AllMatch {
+                        stream: recv,
+                        predicate,
+                    },
+                    _ => StreamTerminal::NoneMatch {
+                        stream: recv,
+                        predicate,
+                    },
+                });
+                Some(Value::Int(0))
+            }
+            "reduce" => {
+                let n = method.proto.parameters.len();
+                let (identity, op, wrap) = match n {
+                    1 => (None, *args.get(1)?, true),
+                    _ => (Some(*args.get(1)?), *args.get(2)?, false),
+                };
+                self.pending_stream_terminal = Some(StreamTerminal::Reduce {
+                    stream: recv,
+                    identity,
+                    op,
+                    wrap_optional: wrap,
+                });
+                Some(Value::Obj(0))
+            }
+            "findFirst" | "findAny" => {
+                if needs_vm {
+                    self.pending_stream_terminal =
+                        Some(StreamTerminal::First { stream: recv });
+                    Some(Value::Obj(0))
+                } else {
+                    let applied = self.apply_host_stream_ops(elems, &ops)?;
+                    Some(self.alloc_optional(applied.into_iter().next()))
+                }
+            }
+            "min" | "max" => {
+                self.pending_stream_terminal = Some(if name == "min" {
+                    StreamTerminal::Min {
+                        stream: recv,
+                        comparator: *args.get(1)?,
+                    }
+                } else {
+                    StreamTerminal::Max {
+                        stream: recv,
+                        comparator: *args.get(1)?,
+                    }
+                });
+                Some(Value::Obj(0))
+            }
+            _ => None,
+        }
+    }
+
+    /// Allocate a `java.lang.reflect.Field` handle for one
+    /// DEX-declared field (fork milestone 19).
+    fn reflect_field(&mut self, class: &str, info: &DexFieldInfo) -> Value {
+        self.objects.push(HleObject::ReflectField {
+            class: class.to_string(),
+            field_idx: info.field_idx,
+            name: info.name.clone(),
+            type_desc: info.type_desc.clone(),
+            access_flags: info.access_flags,
+            accessible: false,
+        });
+        Value::Obj(self.objects.len() as u32)
+    }
+
+    /// Materialise one field annotation as an annotation
+    /// instance object (fork milestone 19).
+    fn reflect_annotation(&mut self, ann: &DexAnnotation) -> Value {
+        self.objects.push(HleObject::AnnotationInstance {
+            type_desc: ann.type_desc.clone(),
+            elements: ann.elements.clone(),
+        });
+        Value::Obj(self.objects.len() as u32)
+    }
+
+    /// The annotations recorded for one DEX field.
+    fn dex_field_annotations(&self, class: &str, field_idx: u32) -> Vec<DexAnnotation> {
+        self.dex_fields
+            .get(class)
+            .and_then(|infos| infos.iter().find(|i| i.field_idx == field_idx))
+            .map(|i| i.annotations.clone())
+            .unwrap_or_default()
+    }
+
+    /// Read a field reflectively (fork milestone 19): statics
+    /// come from the host's static store, instance fields from
+    /// the target's `(field_idx, value)` pairs — the same
+    /// storage the VM's iget/sget read. An unset field answers
+    /// its type's default, as a freshly allocated object's
+    /// would.
+    fn reflect_read(
+        &self,
+        field_idx: u32,
+        is_static: bool,
+        type_desc: &str,
+        target: Value,
+    ) -> Value {
+        if is_static {
+            return self.get_static(field_idx);
+        }
+        if let Some(slot) = self.obj_slot(target) {
+            if let HleObject::Instance { fields, .. } = &self.objects[slot] {
+                if let Some((_, v)) = fields.iter().find(|(idx, _)| *idx == field_idx)
+                {
+                    return *v;
+                }
+            }
+        }
+        match type_desc {
+            "J" | "D" => Value::Wide(0),
+            "Z" | "B" | "C" | "S" | "I" | "F" => Value::Int(0),
+            _ => Value::Obj(0),
+        }
+    }
+
+    /// Write a field reflectively (fork milestone 19), the
+    /// counterpart of `reflect_read`. A non-instance target
+    /// (a host object) drops the write: host objects have no
+    /// DEX field storage to write into.
+    fn reflect_write(&mut self, field_idx: u32, is_static: bool, target: Value, v: Value) {
+        if is_static {
+            self.set_static(field_idx, v);
+            return;
+        }
+        if let Some(slot) = self.obj_slot(target) {
+            if let HleObject::Instance { fields, .. } = &mut self.objects[slot] {
+                if let Some(pair) = fields.iter_mut().find(|(idx, _)| *idx == field_idx)
+                {
+                    pair.1 = v;
+                } else {
+                    fields.push((field_idx, v));
+                }
+            }
+        }
+    }
+
+    /// Box a raw field value for `Field.get` when the field's
+    /// type is primitive (fork milestone 19).
+    pub(crate) fn box_for_type(&mut self, type_desc: &str, raw: Value) -> Value {
+        match type_desc {
+            "Z" => self.alloc_boxed(BoxedValue::Bool(raw.as_int() != 0)),
+            "B" => self.alloc_boxed(BoxedValue::Byte(raw.as_int() as i8)),
+            "C" => self.alloc_boxed(BoxedValue::Char(raw.as_int() as u16)),
+            "S" => self.alloc_boxed(BoxedValue::Short(raw.as_int() as i16)),
+            "I" => self.alloc_boxed(BoxedValue::Int(raw.as_int())),
+            "J" => self.alloc_boxed(BoxedValue::Long(match raw {
+                Value::Wide(w) => w,
+                v => v.as_int() as i64,
+            })),
+            "F" => self.alloc_boxed(BoxedValue::Float(f32::from_bits(
+                raw.as_int() as u32,
+            ))),
+            "D" => self.alloc_boxed(BoxedValue::Double(f64::from_bits(match raw {
+                Value::Wide(w) => w as u64,
+                v => (v.as_int() as f64).to_bits(),
+            }))),
+            _ => raw,
+        }
+    }
+
+    /// Unbox an argument for a reflective call (fork milestone
+    /// 19): primitive parameter types unbox, reference types
+    /// pass through.
+    fn unbox_for_param(&self, type_desc: &str, v: Value) -> Value {
+        match type_desc {
+            "Z" | "B" | "C" | "S" | "I" | "J" | "F" | "D" => self.unbox_value(v),
+            _ => v,
+        }
+    }
+
+    /// Unbox a boxed primitive for `Field.set` (fork milestone
+    /// 19); anything else passes through unchanged.
+    fn unbox_value(&self, v: Value) -> Value {
+        if let Some(slot) = self.obj_slot(v) {
+            if let HleObject::Boxed(b) = &self.objects[slot] {
+                return match b {
+                    BoxedValue::Bool(x) => Value::Int(*x as i32),
+                    BoxedValue::Byte(x) => Value::Int(*x as i32),
+                    BoxedValue::Char(x) => Value::Int(*x as i32),
+                    BoxedValue::Short(x) => Value::Int(*x as i32),
+                    BoxedValue::Int(x) => Value::Int(*x),
+                    BoxedValue::Long(x) => Value::Wide(*x),
+                    BoxedValue::Float(x) => Value::Int(x.to_bits() as i32),
+                    BoxedValue::Double(x) => Value::Wide(x.to_bits() as i64),
+                };
+            }
+        }
+        v
+    }
+
     fn try_invoke_reflect(
         &mut self,
         method: &MethodId,
@@ -10621,15 +12936,159 @@ impl HleHost {
                 _ => None,
             };
         }
-        let (class, name, params, accessible) = match &self.objects[slot] {
-            HleObject::ReflectMethod {
-                class,
-                name,
-                params,
-                accessible,
-            } => (class.clone(), name.clone(), params.clone(), *accessible),
-            _ => return None,
-        };
+        // `java.lang.reflect.Field` handles (fork milestone
+        // 19): metadata from the DEX declaration, annotations
+        // materialised from it, and `get`/`set` wired to the
+        // object's real field storage (instance fields keyed by
+        // the same field index the VM's iget/iput use; statics
+        // through the host's static store).
+        if let HleObject::ReflectField {
+            class,
+            field_idx,
+            name,
+            type_desc,
+            access_flags,
+            accessible,
+        } = &self.objects[slot]
+        {
+            let (class, field_idx, name, type_desc, access_flags, accessible) = (
+                class.clone(),
+                *field_idx,
+                name.clone(),
+                type_desc.clone(),
+                *access_flags,
+                *accessible,
+            );
+            let is_static = self
+                .dex_fields
+                .get(&class)
+                .and_then(|infos| {
+                    infos.iter().find(|i| i.field_idx == field_idx)
+                })
+                .map(|i| i.is_static)
+                .unwrap_or(access_flags & 0x8 != 0);
+            return match method.name.as_str() {
+                "isAccessible" => Some(Value::Int(accessible as i32)),
+                "setAccessible" => {
+                    let flag = args.get(1).map(|v| v.as_int() != 0).unwrap_or(false);
+                    if let HleObject::ReflectField { accessible, .. } =
+                        &mut self.objects[slot]
+                    {
+                        *accessible = flag;
+                    }
+                    Some(Value::Int(0))
+                }
+                "getName" => Some(self.alloc_string(name.clone())),
+                "getDeclaringClass" => Some(self.alloc_class(class.clone())),
+                "getType" | "getGenericType" => {
+                    Some(self.alloc_class(type_desc.clone()))
+                }
+                "getModifiers" => Some(Value::Int(access_flags as i32)),
+                "isEnumConstant" => Some(Value::Int(
+                    (access_flags & 0x4000 != 0) as i32,
+                )),
+                "isSynthetic" => {
+                    Some(Value::Int((access_flags & 0x1000 != 0) as i32))
+                }
+                "getAnnotation" => {
+                    let wanted = self.class_descriptor(*args.get(1)?)?;
+                    let ann = self
+                        .dex_field_annotations(&class, field_idx)
+                        .into_iter()
+                        .find(|a| a.type_desc == wanted);
+                    Some(match ann {
+                        Some(a) => self.reflect_annotation(&a),
+                        None => Value::Obj(0),
+                    })
+                }
+                "getAnnotations" | "getDeclaredAnnotations" => {
+                    let anns = self.dex_field_annotations(&class, field_idx);
+                    let mut elems = Vec::with_capacity(anns.len());
+                    for a in &anns {
+                        elems.push(self.reflect_annotation(a));
+                    }
+                    Some(self.alloc_array_elems_typed(
+                        elems,
+                        Some("Ljava/lang/annotation/Annotation;".to_string()),
+                    ))
+                }
+                "get" => {
+                    let target = *args.get(1)?;
+                    let raw = self.reflect_read(field_idx, is_static, &type_desc, target);
+                    Some(self.box_for_type(&type_desc, raw))
+                }
+                "set" => {
+                    let target = *args.get(1)?;
+                    let v = self.unbox_value(*args.get(2)?);
+                    self.reflect_write(field_idx, is_static, target, v);
+                    Some(Value::Int(0))
+                }
+                "getInt" | "getLong" | "getBoolean" | "getDouble" | "getFloat"
+                | "getShort" | "getByte" | "getChar" => {
+                    let target = *args.get(1)?;
+                    let raw = self.reflect_read(field_idx, is_static, &type_desc, target);
+                    Some(match method.name.as_str() {
+                        "getLong" => match raw {
+                            Value::Wide(w) => Value::Wide(w),
+                            v => Value::Wide(v.as_int() as i64),
+                        },
+                        "getDouble" => match raw {
+                            Value::Wide(w) => Value::Wide(w),
+                            v => Value::Wide(
+                                (v.as_int() as f64).to_bits() as i64,
+                            ),
+                        },
+                        // Float fields are Int-carried in this
+                        // VM (raw bits), so they pass through.
+                        "getFloat" => raw,
+                        "getChar" => Value::Int(raw.as_int() & 0xffff),
+                        "getBoolean" => Value::Int((raw.as_int() != 0) as i32),
+                        _ => Value::Int(raw.as_int()),
+                    })
+                }
+                "setInt" | "setBoolean" | "setShort" | "setByte" | "setChar"
+                | "setFloat" => {
+                    let target = *args.get(1)?;
+                    let v = *args.get(2)?;
+                    self.reflect_write(field_idx, is_static, target, v);
+                    Some(Value::Int(0))
+                }
+                "setLong" => {
+                    let target = *args.get(1)?;
+                    let v = Value::Wide(wide_pair(args, 2));
+                    self.reflect_write(field_idx, is_static, target, v);
+                    Some(Value::Int(0))
+                }
+                "setDouble" => {
+                    let target = *args.get(1)?;
+                    let v = Value::Wide(wide_pair(args, 2));
+                    self.reflect_write(field_idx, is_static, target, v);
+                    Some(Value::Int(0))
+                }
+                _ => None,
+            };
+        }
+        let (class, name, params, accessible, method_idx, ret, access_flags) =
+            match &self.objects[slot] {
+                HleObject::ReflectMethod {
+                    class,
+                    name,
+                    params,
+                    accessible,
+                    method_idx,
+                    ret,
+                    access_flags,
+                } => (
+                    class.clone(),
+                    name.clone(),
+                    params.clone(),
+                    *accessible,
+                    *method_idx,
+                    ret.clone(),
+                    *access_flags,
+                ),
+                _ => return None,
+            };
         match method.name.as_str() {
             "isAccessible" => Some(Value::Int(accessible as i32)),
             "setAccessible" => {
@@ -10653,10 +13112,63 @@ impl HleHost {
                     Some("Ljava/lang/Class;".to_string()),
                 ))
             }
-            "getReturnType" => Some(self.alloc_class("V".to_string())),
+            "getParameterCount" => Some(Value::Int(params.len() as i32)),
+            "getReturnType" => Some(self.alloc_class(ret.clone())),
+            "getModifiers" => Some(Value::Int(access_flags as i32)),
             "invoke" => {
-                let _ = (class, name);
-                Some(Value::Obj(0))
+                // `Method.invoke` (fork milestone 19): unbox the
+                // argument array against the parameter types,
+                // then either hand the call to the VM (a
+                // DEX-implemented method, executed inside this
+                // invoke via `pending_reflect_invoke`) or
+                // re-dispatch through the HLE (a framework
+                // method). The result is boxed, as the JDK
+                // contract requires.
+                let target = *args.get(1)?;
+                let raw: Vec<Value> = match args.get(2) {
+                    Some(v) if *v != Value::Obj(0) => self.array_elems(*v),
+                    _ => Vec::new(),
+                };
+                let mut call_args: Vec<Value> = Vec::new();
+                if access_flags & 0x8 == 0 {
+                    call_args.push(target);
+                }
+                for (i, p) in params.iter().enumerate() {
+                    let v = raw.get(i).copied().unwrap_or(Value::Obj(0));
+                    call_args.push(self.unbox_for_param(p, v));
+                }
+                if method_idx != 0 {
+                    self.pending_reflect_invoke = Some(ReflectInvoke::Method {
+                        method_idx,
+                        ret: ret.clone(),
+                        args: call_args,
+                    });
+                    Some(Value::Obj(0))
+                } else {
+                    let mid = MethodId {
+                        class: class.clone(),
+                        proto: crate::android::dex::ProtoId {
+                            shorty: String::new(),
+                            return_type: ret.clone(),
+                            parameters: params.clone(),
+                        },
+                        name: name.clone(),
+                    };
+                    let mut hle_args: Vec<Value> = Vec::new();
+                    for a in &call_args {
+                        match a {
+                            Value::Wide(w) => {
+                                hle_args.push(Value::Int(*w as i32));
+                                hle_args.push(Value::Int((*w >> 32) as i32));
+                            }
+                            v => hle_args.push(*v),
+                        }
+                    }
+                    match self.try_invoke(&mid, &hle_args) {
+                        Some(v) => Some(self.box_for_type(&ret, v)),
+                        None => Some(Value::Obj(0)),
+                    }
+                }
             }
             _ => None,
         }
@@ -11116,6 +13628,21 @@ impl HleHost {
                 self.objects.push(HleObject::HashMap(Vec::new()));
                 Some(Value::Obj(self.objects.len() as u32))
             }
+            // `Typeface` family constants (fork milestone 19).
+            ("Landroid/graphics/Typeface;", "DEFAULT")
+            | ("Landroid/graphics/Typeface;", "SANS_SERIF") => {
+                self.objects.push(HleObject::Typeface { style: 0 });
+                Some(Value::Obj(self.objects.len() as u32))
+            }
+            ("Landroid/graphics/Typeface;", "DEFAULT_BOLD") => {
+                self.objects.push(HleObject::Typeface { style: 1 });
+                Some(Value::Obj(self.objects.len() as u32))
+            }
+            ("Landroid/graphics/Typeface;", "SERIF")
+            | ("Landroid/graphics/Typeface;", "MONOSPACE") => {
+                self.objects.push(HleObject::Typeface { style: 0 });
+                Some(Value::Obj(self.objects.len() as u32))
+            }
             // `Boolean.TRUE` / `Boolean.FALSE` (fork milestone
             // 18): the boxed singletons, allocated once — code
             // stores them in collections and unboxes them later
@@ -11152,6 +13679,24 @@ impl HleHost {
             ("Ljava/lang/Float;", "TYPE") => Some(self.alloc_class("F".to_string())),
             ("Ljava/lang/Double;", "TYPE") => Some(self.alloc_class("D".to_string())),
             ("Ljava/lang/Void;", "TYPE") => Some(self.alloc_class("V".to_string())),
+            // `TimeUnit` constants (fork milestone 19): enum
+            // statics are read with `sget-object` all over
+            // library code (coroutines, WorkManager); the class
+            // initialiser never runs here, so the host serves
+            // the same singletons `valueOf` returns.
+            ("Ljava/util/concurrent/TimeUnit;", name) => {
+                let ord = match name {
+                    "NANOSECONDS" => 0,
+                    "MICROSECONDS" => 1,
+                    "MILLISECONDS" => 2,
+                    "SECONDS" => 3,
+                    "MINUTES" => 4,
+                    "HOURS" => 5,
+                    "DAYS" => 6,
+                    _ => return None,
+                };
+                Some(self.time_unit_constant(ord))
+            }
             _ => None,
         }
     }
@@ -12463,6 +15008,11 @@ impl HleHost {
                 let pkg = self.package_name.clone();
                 Some(self.alloc_string(pkg))
             }
+            // The app's class loader (fork milestone 19):
+            // PreferenceInflater and friends call
+            // `context.getClassLoader().loadClass(...)` while
+            // inflating; the stub's null NPE'd them.
+            "getClassLoader" => Some(self.app_class_loader()),
             "getString" | "getText"
                 if params.first().map(|s| s.as_str()) == Some("I") =>
             {
@@ -12483,6 +15033,70 @@ impl HleHost {
                     name: prefs_name,
                 });
                 Some(Value::Obj(self.objects.len() as u32))
+            }
+            // Databases on the Context surface (fork milestone
+            // 19): the helper-less open path and its neighbours,
+            // implemented in `hle_db` over the same stores the
+            // SQLiteOpenHelper surface uses.
+            "openOrCreateDatabase" => self.context_open_database(args),
+            "getDatabasePath" => self.context_database_path(args),
+            "deleteDatabase" => self.context_delete_database(args),
+            "databaseList" => self.context_database_list(),
+            // App-private directories (fork milestone 19): real
+            // `File` objects at the paths a device would use, so
+            // startup code chaining `getFilesDir().getPath()` (or
+            // building child files) works instead of NPE-ing on a
+            // null the old stub returned.
+            "getFilesDir" => {
+                let p = format!("/data/data/{}/files", self.package_name);
+                Some(self.alloc_file(p))
+            }
+            "getCacheDir" => {
+                let p = format!("/data/data/{}/cache", self.package_name);
+                Some(self.alloc_file(p))
+            }
+            "getCodeCacheDir" => {
+                let p = format!("/data/data/{}/code_cache", self.package_name);
+                Some(self.alloc_file(p))
+            }
+            "getDataDir" => {
+                let p = format!("/data/data/{}", self.package_name);
+                Some(self.alloc_file(p))
+            }
+            "getNoBackupFilesDir" => {
+                let p = format!("/data/data/{}/no_backup", self.package_name);
+                Some(self.alloc_file(p))
+            }
+            "getExternalFilesDir" => {
+                let kind = args
+                    .get(1)
+                    .and_then(|v| self.string_content(*v))
+                    .unwrap_or_default();
+                let base = format!("/sdcard/Android/data/{}/files", self.package_name);
+                let p = if kind.is_empty() {
+                    base
+                } else {
+                    format!("{base}/{kind}")
+                };
+                Some(self.alloc_file(p))
+            }
+            "getExternalCacheDir" => {
+                let p = format!("/sdcard/Android/data/{}/cache", self.package_name);
+                Some(self.alloc_file(p))
+            }
+            "getObbDir" => {
+                let p = format!("/sdcard/Android/obb/{}", self.package_name);
+                Some(self.alloc_file(p))
+            }
+            "getDir" => {
+                let dir = self.string_content(*args.get(1)?).unwrap_or_default();
+                let p = format!("/data/data/{}/app_{dir}", self.package_name);
+                Some(self.alloc_file(p))
+            }
+            "getFileStreamPath" => {
+                let file = self.string_content(*args.get(1)?).unwrap_or_default();
+                let p = format!("/data/data/{}/files/{file}", self.package_name);
+                Some(self.alloc_file(p))
             }
             // ---------------------------------------------------------------
             // Services and broadcasts (fork milestone 18). Like
@@ -17276,11 +19890,24 @@ fn framework_reflect_method(
     _target: &str,
     name: &str,
     params: &[String],
-) -> Option<(&'static str, Vec<String>)> {
+) -> Option<(&'static str, Vec<String>, &'static str)> {
     match (name, params.len()) {
         ("makeOptionalFitsSystemWindows", 0) => {
-            Some(("Landroid/view/View;", Vec::new()))
+            Some(("Landroid/view/View;", Vec::new(), "Z"))
         }
+        // `Handler.createAsync(Looper)` (API 28+): looked up
+        // reflectively by kotlinx-coroutines-android's
+        // HandlerDispatcher clinit (fork milestone 19).
+        ("createAsync", 1) => Some((
+            "Landroid/os/Handler;",
+            vec!["Landroid/os/Looper;".to_string()],
+            "Landroid/os/Handler;",
+        )),
+        ("create", 1) => Some((
+            "Landroid/os/Handler;",
+            vec!["Landroid/os/Looper;".to_string()],
+            "Landroid/os/Handler;",
+        )),
         _ => None,
     }
 }
@@ -17449,6 +20076,12 @@ fn is_throwable_class(class: &str) -> bool {
             | "Ljava/lang/IllegalStateException;"
             | "Ljava/lang/UnsupportedOperationException;"
             | "Ljava/io/IOException;"
+            | "Landroid/database/SQLException;"
+            | "Landroid/database/CursorIndexOutOfBoundsException;"
+            | "Landroid/database/sqlite/SQLiteException;"
+            | "Landroid/database/sqlite/SQLiteConstraintException;"
+            | "Landroid/database/sqlite/SQLiteDoneException;"
+            | "Landroid/database/sqlite/SQLiteCantOpenDatabaseException;"
     )
 }
 
@@ -17531,7 +20164,7 @@ fn uri_host(text: &str) -> Option<String> {
     }
 }
 
-fn wide_pair(args: &[Value], start: usize) -> i64 {
+pub(crate) fn wide_pair(args: &[Value], start: usize) -> i64 {
     let lo = args.get(start).map(|v| v.as_int()).unwrap_or(0);
     let hi = args.get(start + 1).map(|v| v.as_int()).unwrap_or(0);
     ((hi as i64) << 32) | (lo as u32 as i64)
