@@ -2,11 +2,29 @@
 
 NekoDroid's browser APK path is a constrained HLE Dalvik runner. It is not full Android.
 
-## Supported now (Milestone 12)
+## Supported now (Milestone 13)
 
 | APK | Notes |
 |-----|-------|
+| `testdata/real-custom.apk` | **An eighth real APK built with the Android SDK toolchain** (sources in `examples/real-custom/`; javac at `-source 8`, stated in its README). A task list whose adapter is the app's own `BaseAdapter` subclass over a `Task[]` — not the framework `ArrayAdapter`. The runtime resolves the rows by invoking the adapter's real `getCount()` / `getItem(int)` / `getItemId(int)` in the VM between render passes; row text comes from `Task.toString()`, composed in DEX. `onCreate` also runs array type checks (array component types are tracked since this milestone): launch renders the status `checks: true,true,false,true,cast-caught` above the rows `[x] Buy milk` / `[ ] Call mom` / `[ ] Read book`. Tapping row 1 delivers the adapter's real item id and the status reads `tapped id=102`. Verified by the Rust test `real_custom_apk_uses_dex_adapter_and_array_types` |
 | `testdata/real-list.apk` | **A seventh real APK built with the Android SDK toolchain** (sources in `examples/real-list/`; javac at `-source 8`, stated in its README). A notes list: the XML layout's `ListView` is bound to an `ArrayAdapter` constructed over the activity's own `ArrayList` (the adapter writes through to that list). Launch renders `Notes` / `Deleted: 0` / one line per note. Tapping row 1 delivers `onItemClick` and opens an `AlertDialog` built with the fluent `Builder` — rendered as appended text lines (`[dialog] Delete note` / `Delete this note?` / `[Delete] [Cancel]`). Cancel (listener-less negative button) leaves everything unchanged; Delete removes the note from the backing list, the rows re-render and the counter reads `Deleted: 1`. Verified by the Rust test `real_list_apk_lists_notes_and_deletes_via_dialog` |
+
+Milestone 13 adds **type correctness and app-implemented
+adapters**: array objects record their component type, so
+`instance-of` / `check-cast` answer for array types by the real
+rules (covariant reference components, invariant primitives,
+nested arrays) and `aput-object` performs the runtime store
+check (`ArrayStoreException`); a `ListView` adapter implemented
+in the app's own DEX code (a `BaseAdapter` subclass) renders its
+real rows and reports its real `getItemId` values on taps (its
+`getView` is not called by the text renderer — rows are
+materialised from the item, as in milestone 12); and
+`const-method-handle` / `const-method-type` /
+`invoke-polymorphic` execute for `MethodHandle.invoke` /
+`invokeExact` on the exact-signature path (method and field
+handles created by `const-method-handle`), with named halts —
+never silent wrong results — for adaptation shapes,
+`Lookup`-produced handles, and VarHandle operations.
 
 Milestone 12 adds the **list-shaped framework layer**:
 `android.widget.ArrayAdapter` as a real object (constructors over

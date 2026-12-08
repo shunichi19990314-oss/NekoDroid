@@ -892,6 +892,16 @@ fn remap_insns(insns: &mut [u16], maps: &Remap) {
                 _ => {}
             }
         }
+        // invoke-polymorphic (45cc/4rcc) carries its call-site proto
+        // index in the fourth unit (fork milestone 13).
+        if matches!(
+            insn.op,
+            opcodes::INVOKE_POLYMORPHIC | opcodes::INVOKE_POLYMORPHIC_RANGE
+        ) && pc + 3 < insns.len()
+        {
+            let w = &mut insns[pc + 3];
+            *w = maps.get(maps.protos, *w as u32) as u16;
+        }
         pc += size;
     }
 }

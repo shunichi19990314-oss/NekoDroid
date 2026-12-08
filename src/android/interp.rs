@@ -502,6 +502,35 @@ impl Vm {
                 self.set_reg(frame_idx, insn.a, obj)?;
                 self.stack[frame_idx].pc += insn.size;
             }
+            opcodes::CONST_METHOD_HANDLE => {
+                // format 21c: vA = a MethodHandle object for
+                // method_handle@BBBB (fork milestone 13). The object
+                // records the handle kind and its field/method index;
+                // `invoke-polymorphic` dispatches through it.
+                let Some(handle) = self.dex.method_handles.get(insn.b as usize) else {
+                    return Err(AndroidError::Vm(format!(
+                        "bad method handle idx {}",
+                        insn.b
+                    )));
+                };
+                let (kind, target) = (handle.kind, handle.field_or_method_idx);
+                let obj = self.host.alloc_method_handle(kind, target);
+                self.set_reg(frame_idx, insn.a, obj)?;
+                self.stack[frame_idx].pc += insn.size;
+            }
+            opcodes::CONST_METHOD_TYPE => {
+                // format 21c: vA = a MethodType object for
+                // proto@BBBB (fork milestone 13).
+                let Some(proto) = self.dex.protos.get(insn.b as usize).cloned() else {
+                    return Err(AndroidError::Vm(format!(
+                        "bad proto idx {}",
+                        insn.b
+                    )));
+                };
+                let obj = self.host.alloc_method_type(proto);
+                self.set_reg(frame_idx, insn.a, obj)?;
+                self.stack[frame_idx].pc += insn.size;
+            }
             opcodes::NEW_INSTANCE => {
                 let ty = self
                     .dex
@@ -579,8 +608,15 @@ impl Vm {
                         .cloned()
                         .unwrap_or_default();
                     if !self.value_is_instance(v, &target) {
+                        // The source renders as its runtime type —
+                        // for an array with a recorded component, the
+                        // real array type (milestone 13), not the
+                        // generic "array" of earlier milestones.
                         let src = if self.host.is_array_ref(v) {
-                            "array".to_string()
+                            match self.host.array_component(v) {
+                                Some(comp) => java_type_name(&format!("[{comp}")),
+                                None => "array".to_string(),
+                            }
                         } else {
                             crate::android::hle::dotted_name(
                                 &self.host.class_of(v).unwrap_or_default(),
@@ -590,7 +626,7 @@ impl Vm {
                             class: "Ljava/lang/ClassCastException;".into(),
                             message: format!(
                                 "{src} cannot be cast to {}",
-                                crate::android::hle::dotted_name(&target)
+                                java_type_name(&target)
                             ),
                         });
                     }
@@ -619,7 +655,15 @@ impl Vm {
                 } else {
                     Value::Int(0)
                 };
-                let arr = self.host.alloc_array_with(len, fill);
+                // Record the component type (milestone 13): the
+                // type operand is the array descriptor; stripping
+                // one '[' leaves the component.
+                let component = self
+                    .dex
+                    .types
+                    .get(insn.c as usize)
+                    .and_then(|d| d.strip_prefix('[').map(str::to_string));
+                let arr = self.host.alloc_array_typed(len, fill, component);
                 self.set_reg(frame_idx, insn.a, arr)?;
                 self.stack[frame_idx].pc += insn.size;
             }
@@ -680,6 +724,35 @@ impl Vm {
                 let arr = self.reg(frame_idx, insn.b)?;
                 let idx = self.reg(frame_idx, insn.c)?.as_int();
                 self.check_array_access(arr, idx)?;
+                // `aput-object` into an array with a recorded
+                // reference component performs the runtime store
+                // check (milestone 13): a value that is not an
+                // instance of the component type raises a catchable
+                // ArrayStoreException, as ART does. Untracked arrays
+                // and primitive components (impossible for
+                // aput-object in verified code) skip the check.
+                if op == opcodes::APUT_OBJECT && !is_null(val) {
+                    if let Some(comp) = self.host.array_component(arr) {
+                        if !is_primitive_desc(&comp) && !self.value_is_instance(val, &comp) {
+                            let src = match self.host.class_of(val) {
+                                Some(c) => java_type_name(&c),
+                                None if self.host.is_array_ref(val) => self
+                                    .host
+                                    .array_component(val)
+                                    .map(|c| java_type_name(&format!("[{c}")))
+                                    .unwrap_or_else(|| "array".to_string()),
+                                None => "java.lang.Object".to_string(),
+                            };
+                            return Err(AndroidError::Throw {
+                                class: "Ljava/lang/ArrayStoreException;".into(),
+                                message: format!(
+                                    "{src} cannot be stored in an array of type {}",
+                                    java_type_name(&format!("[{comp}"))
+                                ),
+                            });
+                        }
+                    }
+                }
                 let _ = self.host.array_set(arr, idx, val);
                 self.stack[frame_idx].pc += insn.size;
             }
@@ -1093,6 +1166,12 @@ impl Vm {
             opcodes::INVOKE_CUSTOM_RANGE => {
                 self.exec_invoke_custom(frame_idx, &insn, true)?;
             }
+            opcodes::INVOKE_POLYMORPHIC => {
+                self.exec_invoke_polymorphic(frame_idx, &insn, false)?;
+            }
+            opcodes::INVOKE_POLYMORPHIC_RANGE => {
+                self.exec_invoke_polymorphic(frame_idx, &insn, true)?;
+            }
             _ => {
                 self.halted = true;
                 self.halt_reason = Some(format!(
@@ -1484,20 +1563,29 @@ impl Vm {
 
     /// `instance-of` semantics for a reference value against a target
     /// type descriptor (milestone 5). Null is never an instance.
-    /// Arrays: per the Java spec an array is an instance of `Object`,
-    /// `Cloneable`, and `Serializable`; the HLE heap does not record
-    /// an array's component type, so array-to-array checks answer
-    /// false (documented limit). Non-array objects against an array
-    /// target are false.
+    ///
+    /// Arrays (fork milestone 13): an array whose component type was
+    /// recorded at creation answers by the real Java rules — an
+    /// array is an instance of `Object`, `Cloneable`, and
+    /// `Serializable`, and of an array type `[T` exactly when its
+    /// component type is assignable to `T` (reference components
+    /// covariantly, primitive components only identically, nested
+    /// arrays recursively). Arrays whose creation path recorded no
+    /// component keep the milestone-5 answers (the three supertypes
+    /// are true, array targets false). Non-array objects against an
+    /// array target are false.
     fn value_is_instance(&self, v: Value, target: &str) -> bool {
         if is_null(v) {
             return false;
         }
         if self.host.is_array_ref(v) {
-            return matches!(
-                target,
-                "Ljava/lang/Object;" | "Ljava/lang/Cloneable;" | "Ljava/io/Serializable;"
-            );
+            return match self.host.array_component(v) {
+                Some(component) => self.array_type_is_a(&component, target),
+                None => matches!(
+                    target,
+                    "Ljava/lang/Object;" | "Ljava/lang/Cloneable;" | "Ljava/io/Serializable;"
+                ),
+            };
         }
         if target.starts_with('[') {
             return false;
@@ -1506,6 +1594,57 @@ impl Vm {
             Some(rc) => self.class_is_a(&rc, target),
             None => false,
         }
+    }
+
+    /// Is an array with component descriptor `component` an instance
+    /// of `target`? (fork milestone 13; see `value_is_instance`).
+    fn array_type_is_a(&self, component: &str, target: &str) -> bool {
+        match target {
+            "Ljava/lang/Object;" | "Ljava/lang/Cloneable;" | "Ljava/io/Serializable;" => {
+                true
+            }
+            _ if target.starts_with('[') => {
+                self.component_is_a(component, &target[1..])
+            }
+            _ => false,
+        }
+    }
+
+    /// Component-to-component assignability between two type
+    /// descriptors (fork milestone 13): primitives only to
+    /// themselves, a primitive never to or from a reference, and
+    /// reference descriptors (classes or arrays) by
+    /// `type_desc_is_a`.
+    fn component_is_a(&self, src: &str, dst: &str) -> bool {
+        let src_prim = is_primitive_desc(src);
+        let dst_prim = is_primitive_desc(dst);
+        match (src_prim, dst_prim) {
+            (true, true) => src == dst,
+            (false, false) => self.type_desc_is_a(src, dst),
+            _ => false,
+        }
+    }
+
+    /// Assignability between two reference type descriptors, either
+    /// of which may be an array descriptor (fork milestone 13).
+    fn type_desc_is_a(&self, src: &str, dst: &str) -> bool {
+        if src == dst {
+            return true;
+        }
+        if let Some(src_comp) = src.strip_prefix('[') {
+            // The source is an array type.
+            if let Some(dst_comp) = dst.strip_prefix('[') {
+                return self.component_is_a(src_comp, dst_comp);
+            }
+            return matches!(
+                dst,
+                "Ljava/lang/Object;" | "Ljava/lang/Cloneable;" | "Ljava/io/Serializable;"
+            );
+        }
+        if dst.starts_with('[') {
+            return false;
+        }
+        self.class_is_a(src, dst)
     }
 
     /// Call a method resolved through the hierarchy starting at
@@ -1645,7 +1784,13 @@ impl Vm {
                 elems.push(self.reg(frame_idx, *r)?);
             }
         }
-        Ok(self.host.alloc_array_elems(elems))
+        // Record the component type (milestone 13), as in new-array.
+        let component = self
+            .dex
+            .types
+            .get(type_idx as usize)
+            .and_then(|d| d.strip_prefix('[').map(str::to_string));
+        Ok(self.host.alloc_array_elems_typed(elems, component))
     }
 
     /// Execute `fill-array-data`: copy the payload at `pc + offset` into
@@ -2092,6 +2237,371 @@ impl Vm {
         })
     }
 
+    /// Halt with a report naming an `invoke-polymorphic` shape this
+    /// VM does not implement (fork milestone 13), in the
+    /// `unsupported_custom` style: the halt reason carries the
+    /// specifics, never a silent wrong result.
+    fn unsupported_polymorphic(
+        &mut self,
+        frame_idx: usize,
+        insn: &Insn,
+        what: &str,
+    ) -> Result<()> {
+        self.halted = true;
+        self.halt_reason = Some(format!(
+            "unsupported invoke-polymorphic: {what} (at pc={})",
+            self.stack[frame_idx].pc
+        ));
+        Err(AndroidError::UnimplementedOpcode {
+            op: insn.op,
+            pc: self.stack[frame_idx].pc as u32,
+        })
+    }
+
+    /// Execute `invoke-polymorphic` / `invoke-polymorphic/range`
+    /// (fork milestone 13).
+    ///
+    /// The referenced method must be
+    /// `java.lang.invoke.MethodHandle.invoke` or `invokeExact` —
+    /// the only signature-polymorphic methods DEX code calls this
+    /// way (VarHandle operations name a different class and halt
+    /// with a named report). The receiver must be a `MethodHandle`
+    /// object created by `const-method-handle` in this VM; handles
+    /// obtained any other way (a `MethodHandles.Lookup` result, say)
+    /// are not modelled and halt with a named report.
+    ///
+    /// Coverage: the *exact-signature* path, which is what
+    /// `invokeExact` means and what `invoke` reduces to when the
+    /// call-site signature already matches the handle's target —
+    /// invoke-static / invoke-instance / invoke-interface /
+    /// invoke-direct / invoke-constructor method handles dispatched
+    /// like the corresponding ordinary invokes (virtual resolution
+    /// for instance handles, exact for direct and private ones,
+    /// constructor handles yielding the new instance), and the four
+    /// field-access handle kinds (static/instance get/put) served
+    /// from the host field stores. Anything needing type adaptation
+    /// (boxing, widening, arity spreading — `asVarargsCollector`
+    /// shapes) mismatches the target signature and halts with a
+    /// named report instead of guessing.
+    fn exec_invoke_polymorphic(
+        &mut self,
+        frame_idx: usize,
+        insn: &Insn,
+        range: bool,
+    ) -> Result<()> {
+        use crate::android::dex::HandleKind;
+        let Some(method) = self.dex.method_id(insn.b).cloned() else {
+            return Err(AndroidError::Vm(format!("bad method idx {}", insn.b)));
+        };
+        if method.class != "Ljava/lang/invoke/MethodHandle;"
+            || !matches!(method.name.as_str(), "invoke" | "invokeExact")
+        {
+            return self.unsupported_polymorphic(
+                frame_idx,
+                insn,
+                &format!(
+                    "{}->{} is not a MethodHandle invoke",
+                    crate::android::hle::dotted_name(&method.class),
+                    method.name
+                ),
+            );
+        }
+        let Some(site_proto) = self.dex.protos.get(insn.h as usize).cloned() else {
+            return Err(AndroidError::Vm(format!("bad proto idx {}", insn.h)));
+        };
+
+        // The instruction's arguments as logical values (the handle
+        // first, then the call arguments), wide pairs collapsed as
+        // in `do_invoke_with_regs`.
+        let arg_regs: Vec<u32> = if range {
+            (0..insn.a).map(|i| insn.c + i).collect()
+        } else {
+            collect_arg_regs(insn)
+        };
+        let mut args = Vec::new();
+        let mut i = 0;
+        while i < arg_regs.len() {
+            let v = self.reg(frame_idx, arg_regs[i])?;
+            let wide = matches!(v, Value::Wide(_));
+            args.push(v);
+            i += if wide { 2 } else { 1 };
+        }
+        let Some(recv) = args.first().copied() else {
+            return Err(AndroidError::Vm(
+                "invoke-polymorphic without a receiver".into(),
+            ));
+        };
+        if is_null(recv) {
+            return Err(npe_throw("invoke on a null MethodHandle"));
+        }
+        let Some((kind, target_idx)) = self.host.method_handle(recv) else {
+            return self.unsupported_polymorphic(
+                frame_idx,
+                insn,
+                "the receiver is not a MethodHandle created by const-method-handle",
+            );
+        };
+        let call_args = &args[1..];
+
+        // ---- field-access handle kinds ----------------------------
+        if kind.is_field() {
+            let Some(field) = self.dex.fields.get(target_idx as usize).cloned() else {
+                return Err(AndroidError::Vm(format!(
+                    "bad field idx {target_idx}"
+                )));
+            };
+            let arity_ok = match kind {
+                HandleKind::StaticGet => {
+                    call_args.is_empty() && site_proto.return_type == field.type_desc
+                }
+                HandleKind::StaticPut => {
+                    call_args.len() == 1
+                        && site_proto.parameters.len() == 1
+                        && site_proto.parameters[0] == field.type_desc
+                }
+                HandleKind::InstanceGet => {
+                    call_args.len() == 1 && site_proto.return_type == field.type_desc
+                }
+                HandleKind::InstancePut => {
+                    call_args.len() == 2
+                        && site_proto.parameters.len() == 2
+                        && site_proto.parameters[1] == field.type_desc
+                }
+                _ => false,
+            };
+            if !arity_ok {
+                return self.unsupported_polymorphic(
+                    frame_idx,
+                    insn,
+                    &format!(
+                        "field handle {} {} does not match the call-site signature",
+                        crate::android::hle::dotted_name(&field.class),
+                        field.name
+                    ),
+                );
+            }
+            match kind {
+                HandleKind::StaticGet => {
+                    if !self.init_class_for(frame_idx, &field.class)? {
+                        return Ok(());
+                    }
+                    self.result = self.host.get_static(target_idx);
+                }
+                HandleKind::StaticPut => {
+                    if !self.init_class_for(frame_idx, &field.class)? {
+                        return Ok(());
+                    }
+                    self.host.set_static(target_idx, call_args[0]);
+                }
+                HandleKind::InstanceGet => {
+                    let obj = call_args[0];
+                    if is_null(obj) {
+                        return Err(npe_throw("field read on a null reference"));
+                    }
+                    self.result = self.host.get_field(obj, target_idx);
+                }
+                HandleKind::InstancePut => {
+                    let obj = call_args[0];
+                    if is_null(obj) {
+                        return Err(npe_throw("field write on a null reference"));
+                    }
+                    self.host.set_field(obj, target_idx, call_args[1]);
+                }
+                _ => unreachable!("field kinds checked above"),
+            }
+            self.stack[frame_idx].pc += insn.size;
+            return Ok(());
+        }
+
+        // ---- method handle kinds ----------------------------------
+        let Some(target) = self.dex.methods.get(target_idx as usize).cloned() else {
+            return Err(AndroidError::Vm(format!(
+                "bad method idx {target_idx}"
+            )));
+        };
+        // The signature the call site must present exactly: for
+        // instance kinds the receiver leads (its declared type at
+        // the call site may be the method's class or any supertype —
+        // only its position is checked); a constructor handle yields
+        // the constructed class.
+        let (expected_params, expected_ret): (Vec<String>, &str) = match kind {
+            HandleKind::InvokeStatic | HandleKind::InvokeConstructor => {
+                let ret = if kind == HandleKind::InvokeConstructor {
+                    target.class.as_str()
+                } else {
+                    target.proto.return_type.as_str()
+                };
+                (target.proto.parameters.clone(), ret)
+            }
+            HandleKind::InvokeInstance
+            | HandleKind::InvokeInterface
+            | HandleKind::InvokeDirect => {
+                let mut p = vec![target.class.clone()];
+                p.extend(target.proto.parameters.iter().cloned());
+                (p, target.proto.return_type.as_str())
+            }
+            _ => {
+                return self.unsupported_polymorphic(
+                    frame_idx,
+                    insn,
+                    &format!("handle kind {kind:?}"),
+                )
+            }
+        };
+        let signature_ok = site_proto.return_type == expected_ret
+            && site_proto.parameters.len() == expected_params.len()
+            && site_proto
+                .parameters
+                .iter()
+                .zip(expected_params.iter())
+                .enumerate()
+                .all(|(i, (got, want))| {
+                    // The leading receiver slot of an instance handle
+                    // accepts any reference type (the call site names
+                    // the static receiver type; dispatch checks the
+                    // object itself).
+                    if i == 0
+                        && matches!(
+                            kind,
+                            HandleKind::InvokeInstance
+                                | HandleKind::InvokeInterface
+                                | HandleKind::InvokeDirect
+                        )
+                    {
+                        !is_primitive_desc(got)
+                    } else {
+                        got == want
+                    }
+                });
+        if !signature_ok {
+            return self.unsupported_polymorphic(
+                frame_idx,
+                insn,
+                &format!(
+                    "signature adaptation for {}->{} (call site ({} ){} vs handle ({} ){})",
+                    crate::android::hle::dotted_name(&target.class),
+                    target.name,
+                    site_proto.parameters.join(""),
+                    site_proto.return_type,
+                    expected_params.join(""),
+                    expected_ret
+                ),
+            );
+        }
+
+        let invoke_pc = self.stack[frame_idx].pc;
+        match kind {
+            HandleKind::InvokeStatic => {
+                if !self.init_class_for(frame_idx, &target.class)? {
+                    return Ok(());
+                }
+                let Some(em) = find_encoded(&self.dex, target_idx).cloned() else {
+                    return self.unsupported_polymorphic(
+                        frame_idx,
+                        insn,
+                        &format!(
+                            "static target {}->{} has no DEX body",
+                            crate::android::hle::dotted_name(&target.class),
+                            target.name
+                        ),
+                    );
+                };
+                let Some(code) = em.code.clone() else {
+                    return self.unsupported_polymorphic(frame_idx, insn, "abstract static target");
+                };
+                self.stack[frame_idx].pc += insn.size;
+                self.push_frame(em.method_idx, code, call_args, invoke_pc)?;
+                Ok(())
+            }
+            HandleKind::InvokeInstance | HandleKind::InvokeInterface => {
+                let obj = call_args.first().copied().unwrap_or(Value::Obj(0));
+                if is_null(obj) {
+                    return Err(npe_throw("invoke on a null receiver"));
+                }
+                let exact = find_encoded(&self.dex, target_idx).cloned();
+                let is_private = exact
+                    .as_ref()
+                    .is_some_and(|em| em.access_flags & 0x0002 != 0);
+                let resolved = if is_private {
+                    exact.clone()
+                } else {
+                    self.host
+                        .class_of(obj)
+                        .and_then(|rc| self.resolve_dispatch(&rc, &target))
+                        .or(exact)
+                };
+                let Some(em) = resolved.filter(|em| em.code.is_some()) else {
+                    return self.unsupported_polymorphic(
+                        frame_idx,
+                        insn,
+                        &format!(
+                            "instance target {}->{} has no DEX body",
+                            crate::android::hle::dotted_name(&target.class),
+                            target.name
+                        ),
+                    );
+                };
+                let code = em.code.clone().expect("checked above");
+                self.stack[frame_idx].pc += insn.size;
+                self.push_frame(em.method_idx, code, call_args, invoke_pc)?;
+                Ok(())
+            }
+            HandleKind::InvokeDirect => {
+                let Some(em) = find_encoded(&self.dex, target_idx).cloned() else {
+                    return self.unsupported_polymorphic(
+                        frame_idx,
+                        insn,
+                        &format!(
+                            "direct target {}->{} has no DEX body",
+                            crate::android::hle::dotted_name(&target.class),
+                            target.name
+                        ),
+                    );
+                };
+                let Some(code) = em.code.clone() else {
+                    return self.unsupported_polymorphic(frame_idx, insn, "abstract direct target");
+                };
+                self.stack[frame_idx].pc += insn.size;
+                self.push_frame(em.method_idx, code, call_args, invoke_pc)?;
+                Ok(())
+            }
+            HandleKind::InvokeConstructor => {
+                // Constructing a class is an active use: run its
+                // <clinit> first, as `new-instance` does.
+                if !self.init_class_for(frame_idx, &target.class)? {
+                    return Ok(());
+                }
+                let Some(em) = find_encoded(&self.dex, target_idx).cloned() else {
+                    return self.unsupported_polymorphic(
+                        frame_idx,
+                        insn,
+                        &format!(
+                            "constructor target {}->{} has no DEX body",
+                            crate::android::hle::dotted_name(&target.class),
+                            target.name
+                        ),
+                    );
+                };
+                let Some(code) = em.code.clone() else {
+                    return self.unsupported_polymorphic(frame_idx, insn, "abstract constructor target");
+                };
+                // Like a constructor method reference (milestone 8):
+                // build the instance, run <init>, and yield the
+                // instance through the frame's return override.
+                let obj = self.host.alloc_instance(target.class.clone());
+                let mut full_args = vec![obj];
+                full_args.extend_from_slice(call_args);
+                self.stack[frame_idx].pc += insn.size;
+                self.push_frame(em.method_idx, code, &full_args, invoke_pc)?;
+                if let Some(top) = self.stack.last_mut() {
+                    top.return_override = Some(obj);
+                }
+                Ok(())
+            }
+            _ => unreachable!("handle kinds dispatched above"),
+        }
+    }
+
     /// Format one dynamic argument of a string concatenation the way
     /// `StringConcatFactory` would: primitives by their own value,
     /// objects through `String.valueOf` semantics (the host's
@@ -2349,6 +2859,121 @@ impl Vm {
         true
     }
 
+    /// Resolve a method on `recv` to a concrete DEX body through
+    /// the milestone-5/10 dispatch (class chain, then interface
+    /// defaults), returning its method index and code. `None` when
+    /// no DEX body implements it — framework methods and abstract
+    /// declarations included. Shared by the between-batches host
+    /// callers (`call_to_string`, the adapter snapshot).
+    fn dex_body_for(
+        &self,
+        recv: Value,
+        name: &str,
+        params: &[&str],
+        ret: &str,
+    ) -> Option<(u32, CodeItem)> {
+        let class = self.host.class_of(recv)?;
+        let probe = crate::android::dex::MethodId {
+            class: class.clone(),
+            proto: crate::android::dex::ProtoId {
+                shorty: String::new(),
+                return_type: ret.to_string(),
+                parameters: params.iter().map(|s| s.to_string()).collect(),
+            },
+            name: name.to_string(),
+        };
+        let em = self.resolve_dispatch(&class, &probe)?;
+        if em.access_flags & 0x0400 != 0 {
+            return None; // abstract declaration only
+        }
+        let code = em.code.clone()?;
+        Some((em.method_idx, code))
+    }
+
+    /// Call a DEX-implemented method on `recv` from the host,
+    /// between batches, and return its result (fork milestone 13).
+    /// `args` includes the receiver first. Returns `None` when the
+    /// method has no DEX body or the call faults — a fault is
+    /// swallowed the way `call_to_string` swallows a throwing
+    /// `toString` (the halt state is cleared), because these calls
+    /// serve rendering and must never take the app down.
+    pub fn call_dex_method_result(
+        &mut self,
+        recv: Value,
+        name: &str,
+        params: &[&str],
+        ret: &str,
+        args: &[Value],
+    ) -> Option<Value> {
+        let (method_idx, code) = self.dex_body_for(recv, name, params, ret)?;
+        if self.push_frame(method_idx, code, args, 0).is_err() {
+            return None;
+        }
+        self.halted = false;
+        self.halt_reason = None;
+        let _ = self.run_batch(100_000);
+        if self.halt_reason.is_some() {
+            self.halt_reason = None;
+            self.halted = true;
+            return None;
+        }
+        Some(self.result)
+    }
+
+    /// Snapshot the rows of a `ListView` adapter implemented in DEX
+    /// code (fork milestone 13): invoke the adapter's real
+    /// `getCount()` and `getItem(int)` through the VM, plus its
+    /// `getItemId(int)` when the adapter's hierarchy actually
+    /// overrides it with a DEX body (otherwise the ids are the
+    /// positions, `BaseAdapter`'s default). Returns `None` when the
+    /// adapter does not implement the count/item pair in DEX — the
+    /// caller then renders no rows for it. `getView` is *not*
+    /// called: rows are materialised as text from the item, exactly
+    /// the milestone-12 approximation (see MILESTONE.md).
+    pub fn call_adapter_snapshot(
+        &mut self,
+        adapter: Value,
+    ) -> Option<(Vec<Value>, Vec<i64>)> {
+        let count = self
+            .call_dex_method_result(adapter, "getCount", &[], "I", &[adapter])?
+            .as_int();
+        if !(0..=100_000).contains(&count) {
+            return None;
+        }
+        let mut items = Vec::with_capacity(count as usize);
+        for i in 0..count {
+            let item = self.call_dex_method_result(
+                adapter,
+                "getItem",
+                &["I"],
+                "Ljava/lang/Object;",
+                &[adapter, Value::Int(i)],
+            )?;
+            items.push(item);
+        }
+        let has_ids = self
+            .dex_body_for(adapter, "getItemId", &["I"], "J")
+            .is_some();
+        let mut ids = Vec::with_capacity(count as usize);
+        for i in 0..count {
+            let id = if has_ids {
+                self.call_dex_method_result(
+                    adapter,
+                    "getItemId",
+                    &["I"],
+                    "J",
+                    &[adapter, Value::Int(i)],
+                )
+                .map(|v| v.as_wide())
+                .unwrap_or(i as i64)
+            } else {
+                i as i64
+            };
+            ids.push(id);
+        }
+        Some((items, ids))
+    }
+
     /// Call `toString()` on `recv` from the host and return the
     /// resulting string — but only when a DEX class in the receiver's
     /// hierarchy actually overrides it (fork milestone 12). Used by
@@ -2458,6 +3083,42 @@ fn pc_i32(pc: usize) -> i32 {
 /// latter for null literals.
 fn is_null(v: Value) -> bool {
     matches!(v, Value::Obj(0) | Value::Int(0))
+}
+
+/// True for a single-letter primitive type descriptor (`Z B C D F I
+/// J S`); class descriptors start with `L` and array descriptors
+/// with `[`, and both are longer than one character.
+fn is_primitive_desc(desc: &str) -> bool {
+    desc.len() == 1 && "ZBCDFIJS".contains(desc)
+}
+
+/// A Java-source-style rendering of a type descriptor for exception
+/// messages (fork milestone 13): `Ljava/lang/String;` →
+/// `java.lang.String`, `[Ljava/lang/String;` → `java.lang.String[]`,
+/// `[[I` → `int[][]`, `J` → `long`.
+fn java_type_name(desc: &str) -> String {
+    let mut dims = 0;
+    let mut rest = desc;
+    while let Some(r) = rest.strip_prefix('[') {
+        dims += 1;
+        rest = r;
+    }
+    let base = match rest {
+        "Z" => "boolean".to_string(),
+        "B" => "byte".to_string(),
+        "C" => "char".to_string(),
+        "D" => "double".to_string(),
+        "F" => "float".to_string(),
+        "I" => "int".to_string(),
+        "J" => "long".to_string(),
+        "S" => "short".to_string(),
+        _ => crate::android::hle::dotted_name(rest),
+    };
+    let mut out = base;
+    for _ in 0..dims {
+        out.push_str("[]");
+    }
+    out
 }
 
 /// `ArithmeticException: / by zero`, the message ART uses for integer
@@ -2579,6 +3240,7 @@ fn builtin_parent(class: &str) -> Option<&'static str> {
         "Ljava/lang/ArrayIndexOutOfBoundsException;" => "Ljava/lang/IndexOutOfBoundsException;",
         "Ljava/lang/StringIndexOutOfBoundsException;" => "Ljava/lang/IndexOutOfBoundsException;",
         "Ljava/lang/ClassCastException;" => "Ljava/lang/RuntimeException;",
+        "Ljava/lang/ArrayStoreException;" => "Ljava/lang/RuntimeException;",
         "Ljava/lang/IllegalArgumentException;" => "Ljava/lang/RuntimeException;",
         "Ljava/lang/NumberFormatException;" => "Ljava/lang/IllegalArgumentException;",
         "Ljava/lang/IllegalStateException;" => "Ljava/lang/RuntimeException;",
@@ -2977,6 +3639,311 @@ mod tests {
             "Ljava/lang/RuntimeException;",
             "Ljava/lang/ArithmeticException;"
         ));
+    }
+
+    #[test]
+    fn array_instance_of_uses_component_types() {
+        // Milestone 13: arrays with a recorded component type answer
+        // instance-of by the real Java rules.
+        let mut vm = empty_vm();
+        let strings = vm
+            .host
+            .alloc_array_typed(2, Value::Obj(0), Some("Ljava/lang/String;".into()));
+        // Covariance: String[] is an Object[], a CharSequence[] (via
+        // String's interfaces), an Object, Cloneable, Serializable.
+        assert!(vm.value_is_instance(strings, "[Ljava/lang/Object;"));
+        assert!(vm.value_is_instance(strings, "[Ljava/lang/CharSequence;"));
+        assert!(vm.value_is_instance(strings, "Ljava/lang/Object;"));
+        assert!(vm.value_is_instance(strings, "Ljava/lang/Cloneable;"));
+        assert!(vm.value_is_instance(strings, "Ljava/io/Serializable;"));
+        // But not a String, not an Integer[], not a Number[].
+        assert!(!vm.value_is_instance(strings, "Ljava/lang/String;"));
+        assert!(!vm.value_is_instance(strings, "[Ljava/lang/Integer;"));
+        assert!(!vm.value_is_instance(strings, "[Ljava/lang/Number;"));
+
+        // Primitive components are invariant: int[] is only int[]
+        // (plus the three supertypes) — never long[] or Object[].
+        let ints = vm.host.alloc_array_typed(3, Value::Int(0), Some("I".into()));
+        assert!(vm.value_is_instance(ints, "[I"));
+        assert!(vm.value_is_instance(ints, "Ljava/lang/Object;"));
+        assert!(!vm.value_is_instance(ints, "[J"));
+        assert!(!vm.value_is_instance(ints, "[Ljava/lang/Object;"));
+
+        // Nested arrays recurse: String[][] is an Object[] (its
+        // component is an array, a reference type) and an Object[][].
+        let nested = vm
+            .host
+            .alloc_array_typed(1, Value::Obj(0), Some("[Ljava/lang/String;".into()));
+        assert!(vm.value_is_instance(nested, "[[Ljava/lang/String;"));
+        assert!(vm.value_is_instance(nested, "[Ljava/lang/Object;"));
+        assert!(vm.value_is_instance(nested, "[[Ljava/lang/Object;"));
+        assert!(!vm.value_is_instance(nested, "[Ljava/lang/String;"));
+        assert!(!vm.value_is_instance(nested, "[[I"));
+
+        // Untracked arrays keep the milestone-5 answers.
+        let plain = vm.host.alloc_array(1);
+        assert!(vm.value_is_instance(plain, "Ljava/lang/Object;"));
+        assert!(!vm.value_is_instance(plain, "[Ljava/lang/Object;"));
+
+        // A non-array is never an instance of an array type.
+        let s = vm.host.alloc_string("x".into());
+        assert!(!vm.value_is_instance(s, "[Ljava/lang/String;"));
+        assert!(vm.value_is_instance(s, "Ljava/lang/String;"));
+    }
+
+    /// A hand-built DEX exercising `const-method-handle`,
+    /// `const-method-type`, and `invoke-polymorphic` (milestone 13)
+    /// without going through d8: a static `(I)I` method invoked
+    /// through a handle, a constructor handle that builds a Widget
+    /// (whose `<init>` sets a field), a method-type load, and a
+    /// signature-mismatched invoke that must halt with a named
+    /// report.
+    fn handles_dex() -> DexFile {
+        use crate::android::dex::{
+            ClassDef, CodeItem, EncodedMethod, FieldId, HandleKind, MethodHandle, MethodId,
+            ProtoId,
+        };
+        let proto = |ret: &str, params: &[&str]| ProtoId {
+            shorty: String::new(),
+            return_type: ret.to_string(),
+            parameters: params.iter().map(|s| s.to_string()).collect(),
+        };
+        let code = |regs: u16, ins: u16, insns: Vec<u16>| {
+            Some(CodeItem {
+                registers_size: regs,
+                ins_size: ins,
+                outs_size: 2,
+                insns,
+                tries: Vec::new(),
+                handlers: Vec::new(),
+            })
+        };
+        DexFile {
+            data: Vec::new(),
+            strings: Vec::new(),
+            types: vec![
+                "Ljava/lang/Object;".into(),
+                "Ljava/lang/invoke/MethodHandle;".into(),
+                "Ltest/Handles;".into(),
+                "Ltest/Widget;".into(),
+            ],
+            protos: vec![
+                proto("I", &["I"]),               // 0: (I)I
+                proto("V", &[]),                  // 1: ()V
+                proto("Ltest/Widget;", &[]),      // 2: ()Ltest/Widget;
+                proto("I", &[]),                  // 3: ()I
+                proto("J", &["I"]),               // 4: (I)J
+                proto("Ljava/lang/Object;", &[]), // 5: ()Ljava/lang/Object;
+            ],
+            fields: vec![FieldId {
+                class: "Ltest/Widget;".into(),
+                type_desc: "I".into(),
+                name: "size".into(),
+            }],
+            methods: vec![
+                MethodId {
+                    class: "Ltest/Handles;".into(),
+                    name: "twice".into(),
+                    proto: proto("I", &["I"]),
+                }, // 0
+                MethodId {
+                    class: "Ljava/lang/invoke/MethodHandle;".into(),
+                    name: "invokeExact".into(),
+                    proto: proto("I", &["I"]),
+                }, // 1
+                MethodId {
+                    class: "Ltest/Handles;".into(),
+                    name: "main".into(),
+                    proto: proto("I", &[]),
+                }, // 2
+                MethodId {
+                    class: "Ltest/Widget;".into(),
+                    name: "<init>".into(),
+                    proto: proto("V", &[]),
+                }, // 3
+                MethodId {
+                    class: "Ltest/Handles;".into(),
+                    name: "makeWidget".into(),
+                    proto: proto("Ltest/Widget;", &[]),
+                }, // 4
+                MethodId {
+                    class: "Ltest/Handles;".into(),
+                    name: "badCall".into(),
+                    proto: proto("I", &[]),
+                }, // 5
+                MethodId {
+                    class: "Ltest/Handles;".into(),
+                    name: "loadType".into(),
+                    proto: proto("Ljava/lang/Object;", &[]),
+                }, // 6
+            ],
+            classes: vec![
+                ClassDef {
+                    descriptor: "Ltest/Handles;".into(),
+                    access_flags: 0x1,
+                    superclass: Some("Ljava/lang/Object;".into()),
+                    interfaces: Vec::new(),
+                    class_data_off: 0,
+                    static_fields: Vec::new(),
+                    static_values: Vec::new(),
+                    direct_methods: vec![
+                        // twice(v1) = v1 + v1 via add-int/2addr
+                        // (12x); the arg lands in v1. (The 23x
+                        // binop family is not used here: this
+                        // codebase's decoder gives it a three-unit
+                        // fixture encoding — a pre-existing quirk
+                        // the hand-built fixtures share; real d8
+                        // output reaches the same ops through the
+                        // lit8/2addr forms.)
+                        EncodedMethod {
+                            method_idx: 0,
+                            access_flags: 0x9,
+                            code: code(2, 1, vec![0x11b0, 0x010f]),
+                        },
+                        // main: const/16 v0, 21; const-method-handle
+                        // v1, @0; invoke-polymorphic {v1, v0},
+                        // invokeExact@1, proto@0; move-result v2;
+                        // return v2.
+                        EncodedMethod {
+                            method_idx: 2,
+                            access_flags: 0x9,
+                            code: code(
+                                3,
+                                0,
+                                vec![
+                                    0x0013, 0x0015, 0x01fe, 0x0000, 0x20fa, 0x0001, 0x0001,
+                                    0x0000, 0x020a, 0x020f,
+                                ],
+                            ),
+                        },
+                        // makeWidget: const-method-handle v0, @1;
+                        // invoke-polymorphic {v0}, invokeExact@1,
+                        // proto@2; move-result-object v1; return v1.
+                        EncodedMethod {
+                            method_idx: 4,
+                            access_flags: 0x9,
+                            code: code(
+                                2,
+                                0,
+                                vec![
+                                    0x00fe, 0x0001, 0x10fa, 0x0001, 0x0000, 0x0002, 0x010c,
+                                    0x0111,
+                                ],
+                            ),
+                        },
+                        // badCall: like main, but the call-site proto
+                        // is (I)J while the handle target is (I)I.
+                        EncodedMethod {
+                            method_idx: 5,
+                            access_flags: 0x9,
+                            code: code(
+                                3,
+                                0,
+                                vec![
+                                    0x0013, 0x0005, 0x01fe, 0x0000, 0x20fa, 0x0001, 0x0001,
+                                    0x0004, 0x000f,
+                                ],
+                            ),
+                        },
+                        // loadType: const-method-type v0, proto@0;
+                        // return-object v0.
+                        EncodedMethod {
+                            method_idx: 6,
+                            access_flags: 0x9,
+                            code: code(1, 0, vec![0x00ff, 0x0000, 0x0011]),
+                        },
+                    ],
+                    virtual_methods: Vec::new(),
+                },
+                ClassDef {
+                    descriptor: "Ltest/Widget;".into(),
+                    access_flags: 0x1,
+                    superclass: Some("Ljava/lang/Object;".into()),
+                    interfaces: Vec::new(),
+                    class_data_off: 0,
+                    static_fields: Vec::new(),
+                    static_values: Vec::new(),
+                    direct_methods: vec![
+                        // <init>: const/4 v0, 7; iput v0, v1(this),
+                        // field@0; return-void.
+                        EncodedMethod {
+                            method_idx: 3,
+                            access_flags: 0x10001,
+                            code: code(2, 1, vec![0x7012, 0x105b, 0x0000, 0x000e]),
+                        },
+                    ],
+                    virtual_methods: Vec::new(),
+                },
+            ],
+            method_handles: vec![
+                MethodHandle {
+                    kind: HandleKind::InvokeStatic,
+                    field_or_method_idx: 0,
+                },
+                MethodHandle {
+                    kind: HandleKind::InvokeConstructor,
+                    field_or_method_idx: 3,
+                },
+            ],
+            call_sites: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn invoke_polymorphic_static_handle_runs_target() {
+        let mut vm = Vm::new(handles_dex());
+        vm.call_method("Ltest/Handles;", "main", &[]).expect("call");
+        let _ = vm.run_batch(10_000).expect("run");
+        assert_eq!(vm.halt_reason, None);
+        // twice(21) through the handle.
+        assert_eq!(vm.result, Value::Int(42));
+    }
+
+    #[test]
+    fn invoke_polymorphic_constructor_handle_builds_instance() {
+        let mut vm = Vm::new(handles_dex());
+        vm.call_method("Ltest/Handles;", "makeWidget", &[])
+            .expect("call");
+        let _ = vm.run_batch(10_000).expect("run");
+        assert_eq!(vm.halt_reason, None);
+        let widget = vm.result;
+        assert_eq!(
+            vm.host.class_of(widget).as_deref(),
+            Some("Ltest/Widget;")
+        );
+        // The <init> the handle dispatched to set size = 7.
+        assert_eq!(vm.host.get_field(widget, 0), Value::Int(7));
+    }
+
+    #[test]
+    fn const_method_type_loads_a_method_type_object() {
+        let mut vm = Vm::new(handles_dex());
+        vm.call_method("Ltest/Handles;", "loadType", &[])
+            .expect("call");
+        let _ = vm.run_batch(10_000).expect("run");
+        assert_eq!(vm.halt_reason, None);
+        assert_eq!(
+            vm.host.class_of(vm.result).as_deref(),
+            Some("Ljava/lang/invoke/MethodType;")
+        );
+        let proto = vm.host.method_type(vm.result).expect("method type");
+        assert_eq!(proto.return_type, "I");
+        assert_eq!(proto.parameters, vec!["I".to_string()]);
+    }
+
+    #[test]
+    fn invoke_polymorphic_signature_mismatch_halts_with_a_named_report() {
+        let mut vm = Vm::new(handles_dex());
+        vm.call_method("Ltest/Handles;", "badCall", &[]).expect("call");
+        // The named halt surfaces as an Err from the batch; the
+        // halt reason is the assertion target.
+        let _ = vm.run_batch(10_000);
+        let reason = vm.halt_reason.clone().unwrap_or_default();
+        assert!(
+            reason.contains("unsupported invoke-polymorphic")
+                && reason.contains("signature adaptation"),
+            "halt reason: {reason}"
+        );
     }
 
     #[test]

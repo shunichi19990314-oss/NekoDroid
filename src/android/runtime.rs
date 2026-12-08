@@ -571,8 +571,66 @@ impl AppRuntime {
     /// this, so what `content_view_text` / the canvas show always
     /// reflects the latest adapter state.
     fn refresh(&mut self) {
+        self.resolve_adapter_rows();
         self.resolve_row_texts();
         self.vm.host.refresh_content_text();
+    }
+
+    /// Fill the host's DEX-adapter row caches for every `ListView`
+    /// in the current content tree whose adapter is implemented in
+    /// DEX code (fork milestone 13): an app-defined `BaseAdapter`
+    /// subclass is a plain DEX object, so its `getCount()` /
+    /// `getItem(int)` / `getItemId(int)` are invoked through the VM
+    /// here, between batches (`Vm::call_adapter_snapshot`), and the
+    /// renderer then reads the cached rows exactly like an
+    /// `ArrayAdapter`'s. The snapshot is rebuilt on every refresh,
+    /// so data changes — with or without a
+    /// `notifyDataSetChanged()` call — show on the next render.
+    /// Skipped while the VM sits in an error halt.
+    fn resolve_adapter_rows(&mut self) {
+        if self.vm.halt_reason.is_some() {
+            return;
+        }
+        let Some(root) = self.vm.host.content_view else {
+            return;
+        };
+        let mut lists = Vec::new();
+        self.vm.host.collect_list_views(root, &mut lists);
+        for list_view in lists {
+            let Some(adapter) = self.vm.host.view_adapter(list_view) else {
+                continue;
+            };
+            if self.vm.host.is_hle_adapter(adapter) {
+                continue;
+            }
+            let Value::Obj(idx) = adapter else { continue };
+            let first_time = !self.vm.host.dex_adapter_items.contains_key(&idx);
+            match self.vm.call_adapter_snapshot(adapter) {
+                Some((items, ids)) => {
+                    if first_time {
+                        let class = self
+                            .vm
+                            .host
+                            .class_of(adapter)
+                            .unwrap_or_default();
+                        self.vm.host.log_line(format!(
+                            "adapter: resolved {} row(s) from DEX adapter {}",
+                            items.len(),
+                            crate::android::hle::dotted_name(&class)
+                        ));
+                    }
+                    self.vm.host.dex_adapter_items.insert(idx, items);
+                    self.vm.host.dex_adapter_ids.insert(idx, ids);
+                }
+                None => {
+                    self.vm.host.dex_adapter_items.remove(&idx);
+                    self.vm.host.dex_adapter_ids.remove(&idx);
+                }
+            }
+            if self.vm.halt_reason.is_some() {
+                return;
+            }
+        }
     }
 
     /// Fill `HleHost::row_texts` for the items of every `ListView`
@@ -672,8 +730,12 @@ impl AppRuntime {
         let row_text = self.vm.host.adapter_row_text(item);
         let row = self.vm.host.alloc_view("Landroid/widget/TextView;");
         self.vm.host.set_view_text_value(row, &row_text);
+        // The id argument is the adapter's `getItemId(position)`
+        // (milestone 13): the position itself for `ArrayAdapter`,
+        // the app's real id for a DEX-implemented adapter.
+        let item_id = self.vm.host.adapter_item_id(adapter, position);
         self.vm.host.log_line(format!(
-            "click_item: dispatching onItemClick(position={position}) to {}",
+            "click_item: dispatching onItemClick(position={position}, id={item_id}) to {}",
             crate::android::hle::dotted_name(&lclass)
         ));
         match self.vm.call_object_method(
@@ -691,7 +753,7 @@ impl AppRuntime {
                 list_view,
                 row,
                 Value::Int(position),
-                Value::Wide(position as i64),
+                Value::Wide(item_id),
             ],
         ) {
             Ok(()) => {
@@ -1902,7 +1964,7 @@ mod tests {
 
         let logs = rt.logs_text();
         assert!(
-            logs.contains("click_item: dispatching onItemClick(position=1)"),
+            logs.contains("click_item: dispatching onItemClick(position=1, id=1)"),
             "logs were: {logs}"
         );
         assert!(
@@ -1914,6 +1976,92 @@ mod tests {
             "logs were: {logs}"
         );
         assert!(logs.contains("dialog: dismiss"), "logs were: {logs}");
+    }
+
+    #[test]
+    fn real_custom_apk_uses_dex_adapter_and_array_types() {
+        // Milestone 13: an eighth real-toolchain APK
+        // (examples/real-custom/) — a task list whose adapter is
+        // the app's own BaseAdapter subclass over a Task[] (not the
+        // framework ArrayAdapter), plus array instanceof /
+        // check-cast checks in onCreate. Rows are resolved by
+        // invoking the adapter's real getCount/getItem/getItemId
+        // through the VM between batches; row text comes from
+        // Task.toString(), composed in DEX.
+        let bytes = std::fs::read("testdata/real-custom.apk")
+            .expect("testdata/real-custom.apk (rebuild: examples/real-custom/build.sh)");
+        let mut rt = AppRuntime::load(&bytes).expect("load real custom apk");
+        assert_eq!(rt.apk.package_name, "com.nekodroid.realcustom");
+        assert_eq!(
+            rt.apk.launcher_activity.as_deref(),
+            Some("Lcom/nekodroid/realcustom/MainActivity;")
+        );
+
+        let res = rt.apk.resources.as_ref().expect("resources.arsc parsed");
+        let list_id = res.id_of("id", "task_list").expect("R.id.task_list") as i32;
+        let status_id = res.id_of("id", "status").expect("R.id.status") as i32;
+
+        // 1. Launch: the status line shows the array-check results
+        //    (covariant instanceof answers + the caught bad cast),
+        //    and the rows render from the DEX adapter in order.
+        rt.launch().expect("launch");
+        let _ = rt.run_batch(100_000).expect("run");
+        assert_eq!(
+            rt.vm.halt_reason,
+            None,
+            "onCreate returns normally; logs: {}",
+            rt.logs_text()
+        );
+        assert_eq!(
+            rt.view_text(status_id).as_deref(),
+            Some("checks: true,true,false,true,cast-caught"),
+            "logs were: {}",
+            rt.logs_text()
+        );
+        assert_eq!(
+            rt.vm.host.content_view_text().as_deref(),
+            Some(
+                "checks: true,true,false,true,cast-caught\n\
+                 [x] Buy milk\n[ ] Call mom\n[ ] Read book"
+            ),
+            "logs were: {}",
+            rt.logs_text()
+        );
+
+        // 2. Tap row 1 ("Call mom"): the listener receives the
+        //    adapter's real getItemId — the task's own id (102),
+        //    not the position (1) — and shows it in the status line.
+        assert!(
+            rt.click_item(list_id, 1),
+            "row click; logs: {}",
+            rt.logs_text()
+        );
+        assert_eq!(rt.vm.halt_reason, None, "logs: {}", rt.logs_text());
+        assert_eq!(
+            rt.view_text(status_id).as_deref(),
+            Some("tapped id=102"),
+            "logs were: {}",
+            rt.logs_text()
+        );
+        assert_eq!(
+            rt.vm.host.content_view_text().as_deref(),
+            Some("tapped id=102\n[x] Buy milk\n[ ] Call mom\n[ ] Read book"),
+            "logs were: {}",
+            rt.logs_text()
+        );
+
+        // 3. Out-of-range rows are refused, not crashes.
+        assert!(!rt.click_item(list_id, 3), "position past the end");
+
+        let logs = rt.logs_text();
+        assert!(
+            logs.contains("adapter: resolved 3 row(s) from DEX adapter"),
+            "logs were: {logs}"
+        );
+        assert!(
+            logs.contains("click_item: dispatching onItemClick(position=1, id=102)"),
+            "logs were: {logs}"
+        );
     }
 
     #[test]

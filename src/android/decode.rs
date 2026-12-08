@@ -13,6 +13,9 @@ pub struct Insn {
     pub e: u32,
     pub f: u32,
     pub g: u32,
+    /// Proto index of an `invoke-polymorphic` (45cc/4rcc) call site
+    /// signature (fork milestone 13); 0 for every other format.
+    pub h: u32,
     pub raw0: u16,
     /// 64-bit literal for the `const-wide` family (0 otherwise).
     pub wide: i64,
@@ -31,6 +34,7 @@ pub fn decode(insns: &[u16], pc: usize) -> Option<Insn> {
         e: 0,
         f: 0,
         g: 0,
+        h: 0,
         raw0,
         wide: 0,
     };
@@ -458,6 +462,33 @@ pub fn decode(insns: &[u16], pc: usize) -> Option<Insn> {
             insn.b = *insns.get(pc + 1)? as u32;
             insn.c = *insns.get(pc + 2)? as u32;
             insn.size = 3;
+        }
+        opcodes::INVOKE_POLYMORPHIC => {
+            // 45cc: AAAA|op BBBB CCCC HHHH — like 35c (A = argument
+            // word count, G + the CCCC nibbles are the registers,
+            // BBBB is the method index) plus a fourth unit HHHH
+            // carrying the call-site proto index (fork milestone 13).
+            let a = ((raw0 >> 12) & 0xf) as u32;
+            let g = ((raw0 >> 8) & 0xf) as u32;
+            insn.b = *insns.get(pc + 1)? as u32;
+            let rest = *insns.get(pc + 2)?;
+            insn.h = *insns.get(pc + 3)? as u32;
+            insn.a = a;
+            insn.c = (rest & 0xf) as u32;
+            insn.d = ((rest >> 4) & 0xf) as u32;
+            insn.e = ((rest >> 8) & 0xf) as u32;
+            insn.f = ((rest >> 12) & 0xf) as u32;
+            insn.g = g;
+            insn.size = 4;
+        }
+        opcodes::INVOKE_POLYMORPHIC_RANGE => {
+            // 4rcc: AA|op BBBB CCCC HHHH — AA argument words, BBBB
+            // method index, CCCC first register, HHHH proto index.
+            insn.a = ((raw0 >> 8) & 0xff) as u32;
+            insn.b = *insns.get(pc + 1)? as u32;
+            insn.c = *insns.get(pc + 2)? as u32;
+            insn.h = *insns.get(pc + 3)? as u32;
+            insn.size = 4;
         }
         opcodes::CONST_METHOD_HANDLE | opcodes::CONST_METHOD_TYPE | opcodes::CONST_CLASS => {
             // 21c: AA|op BBBB — vAA, index@BBBB (decoded for the

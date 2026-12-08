@@ -89,6 +89,19 @@ pub struct HleHost {
     /// `ArrayAdapter.notifyDataSetChanged` drops the entries of the
     /// adapter's current items, matching Android's re-render.
     pub row_texts: std::collections::HashMap<u32, String>,
+    /// Row snapshots of `ListView` adapters implemented in DEX code
+    /// (fork milestone 13): an app-defined `BaseAdapter` subclass is
+    /// not an HLE object, so its rows cannot be read synchronously
+    /// by the renderer. The runtime fills these caches between
+    /// batches by invoking the adapter's real `getCount()` /
+    /// `getItem(int)` / `getItemId(int)` through the VM
+    /// (`Vm::call_adapter_snapshot` via `AppRuntime::refresh`), keyed
+    /// by the adapter's object index. Rebuilt on every refresh, so
+    /// a `notifyDataSetChanged()` from app code is honoured by
+    /// construction on the next render.
+    pub dex_adapter_items: std::collections::HashMap<u32, Vec<Value>>,
+    /// The `getItemId` values matching `dex_adapter_items`, same key.
+    pub dex_adapter_ids: std::collections::HashMap<u32, Vec<i64>>,
 }
 
 /// One entry of the activity stack (fork milestone 9).
@@ -143,7 +156,22 @@ pub enum HleObject {
     /// `java.lang.StringBuffer` (the two are interchangeable at HLE level).
     StringBuilder(String),
     Instance { class: String, fields: Vec<(u32, Value)> },
-    Array { len: i32, elems: Vec<Value> },
+    /// A Dalvik array. `component` is the component type descriptor
+    /// (fork milestone 13): `"Ljava/lang/String;"` for a `String[]`,
+    /// `"I"` for an `int[]`, `"[I"` for an `int[][]`. It is recorded
+    /// at creation by the paths that know the array's type
+    /// (`new-array`, `filled-new-array`, collection `toArray`,
+    /// `String.split`, …) and drives `instance-of` / `check-cast` /
+    /// `aput-object` store checks for array types. `None` for arrays
+    /// whose creation path did not record a type (host-internal
+    /// arrays, `fill-array-data` targets are covered — those are
+    /// created by `new-array` first); untracked arrays keep the
+    /// pre-milestone-13 `instance-of` answers.
+    Array {
+        len: i32,
+        elems: Vec<Value>,
+        component: Option<String>,
+    },
     /// A throwable object: exception class (a descriptor) plus the
     /// optional detail message. Created by the VM for its own faults
     /// (div-by-zero, null access, ...) and by `new`+`<init>` on the
@@ -285,6 +313,21 @@ pub enum HleObject {
         source: Option<Value>,
         items: Vec<Value>,
     },
+    /// A `java.lang.invoke.MethodHandle` produced by
+    /// `const-method-handle` (fork milestone 13): the handle kind
+    /// plus the field/method index it names, in the (merged) DEX's
+    /// tables — exactly what the DEX `method_handle_id_item`
+    /// recorded. `invoke-polymorphic` dispatches through it (see
+    /// `Vm::exec_invoke_polymorphic`).
+    MethodHandle {
+        kind: HandleKind,
+        target_idx: u32,
+    },
+    /// A `java.lang.invoke.MethodType` produced by
+    /// `const-method-type` (fork milestone 13): the proto it names,
+    /// resolved at load. Exists so code can hold and pass method
+    /// types; nothing in the current surface interprets it further.
+    MethodType(crate::android::dex::ProtoId),
     /// An `android.app.AlertDialog` (fork milestone 12): the state
     /// an `AlertDialog$Builder` accumulated, copied at `create()`.
     /// `show()` records the dialog on the host (`current_dialog`);
@@ -569,12 +612,36 @@ impl HleHost {
     /// arrays pass `Obj(0)` so unset elements read as null, not as the
     /// integer 0).
     pub fn alloc_array_with(&mut self, len: i32, fill: Value) -> Value {
+        self.alloc_array_typed(len, fill, None)
+    }
+
+    /// Allocate an array with a recorded component type descriptor
+    /// (fork milestone 13; see `HleObject::Array`). `component` is
+    /// the descriptor of one element: `"Ljava/lang/String;"` for a
+    /// `String[]`, `"I"` for an `int[]`, `"[I"` for an `int[][]`.
+    pub fn alloc_array_typed(
+        &mut self,
+        len: i32,
+        fill: Value,
+        component: Option<String>,
+    ) -> Value {
         let n = len.max(0) as usize;
         self.objects.push(HleObject::Array {
             len,
             elems: vec![fill; n],
+            component,
         });
         Value::Obj(self.objects.len() as u32)
+    }
+
+    /// The recorded component type descriptor of an array object
+    /// (fork milestone 13), or `None` when `v` is not an array or
+    /// the array's creation path did not record one.
+    pub fn array_component(&self, v: Value) -> Option<String> {
+        match &self.objects[self.obj_slot(v)?] {
+            HleObject::Array { component, .. } => component.clone(),
+            _ => None,
+        }
     }
 
     /// Allocate a throwable object of the given exception class (a
@@ -632,6 +699,12 @@ impl HleHost {
             HleObject::ArrayAdapter { .. } => {
                 Some("Landroid/widget/ArrayAdapter;".to_string())
             }
+            HleObject::MethodHandle { .. } => {
+                Some("Ljava/lang/invoke/MethodHandle;".to_string())
+            }
+            HleObject::MethodType(_) => {
+                Some("Ljava/lang/invoke/MethodType;".to_string())
+            }
             HleObject::AlertDialog(_) => Some("Landroid/app/AlertDialog;".to_string()),
             HleObject::DialogBuilder(_) => {
                 Some("Landroid/app/AlertDialog$Builder;".to_string())
@@ -662,6 +735,38 @@ impl HleHost {
     pub fn alloc_lambda(&mut self, info: LambdaInfo) -> Value {
         self.objects.push(HleObject::Lambda(info));
         Value::Obj(self.objects.len() as u32)
+    }
+
+    /// Allocate a `java.lang.invoke.MethodHandle` object for the
+    /// DEX method handle `kind`/`target_idx` (fork milestone 13,
+    /// the `const-method-handle` instruction).
+    pub fn alloc_method_handle(&mut self, kind: HandleKind, target_idx: u32) -> Value {
+        self.objects.push(HleObject::MethodHandle { kind, target_idx });
+        Value::Obj(self.objects.len() as u32)
+    }
+
+    /// The method handle behind `v` (kind + field/method index), if
+    /// `v` is a `MethodHandle` object this host created.
+    pub fn method_handle(&self, v: Value) -> Option<(HandleKind, u32)> {
+        match &self.objects[self.obj_slot(v)?] {
+            HleObject::MethodHandle { kind, target_idx } => Some((*kind, *target_idx)),
+            _ => None,
+        }
+    }
+
+    /// Allocate a `java.lang.invoke.MethodType` object for a proto
+    /// (fork milestone 13, the `const-method-type` instruction).
+    pub fn alloc_method_type(&mut self, proto: crate::android::dex::ProtoId) -> Value {
+        self.objects.push(HleObject::MethodType(proto));
+        Value::Obj(self.objects.len() as u32)
+    }
+
+    /// The proto behind a `MethodType` object, if `v` is one.
+    pub fn method_type(&self, v: Value) -> Option<crate::android::dex::ProtoId> {
+        match &self.objects[self.obj_slot(v)?] {
+            HleObject::MethodType(p) => Some(p.clone()),
+            _ => None,
+        }
     }
 
     /// The lambda data behind `v`, cloned, if `v` is a lambda object.
@@ -1003,7 +1108,10 @@ impl HleHost {
 
     /// The items of an adapter object, cloned: the live contents of
     /// its source list when it was constructed over one, else its
-    /// own store. `None` when `v` is not an adapter.
+    /// own store. For an adapter implemented in DEX code (fork
+    /// milestone 13) the runtime's between-batches snapshot
+    /// (`dex_adapter_items`) answers. `None` when `v` is not an
+    /// adapter (or no snapshot exists yet).
     pub fn adapter_items(&self, v: Value) -> Option<Vec<Value>> {
         let slot = self.obj_slot(v)?;
         match &self.objects[slot] {
@@ -1012,8 +1120,42 @@ impl HleHost {
                 ..
             } => self.collection_elements_snapshot(*list),
             HleObject::ArrayAdapter { items, .. } => Some(items.clone()),
-            _ => None,
+            _ => match v {
+                Value::Obj(idx) => self.dex_adapter_items.get(&idx).cloned(),
+                _ => None,
+            },
         }
+    }
+
+    /// True when `v` is the HLE `ArrayAdapter` object, whose items
+    /// the host reads directly. Anything else bound to a `ListView`
+    /// is treated as a DEX-implemented adapter (fork milestone 13)
+    /// and answered from the runtime's snapshot caches instead.
+    pub fn is_hle_adapter(&self, v: Value) -> bool {
+        match self.obj_slot(v) {
+            Some(slot) => matches!(self.objects[slot], HleObject::ArrayAdapter { .. }),
+            None => false,
+        }
+    }
+
+    /// The item id an adapter reports for `position` (fork
+    /// milestone 13): the `ArrayAdapter` convention is the position
+    /// itself; a DEX-implemented adapter answers from the runtime's
+    /// snapshot of its real `getItemId(int)` (falling back to the
+    /// position when the adapter does not override it or the
+    /// position is outside the snapshot).
+    pub fn adapter_item_id(&self, v: Value, position: i32) -> i64 {
+        if position < 0 {
+            return position as i64;
+        }
+        if let Value::Obj(idx) = v {
+            if let Some(ids) = self.dex_adapter_ids.get(&idx) {
+                if let Some(id) = ids.get(position as usize) {
+                    return *id;
+                }
+            }
+        }
+        position as i64
     }
 
     /// `adapter_items` without the `&mut` the general
@@ -1498,8 +1640,22 @@ impl HleHost {
 
     /// Allocate an array pre-filled with `elems` (`filled-new-array`).
     pub fn alloc_array_elems(&mut self, elems: Vec<Value>) -> Value {
+        self.alloc_array_elems_typed(elems, None)
+    }
+
+    /// `alloc_array_elems` with a recorded component type descriptor
+    /// (fork milestone 13).
+    pub fn alloc_array_elems_typed(
+        &mut self,
+        elems: Vec<Value>,
+        component: Option<String>,
+    ) -> Value {
         let len = elems.len() as i32;
-        self.objects.push(HleObject::Array { len, elems });
+        self.objects.push(HleObject::Array {
+            len,
+            elems,
+            component,
+        });
         Value::Obj(self.objects.len() as u32)
     }
 
@@ -1741,6 +1897,18 @@ impl HleHost {
                     }
                     HleObject::CollectionIter { .. } => {
                         format!("Iterator@{:x}", slot + 1)
+                    }
+                    HleObject::MethodHandle { .. } => {
+                        format!("MethodHandle@{:x}", slot + 1)
+                    }
+                    HleObject::MethodType(p) => {
+                        let mut s = String::from("(");
+                        for param in &p.parameters {
+                            s.push_str(&dotted_name(param));
+                        }
+                        s.push_str(")");
+                        s.push_str(&dotted_name(&p.return_type));
+                        s
                     }
                     HleObject::Formatter(buf) => buf.clone(),
                     HleObject::Null => "null".to_string(),
@@ -3913,7 +4081,11 @@ impl HleHost {
                 for p in pieces {
                     vals.push(self.alloc_string(p));
                 }
-                Some(self.alloc_array_elems(vals))
+                // String.split returns a String[] (milestone 13).
+                Some(self.alloc_array_elems_typed(
+                    vals,
+                    Some("Ljava/lang/String;".to_string()),
+                ))
             }
             "repeat" => {
                 let count = args.get(1)?.as_int();
@@ -3932,7 +4104,8 @@ impl HleHost {
                     .encode_utf16()
                     .map(|u| Value::Int(u as i32))
                     .collect();
-                Some(self.alloc_array_elems(units))
+                // A char[] (milestone 13 component tracking).
+                Some(self.alloc_array_elems_typed(units, Some("C".to_string())))
             }
             "subSequence" => {
                 let begin = args.get(1)?.as_int();
@@ -4558,7 +4731,12 @@ impl HleHost {
             }
             "toArray" => {
                 if method.proto.parameters.is_empty() {
-                    Some(self.alloc_array_elems(elems.clone()))
+                    // Collection.toArray() returns an Object[]
+                    // (milestone 13 component tracking).
+                    Some(self.alloc_array_elems_typed(
+                        elems.clone(),
+                        Some("Ljava/lang/Object;".to_string()),
+                    ))
                 } else {
                     let arr = *args.get(1)?;
                     let alen = self.array_len(arr).unwrap_or(-1);
@@ -4571,7 +4749,10 @@ impl HleHost {
                         }
                         Some(arr)
                     } else {
-                        Some(self.alloc_array_elems(elems.clone()))
+                        // Too small: Java allocates a fresh array of
+                        // the argument's runtime component type.
+                        let comp = self.array_component(arr);
+                        Some(self.alloc_array_elems_typed(elems.clone(), comp))
                     }
                 }
             }
@@ -4632,7 +4813,10 @@ impl HleHost {
             "size" => Some(Value::Int(elems.len() as i32)),
             "isEmpty" => Some(Value::Int(if elems.is_empty() { 1 } else { 0 })),
             "iterator" => Some(self.alloc_iterator(IterSource::SetOf(recv))),
-            "toArray" => Some(self.alloc_array_elems(elems.clone())),
+            "toArray" => Some(self.alloc_array_elems_typed(
+                elems.clone(),
+                Some("Ljava/lang/Object;".to_string()),
+            )),
             "clone" => {
                 self.objects.push(HleObject::HashSet(elems.clone()));
                 Some(Value::Obj(self.objects.len() as u32))
@@ -4834,7 +5018,10 @@ impl HleHost {
             }
             "toArray" => {
                 let elems = self.collection_elements(recv)?;
-                Some(self.alloc_array_elems(elems))
+                Some(self.alloc_array_elems_typed(
+                    elems,
+                    Some("Ljava/lang/Object;".to_string()),
+                ))
             }
             "clear" => {
                 if let Some(ms) = self.obj_slot(map) {
@@ -6021,6 +6208,7 @@ fn is_throwable_class(class: &str) -> bool {
             | "Ljava/lang/ArrayIndexOutOfBoundsException;"
             | "Ljava/lang/StringIndexOutOfBoundsException;"
             | "Ljava/lang/ClassCastException;"
+            | "Ljava/lang/ArrayStoreException;"
             | "Ljava/lang/IllegalArgumentException;"
             | "Ljava/lang/NumberFormatException;"
             | "Ljava/lang/IllegalStateException;"

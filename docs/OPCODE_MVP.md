@@ -69,7 +69,7 @@ Fork milestone 5 additions (real class hierarchy, virtual dispatch, first Activi
 
 - [x] **Class model**: class defs now parse `interfaces_off` type lists (`ClassDef.interfaces`). The hierarchy view combines DEX class defs with a built-in parent/interface table extended to the Android framework chain (`Activity` → `ContextThemeWrapper` → `ContextWrapper` → `Context` → `Object`; `View`/`ViewGroup`/`TextView`/`Button`/`LinearLayout`; `Bundle`) and the well-known `java.lang` interfaces (`String` implements `CharSequence`/`Serializable`/`Comparable`, …). `class_is_a` consults interfaces, so interface-typed catch handlers and type checks work.
 - [x] **Virtual dispatch**: `invoke-virtual` / `invoke-interface` (and `/range` forms) resolve against the receiver's runtime class, walking the superclass chain matching name + prototype — overrides win, and methods defined only on a base class are found on subclass instances. A null receiver raises `NullPointerException`. `invoke-super` starts resolution at the superclass of the calling class (anchored on the executing frame's method class — the resolved defining class when the method was itself dispatched, otherwise the reference class; documented approximation). `invoke-direct` / `invoke-static` keep exact method-idx resolution. HLE dispatch for `java`/`android` stub classes still runs first. Interface *default* methods are resolved since milestone 10 (see the milestone-10 section below).
-- [x] `instance-of` (0x20, 22c): real implementation on the hierarchy — null → 0; arrays are instances of `Object`/`Cloneable`/`Serializable` only (the heap does not record array component types, so array-to-array checks answer 0 — documented limit).
+- [x] `instance-of` (0x20, 22c): real implementation on the hierarchy — null → 0; arrays are instances of `Object`/`Cloneable`/`Serializable`, and since milestone 13 of the array types their component types make them instances of (see the milestone-13 section below).
 - [x] `check-cast` (0x1f) is no longer a soft no-op: a failed check raises a catchable `ClassCastException` ("<src> cannot be cast to <dst>") through the milestone-4 machinery.
 - [x] **Binary AXML**: `AndroidManifest.xml` is parsed for real (string pool — UTF-16 and UTF-8 — plus a start/end-element chunk walk): package name, and the activity carrying a MAIN/LAUNCHER intent-filter, resolved to a DEX descriptor. The text-manifest fixture format still works.
 - [x] **Activity launch path**: when the manifest's launcher activity is an `android.app.Activity` subclass in the DEX, `AppRuntime::launch` instantiates it and calls `onCreate(android.os.Bundle)` (a stub Bundle object) through the new virtual dispatch, logging logcat-style lines (package, activity, onCreate). Minimal real view surface in the HLE host (`HleObject::View`): `TextView.setText`/`getText`, `ViewGroup.addView`, `getChildCount`/`getChildAt` keep real state; `Activity.setContentView(View)` stores the view tree and renders its text (depth-first) to the canvas/VRAM text path. Stubbed at milestone 5: `setContentView(int)` (no XML layout inflation), `setOnClickListener` (listener recorded, never invoked — no event loop), `Bundle` getters, cosmetic view setters (`setOrientation`, `setVisibility`, …) as no-ops. The `setContentView(int)` / `findViewById` / click-delivery stubs were implemented for real in milestone 7 (below).
@@ -452,15 +452,100 @@ apps reach for after the core library.
   dialog state, and a fixture test proves the DEX-`toString` row
   path (`Lcom/nekodroid/Note;` composes `Note: milk` in DEX).
 
-Still missing (milestone 13 candidates): array component-type
-tracking for `instance-of`/`check-cast`, `invoke-polymorphic`,
-`const-method-handle`/`const-method-type` execution,
+Fork milestone 13 additions (array component types, DEX-implemented
+adapters, method handles):
+
+- [x] **Array component-type tracking**: array objects record the
+  component type descriptor of their creation site
+  (`HleObject::Array.component`): `new-array` and
+  `filled-new-array(/range)` take it from the type operand,
+  collection `toArray()` records `Object` (the `toArray(T[])`
+  fallback reuses the argument array's component, as Java does),
+  `String.split` records `String`, `toCharArray` records `char`.
+  `instance-of` now answers by the real rules for tracked arrays:
+  `String[]` is an instance of `Object[]` and `CharSequence[]`
+  (covariance through the component's hierarchy), `int[]` only of
+  `int[]` (primitive components are invariant), nested arrays
+  recurse (`String[][]` is an `Object[]` and an `Object[][]`), and
+  every array remains an instance of `Object` / `Cloneable` /
+  `Serializable`. `check-cast` uses the same predicate and renders
+  the real array type in its message (`java.lang.String[] cannot
+  be cast to java.lang.Integer[]`); `aput-object` into a tracked
+  reference-component array performs the runtime store check and
+  raises a catchable `ArrayStoreException`. Untracked arrays
+  (creation paths that record no component — host-internal arrays)
+  keep the milestone-5 answers. Multi-dimension arrays created by
+  successive `new-array` are tracked per level (each level's
+  component is the next array type); there is no `new-array`
+  variant that builds several levels at once in DEX, so nothing
+  else is needed.
+- [x] **DEX-implemented `BaseAdapter`**: a `ListView` adapter that
+  is not the HLE `ArrayAdapter` is resolved by the runtime between
+  batches (`Vm::call_adapter_snapshot`, driven from
+  `AppRuntime::refresh`): the adapter's real `getCount()` and
+  `getItem(int)` are invoked through the VM and the items cached
+  on the host (`HleHost::dex_adapter_items`), where the renderer
+  reads them exactly like an `ArrayAdapter`'s; row text still
+  comes from the item's DEX `toString()` (milestone-12 path).
+  `getItemId(int)` is invoked the same way when the adapter's
+  hierarchy overrides it with a DEX body, and `click_item`
+  delivers that real id (positions otherwise — `BaseAdapter`'s
+  default). The snapshot is rebuilt on every refresh, so
+  `notifyDataSetChanged()` is honoured by construction on the
+  next render. **Not modelled**: `getView` is never called by the
+  renderer — rows are materialised as text from the item, the
+  milestone-12 approximation (an app's own `getView` still runs
+  if the app calls it, through ordinary dispatch, but its result
+  is not what the list renders).
+- [x] **`const-method-handle` (0xfe) / `const-method-type` (0xff)**
+  execute: they allocate real `java.lang.invoke.MethodHandle` /
+  `MethodType` objects recording the DEX handle (kind + field/
+  method index) and the resolved proto respectively.
+  **`invoke-polymorphic` (0xfa) / `invoke-polymorphic/range`
+  (0xfb)** execute for `MethodHandle.invoke` / `invokeExact` when
+  the receiver is such a handle object, on the exact-signature
+  path: invoke-static / invoke-instance / invoke-interface /
+  invoke-direct handles dispatch like the corresponding ordinary
+  invokes (virtual resolution for instance handles, exact for
+  direct and private ones, `<clinit>` triggered for statics),
+  invoke-constructor handles build the instance and yield it,
+  and the four field-access handle kinds (static/instance
+  get/put) are served from the host field stores. Anything else —
+  a non-`MethodHandle` signature-polymorphic target (VarHandle
+  operations), a receiver not created by `const-method-handle`
+  (e.g. a `MethodHandles.Lookup` result, which is not modelled),
+  an unknown handle kind, or a call-site signature that does not
+  exactly match the handle's target (the type-adaptation cases:
+  boxing, widening, varargs spreading) — halts the VM with a
+  report naming the shape, never a silent wrong result. The
+  multidex merge now also remaps the instruction's proto operand
+  (fourth code unit), which the new 4-unit decode made visible.
+- [x] **Eighth real-toolchain proof**: `testdata/real-custom.apk`
+  (sources in `examples/real-custom/`, javac at `-source 8`). A
+  task list whose adapter is the app's own `BaseAdapter` subclass
+  over a `Task[]`, plus array type checks in `onCreate`. The Rust
+  test `real_custom_apk_uses_dex_adapter_and_array_types` asserts:
+  launch → status `checks: true,true,false,true,cast-caught` and
+  rows `[x] Buy milk` / `[ ] Call mom` / `[ ] Read book` rendered
+  from the DEX adapter; tap row 1 → the listener receives the
+  adapter's real `getItemId` and the status reads
+  `tapped id=102`. Five new VM unit tests cover the array
+  `instance-of` matrix and the handle paths (static invoke,
+  constructor invoke, method-type load, and the named halt on a
+  signature mismatch) against a hand-built DEX.
+
+Still missing (milestone 14 candidates):
 `java.util.LinkedList` / `TreeMap` / `TreeSet`, `StringBuilder`
 insert/delete/reverse, layout geometry (the inflater is
 text-only), implicit-intent resolution, launch modes
 (`singleTop`, `CLEAR_TOP`), `onStart`/`onStop`/`onDestroy`,
-persistent (disk-backed) SharedPreferences, a DEX-implemented
-`BaseAdapter` row path, dialog `getButton`, menus and
-`getSystemService`.
+persistent (disk-backed) SharedPreferences, dialog `getButton`,
+menus and `getSystemService`, `MethodHandles.Lookup` /
+`VarHandle` / method-handle type adaptation, and the 23x binop
+decoder's three-unit fixture encoding (a pre-existing upstream
+quirk: real DEX packs the two register operands into one code
+unit; the hand-built fixtures encode the three-unit form, and
+real d8 output reaches the same operations through the
+lit8/2addr forms in every app tested so far).
 
 Unimplemented opcodes log op+pc and halt the VM cleanly.

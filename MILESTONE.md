@@ -911,3 +911,129 @@ passes (the demo gained the dialog panel and a Tap-row control).
 - Implicit-intent resolution, launch modes, `onStart`/`onStop`/
   `onDestroy`, disk-persisted SharedPreferences, layout
   geometry — unchanged from the milestone-11 list.
+
+## Milestone 13 — array component types, DEX-implemented adapters, method handles
+
+All three of the longest-standing correctness holes from the
+milestone-12 list, closed in one milestone:
+
+- **Array component types** (`hle.rs`, `interp.rs`):
+  `HleObject::Array` gained a `component: Option<String>` — the
+  component type descriptor recorded at creation. `new-array`
+  and `filled-new-array(/range)` take it from the type operand;
+  collection `toArray()` records `Object` (and the
+  `toArray(T[])` too-small fallback reuses the argument array's
+  component, as Java does); `String.split` records `String`;
+  `toCharArray` records `char`. `Vm::value_is_instance` was
+  rewritten around two helpers (`array_type_is_a`,
+  `component_is_a`/`type_desc_is_a`) implementing the real
+  rules: reference components are covariant through the class
+  hierarchy (`String[]` instanceof `Object[]`,
+  `CharSequence[]`), primitive components are invariant
+  (`int[]` is not `long[]`, not `Object[]`), nested arrays
+  recurse (`String[][]` is an `Object[]` and an `Object[][]`),
+  and every array is still an `Object`/`Cloneable`/
+  `Serializable`. `check-cast` shares the predicate and now
+  renders the real array type in its message
+  (`java.lang.String[] cannot be cast to
+  java.lang.Integer[]`); `aput-object` into a tracked
+  reference-component array performs the runtime store check
+  and raises a catchable `ArrayStoreException` (also added to
+  the builtin hierarchy and the throwable-`<init>` table).
+  Arrays whose creation path records no component
+  (host-internal arrays) keep the milestone-5 answers —
+  documented, per-site coverage above.
+- **DEX-implemented adapters** (`interp.rs`, `runtime.rs`,
+  `hle.rs`): generalises the milestone-12 between-batches
+  pattern. `Vm::call_adapter_snapshot` invokes an app adapter's
+  real `getCount()` and `getItem(int)` through the VM (via a new
+  shared `call_dex_method_result` helper modelled on
+  `call_to_string`: resolve through the hierarchy, require a
+  DEX body, run the batch, swallow faults so rendering can
+  never take the app down), plus `getItemId(int)` when the
+  adapter's hierarchy overrides it with a DEX body (positions
+  otherwise — `BaseAdapter`'s default). `AppRuntime::refresh`
+  rebuilds the snapshot into `HleHost::dex_adapter_items` /
+  `dex_adapter_ids` on every refresh, before row-text
+  resolution, so the existing renderer and `adapter_item` read
+  a DEX adapter exactly like an `ArrayAdapter` — and a
+  `notifyDataSetChanged()` is honoured by construction on the
+  next render (no explicit interception needed, since snapshots
+  are never trusted across a batch). `click_item` now delivers
+  `HleHost::adapter_item_id` — the app's real id for DEX
+  adapters. `getView` is deliberately *not* called by the
+  renderer: rows are materialised as text from the item, the
+  milestone-12 approximation, stated in the example README.
+- **Method handles** (`decode.rs`, `dex.rs`, `hle.rs`,
+  `interp.rs`): `const-method-handle` (0xfe) and
+  `const-method-type` (0xff) — previously decode-only — now
+  execute, allocating `HleObject::MethodHandle { kind,
+  target_idx }` and `HleObject::MethodType(ProtoId)`.
+  `invoke-polymorphic` (0xfa) and `/range` (0xfb) gained a real
+  decode (45cc/4rcc, four units; the proto operand rides in a
+  new `Insn.h`) and an executor, `Vm::exec_invoke_polymorphic`,
+  reusing the milestone-8 handle machinery's conventions. For
+  `MethodHandle.invoke`/`invokeExact` with a
+  `const-method-handle` receiver, on the exact-signature path:
+  invoke-static (with `<clinit>`), invoke-instance /
+  invoke-interface (virtual resolution; exact for private
+  targets), invoke-direct (exact), invoke-constructor (builds
+  the instance, runs `<init>`, yields it via the frame return
+  override), and the four field-access kinds served from the
+  host field stores. Everything else halts with a report naming
+  the shape — VarHandle targets, receivers not created by
+  `const-method-handle` (`MethodHandles.Lookup` is not
+  modelled), unknown handle kinds, and any call-site signature
+  that does not exactly match the target (type adaptation:
+  boxing/widening/varargs) — never a silent wrong result. The
+  multidex merge now remaps the proto word (fourth unit) too;
+  before the 4-unit decode existed, the merge walk would have
+  misaligned on this instruction.
+- **The eighth real APK** (`examples/real-custom/` →
+  `testdata/real-custom.apk`, 12,780 bytes; javac `-source 8`):
+  a task list whose adapter is the app's own `BaseAdapter`
+  subclass over a `Task[]`, with array type checks in
+  `onCreate`. The test
+  `real_custom_apk_uses_dex_adapter_and_array_types` asserts:
+  launch → status `checks: true,true,false,true,cast-caught`
+  (String[]/Object[] covariance, exact-type and sibling
+  instanceof, Cloneable, and the caught bad cast) and rows
+  `[x] Buy milk` / `[ ] Call mom` / `[ ] Read book` from the
+  DEX adapter; tap row 1 → status `tapped id=102` — the
+  adapter's real `getItemId`, not the position. Five new VM
+  unit tests cover the array `instance-of` matrix and the
+  handle paths against a hand-built DEX (static invoke →
+  `twice(21) = 42`, constructor handle → a Widget whose
+  `<init>` set its field, method-type load, and the named halt
+  on a signature mismatch).
+- **Discovered, deliberately not fixed here**: the 23x binop
+  decoder reads its two register operands as separate code
+  units (a three-unit form) — the same upstream quirk
+  milestone 11 fixed for `aget`/`aput`. The hand-built
+  fixtures encode that form (e.g. `fixture.rs`'s
+  `0x0090, 2, 3`), so fixing the decoder means re-encoding the
+  fixtures; real d8 output has reached these operations only
+  through the lit8/2addr forms in every app tested so far.
+  Flagged for a future milestone rather than bundled into
+  this one.
+
+Tests: `cargo test --lib` **233 → 239 passing**; `npm run
+build` passes.
+
+### Next (milestone 14 candidates)
+
+- The 23x binop decoder's three-unit fixture encoding (above):
+  switch the decoder to the real packed form and re-encode the
+  hand-built fixtures, so register-register arithmetic from
+  real d8 output runs.
+- `java.util.LinkedList` / `TreeMap` / `TreeSet`,
+  `StringBuilder` insert/delete/reverse, if a real APK demands
+  them.
+- `MethodHandles.Lookup` (`findStatic` / `findVirtual` /
+  `unreflect` …) producing handle objects the milestone-13
+  executor can dispatch; method-handle type adaptation.
+- Menus, `getSystemService`, dialog `getButton` — the next
+  framework stubs real APKs ask for.
+- Implicit-intent resolution, launch modes, `onStart`/`onStop`/
+  `onDestroy`, disk-persisted SharedPreferences, layout
+  geometry — unchanged from the milestone-12 list.
