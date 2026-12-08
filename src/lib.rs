@@ -818,6 +818,69 @@ pub fn hle_click_dialog(which: i32) -> bool {
     })
 }
 
+/// The top activity's options menu (milestone 16) as JSON:
+/// `{"items":[{"id":…,"title":"…","checked":bool,"submenu":bool,
+/// "depth":n},…]}` in display order (submenu entries follow
+/// their parent at depth+1), or an empty string when the
+/// activity has no menu. The menu was created by the app's real
+/// `onCreateOptionsMenu`/`onPrepareOptionsMenu` — inflated from
+/// menu XML and/or built with `Menu.add`.
+#[wasm_bindgen]
+pub fn hle_menu() -> String {
+    HLE_RT.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .map(|rt| {
+                let entries = rt.menu_items();
+                if entries.is_empty() {
+                    return String::new();
+                }
+                let esc = |s: &str| {
+                    s.replace('\\', "\\\\")
+                        .replace('"', "\\\"")
+                        .replace('\n', "\\n")
+                };
+                let items: Vec<String> = entries
+                    .iter()
+                    .map(|e| {
+                        format!(
+                            "{{\"id\":{},\"title\":\"{}\",\"checked\":{},\"submenu\":{},\"depth\":{}}}",
+                            e.id,
+                            esc(&e.title),
+                            e.checked,
+                            e.has_submenu,
+                            e.depth
+                        )
+                    })
+                    .collect();
+                format!("{{\"items\":[{}]}}", items.join(","))
+            })
+            .unwrap_or_default()
+    })
+}
+
+/// Select an options-menu item by ID (milestone 16): the item's
+/// own `OnMenuItemClickListener` runs first when one is set,
+/// otherwise the activity's `onOptionsItemSelected` is
+/// dispatched into the VM. Returns the handler's boolean (false
+/// for submenu parents and unknown IDs). Inspect `hle_logs`,
+/// `hle_content_text`, `hle_dialog` and `hle_menu` for the
+/// outcome.
+#[wasm_bindgen]
+pub fn hle_select_menu_item(id: i32) -> bool {
+    HLE_RT.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        match borrow.as_mut() {
+            Some(rt) => {
+                let ok = rt.select_menu_item(id);
+                log(&format!("HLE select_menu_item(id={id}) handled={ok}"));
+                ok
+            }
+            None => false,
+        }
+    })
+}
+
 /// Press Back in the HLE session (milestone 9): finish the top
 /// activity and restore the covered activity's view tree. Returns
 /// false at the root activity. Inspect `hle_logs` and

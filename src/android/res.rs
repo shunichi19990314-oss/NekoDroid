@@ -66,6 +66,21 @@ impl Resources {
 
     /// Parse the compiled layout XML a layout resource ID points to.
     pub fn layout(&self, id: u32) -> Option<XmlElement> {
+        self.xml_file(id)
+    }
+
+    /// Parse the compiled menu XML a menu resource ID points to
+    /// (fork milestone 16). Menu resources are file-backed table
+    /// entries exactly like layouts, so the same path resolution
+    /// serves both; the element tree is then walked by the menu
+    /// inflater in the HLE host.
+    pub fn menu(&self, id: u32) -> Option<XmlElement> {
+        self.xml_file(id)
+    }
+
+    /// The compiled XML element tree a file-backed resource ID
+    /// (layout, menu, …) points to.
+    fn xml_file(&self, id: u32) -> Option<XmlElement> {
         let path = self.table.file_path(id, false)?;
         let bytes = self.files.get(&path)?;
         binxml::parse_axml(bytes).ok()

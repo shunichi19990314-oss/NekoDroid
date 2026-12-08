@@ -2,7 +2,32 @@
 
 NekoDroid's browser APK path is a constrained HLE Dalvik runner. It is not full Android.
 
-## Supported now (Milestone 15)
+## Supported now (Milestone 16)
+
+| APK | Notes |
+|-----|-------|
+| `testdata/editor.apk` | Editor 1.98 (milestone 15) gains its **options menu** in milestone 16: the runner now drives `onCreateOptionsMenu` + `onPrepareOptionsMenu` (37 XML-inflated entries; prepare populates the charset/typeface submenus to 85 entries and checks the current settings), and menu selection dispatches `onOptionsItemSelected` — Highlight toggles its checked state across two selections, About opens its dialog. With `Build.VERSION.SDK_INT` now honestly 35, the first run also shows Editor's "Access all files" rationale dialog (dismissed with Cancel in the test). Still unreachable: file open/save flows (implicit intents / Storage Access Framework). Verified by the extended Rust test `thirdparty_editor_apk_launches_and_counts_words` |
+| `testdata/coffee.apk` | **The first third-party Kotlin APK** (milestone 16): **Coffee 2.27** by Mueller Matthias (`com.github.muellerma.coffee`, GPL-3.0, 2,798,019 bytes from F-Droid; single `classes.dex`, no native libraries, no Play Services; Kotlin stdlib + AndroidX AppCompat in the DEX). The Kotlin stdlib initialises end-to-end, the manifest's `CoffeeApplication` is created, and `MainActivity.onCreate` runs through ComponentActivity/FragmentActivity/AppCompatActivity construction, the AppCompat delegate, FragmentManager `dispatchCreate` and ViewBinding inflation — stopping at AppCompat's Theme.AppCompat check in `createSubDecor`, the documented theme-resolution wall. Verified by the Rust test `thirdparty_coffee_kotlin_apk_reaches_appcompat_theme_wall` |
+| `testdata/diary.apk` | **A third third-party APK** (milestone 16): **Diary 1.105** by Bill Farmer (`org.billthefarmer.diary`, GPL-3.0, 238,619 bytes from F-Droid; single `classes.dex`, no native libraries). `onCreate` inflates the full first screen (ViewSwitchers, entry EditText, MarkdownView), initialises its date through the real Calendar/DateFormat model, and stops inside the bundled flexmark MarkdownView on an unmodelled ServiceLoader-discovered option (`linkTypes must not be null`). Verified by the Rust test `thirdparty_diary_apk_launches_to_markdown_wall` |
+
+Milestone 16 adds **options menus and the Kotlin launch
+path**: a real HLE Menu/MenuItem model (XML inflation +
+programmatic add, group checkable behaviour, per-item click
+listeners) driven by the runtime after onResume, with
+`select_menu_item` dispatch and demo/wasm surface; manifest
+`<application>` instantiation; the null saved-state Bundle
+contract; and the generic surface a Kotlin/AppCompat launch
+touches (honest `Class.forName`, Enum identity, main-Looper
+identity, LinkedHashMap/COW collections, WeakReference,
+Handler, `getClass`/`clone` hooks, `Arrays.copyOf`, Random,
+Window/PackageManager/FragmentManager handles, SDK_INT 35),
+plus `java.util.Calendar`/`Date`/`java.text.DateFormat`,
+`java.io.File` paths and `java.nio.charset.Charset`. The
+ranked remaining blockers (AppCompat theme resolution,
+native libraries, implicit intents/SAF, SQLite, canvas/WebView
+engines, file byte streams) are in MILESTONE.md.
+
+## Supported before (Milestone 15)
 
 | APK | Notes |
 |-----|-------|
@@ -258,5 +283,9 @@ methods are not modelled.
 
 - Play Store apps in general
 - Google Play Services, Binder-heavy apps
-- Implicit intents, `startActivityForResult` results, lifecycle callbacks beyond `onCreate`
+- Implicit intents; lifecycle beyond onCreate/onResume and the
+  options-menu callbacks (no onPause/onStop/onDestroy driving)
+- AppCompat theme resolution (style bags + parent chains) and
+  AppCompat's sub-decor inflation; WebView's web engine;
+  file byte streams (java.io streams / SAF document contents)
 - Full ART JIT/AOT, SurfaceFlinger, zygote

@@ -39,3 +39,31 @@ Added in milestone 15:
   `src/android/runtime.rs`: `onCreate` completes, the blank editor
   screen renders, and typing drives the app's own TextWatcher →
   `java.util.regex` word count into its ActionBar custom view.
+
+Added in milestone 16:
+
+- `coffee.apk` — a **third-party Kotlin** APK: **Coffee 2.27**
+  (versionCode 47) by Mueller Matthias, package
+  `com.github.muellerma.coffee`, **GPL-3.0** (binary redistributed
+  under the GPL as a fixture). Source:
+  https://github.com/muellerma/coffee — downloaded from
+  https://f-droid.org/repo/com.github.muellerma.coffee_47.apk
+  (2,798,019 bytes; single `classes.dex`, no native libraries, no
+  Play Services; Kotlin stdlib + AndroidX AppCompat in the DEX).
+  Used by `thirdparty_coffee_kotlin_apk_reaches_appcompat_theme_wall`:
+  the Kotlin stdlib initialises, the manifest's `CoffeeApplication`
+  is created, and `MainActivity.onCreate` runs through
+  ComponentActivity/FragmentActivity/AppCompatActivity and
+  ViewBinding inflation before stopping at AppCompat's
+  Theme.AppCompat check — the documented theme-resolution wall.
+- `diary.apk` — a **third-party** APK: **Diary 1.105**
+  (versionCode 1105) by Bill Farmer, package
+  `org.billthefarmer.diary`, **GPL-3.0**. Source:
+  https://github.com/billthefarmer/diary — downloaded from
+  https://f-droid.org/repo/org.billthefarmer.diary_1105.apk
+  (238,619 bytes; single `classes.dex`, no native libraries, no
+  Kotlin). Used by `thirdparty_diary_apk_launches_to_markdown_wall`:
+  `onCreate` inflates the full first screen, initialises its date
+  through the real Calendar/DateFormat model, and stops inside
+  the bundled flexmark MarkdownView on an unmodelled
+  ServiceLoader-discovered option (`linkTypes must not be null`).

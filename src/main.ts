@@ -30,6 +30,8 @@ import init, {
   hle_click_item,
   hle_dialog,
   hle_click_dialog,
+  hle_menu,
+  hle_select_menu_item,
   hle_back,
   hle_last_toast,
   run_dalvik_batch,
@@ -1423,6 +1425,7 @@ async function main() {
           pre.textContent = hle_content_text() || '(app set no content view)';
           showToast();
           showDialog();
+          showMenu();
           addLog(
             ok ? `Dialog "${label}" delivered (HLE)` : `Dialog "${label}": not delivered`,
             ok ? 'success' : 'system',
@@ -1449,6 +1452,69 @@ async function main() {
       };
       showDialog();
       apkBody.appendChild(dialogBox);
+      // Milestone 16: options menu. The app's
+      // onCreateOptionsMenu/onPrepareOptionsMenu built a real
+      // menu (XML-inflated and/or programmatic); it renders here
+      // as a list of buttons — checked items get a ✓, submenu
+      // parents a ▸, and submenu entries are indented by depth.
+      // Clicking dispatches onOptionsItemSelected in the VM.
+      const menuBox = document.createElement('div');
+      menuBox.className = 'apk-hle-menu';
+      menuBox.style.cssText =
+        'margin: 0 12px 12px; padding: 10px 12px; border: 1px solid rgba(128,128,128,0.5); border-radius: 10px; display: none;';
+      const showMenu = () => {
+        const raw = hle_menu();
+        if (!raw) {
+          menuBox.style.display = 'none';
+          menuBox.replaceChildren();
+          return;
+        }
+        let m: {
+          items: {
+            id: number;
+            title: string;
+            checked: boolean;
+            submenu: boolean;
+            depth: number;
+          }[];
+        };
+        try {
+          m = JSON.parse(raw);
+        } catch {
+          menuBox.style.display = 'none';
+          return;
+        }
+        menuBox.replaceChildren();
+        const head = document.createElement('div');
+        head.style.cssText = 'font-weight: 600; margin-bottom: 6px;';
+        head.textContent = 'Menu';
+        menuBox.appendChild(head);
+        m.items.forEach((item) => {
+          const b = document.createElement('button');
+          b.type = 'button';
+          b.textContent =
+            `${item.checked ? '✓ ' : ''}${item.title}${item.submenu ? ' ▸' : ''}`;
+          b.style.cssText = `margin: 0 8px 6px ${item.depth * 18}px; padding: 6px 14px; cursor: pointer; display: block;`;
+          b.addEventListener('click', () => {
+            const ok = hle_select_menu_item(item.id);
+            apkLogcat.textContent = hle_logs() || '(no logcat)';
+            pre.textContent = hle_content_text() || '(app set no content view)';
+            showToast();
+            showDialog();
+            showMenu();
+            addLog(
+              ok
+                ? `Menu "${item.title}" selected (HLE)`
+                : `Menu "${item.title}": not handled`,
+              ok ? 'success' : 'system',
+            );
+          });
+          menuBox.appendChild(b);
+        });
+        menuBox.style.display = '';
+      };
+      showMenu();
+      apkBody.appendChild(menuBox);
       // Milestone 7: click delivery. The HLE content view is text,
       // so the demo offers one "Tap button" control: it delivers a
       // click to the first view with an OnClickListener (View.NO_ID
@@ -1463,6 +1529,7 @@ async function main() {
         pre.textContent = hle_content_text() || '(app set no content view)';
         showToast();
         showDialog();
+        showMenu();
         addLog(
           ok ? 'Tap delivered to the app\u2019s OnClickListener (HLE)' : 'Tap: no clickable view in the HLE content',
           ok ? 'success' : 'system',
@@ -1491,6 +1558,7 @@ async function main() {
         pre.textContent = hle_content_text() || '(app set no content view)';
         showToast();
         showDialog();
+        showMenu();
         addLog(
           ok ? `Row ${pos} tap delivered to OnItemClickListener (HLE)` : `Row ${pos}: no list listener in the HLE content`,
           ok ? 'success' : 'system',
@@ -1512,6 +1580,7 @@ async function main() {
         pre.textContent = hle_content_text() || '(app set no content view)';
         showToast();
         showDialog();
+        showMenu();
         addLog(
           ok ? 'Back: returned to the previous activity (HLE)' : 'Back: already at the root activity',
           ok ? 'success' : 'system',

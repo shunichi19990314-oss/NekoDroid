@@ -137,6 +137,86 @@ pub struct HleHost {
     pub dex_adapter_items: std::collections::HashMap<u32, Vec<Value>>,
     /// The `getItemId` values matching `dex_adapter_items`, same key.
     pub dex_adapter_ids: std::collections::HashMap<u32, Vec<i64>>,
+    /// Descriptors of every class the loaded DEX defines (fork
+    /// milestone 16), filled by `Vm::new`. Backs the honest
+    /// `Class.forName` / `ClassLoader.loadClass`: a class outside
+    /// the framework prefixes must be in this set to "exist",
+    /// otherwise the lookup raises `ClassNotFoundException` the
+    /// way ART does — Kotlin's `Reflection` factory bootstrap, for
+    /// one, branches on exactly that exception.
+    pub dex_classes: std::collections::HashSet<String>,
+    /// Per-activity options menus (fork milestone 16), keyed by the
+    /// activity object's handle: the `android.view.Menu` object the
+    /// runtime built for that activity's `onCreateOptionsMenu`.
+    /// Activities whose callback returned false (or was never
+    /// overridden) have no entry — they show no menu.
+    pub activity_menus: std::collections::HashMap<u32, Value>,
+    /// The host's shared `android.view.MenuInflater` (fork
+    /// milestone 16), handed out by `Activity.getMenuInflater()`.
+    pub menu_inflater: Option<Value>,
+    /// Monotonic identity source for menu items (fork milestone
+    /// 16): every item added to any menu takes the next value as
+    /// its `MenuItemData::uid`.
+    pub next_menu_uid: u64,
+    /// System services handed out by `Context.getSystemService`
+    /// (fork milestone 16), one object per service name.
+    pub system_services: std::collections::HashMap<String, Value>,
+    /// The main Looper and main Thread singletons (fork
+    /// milestone 16), allocated on first request.
+    pub main_looper: Option<Value>,
+    pub main_thread: Option<Value>,
+    /// `java.lang.Enum` constant state (fork milestone 16), by
+    /// object key: `(name, ordinal)` captured from the swallowed
+    /// `Enum.<init>(String, int)` call. Enum fields are private
+    /// and framework-owned, so they cannot ride the DEX field
+    /// table; without this, `ordinal()` read 0 for every constant
+    /// and the stubbed `compareTo` made every
+    /// `Lifecycle.State.isAtLeast(...)` come out true.
+    pub enum_info: std::collections::HashMap<u32, (String, i32)>,
+    /// The `ThreadLocalRandom.current()` singleton (fork
+    /// milestone 16).
+    pub thread_local_random: Option<Value>,
+    /// The default `Locale` (fork milestone 16): `en_US`, the
+    /// emulated device's locale. Also what
+    /// `Configuration.locale` reads (via `framework_field_value`,
+    /// which is `&self` and so can only hand out an object
+    /// allocated earlier — this is created alongside the shared
+    /// Configuration).
+    pub default_locale: Option<Value>,
+    /// The session's `android.app.Application` object (fork
+    /// milestone 16): what `Activity.getApplication()` and
+    /// `Context.getApplicationContext()` return. ART attaches it
+    /// before `onCreate`; AndroidX's `getViewModelStore()` throws
+    /// when it is null, so the HLE hands out a real (plain
+    /// instance) object from the start.
+    pub application: Option<Value>,
+    /// Per-activity `Window` objects (fork milestone 16), keyed
+    /// by the activity object's key, like `activity_menus`.
+    pub windows: std::collections::HashMap<u32, Value>,
+    /// The `PackageManager` singleton (fork milestone 16).
+    pub package_manager: Option<Value>,
+    /// Per-activity framework `FragmentManager` objects (fork
+    /// milestone 16), keyed like `windows`.
+    pub framework_fragment_managers: std::collections::HashMap<u32, Value>,
+    /// Per-WebView `WebSettings` objects (fork milestone 16),
+    /// keyed by the view's object key.
+    pub web_settings: std::collections::HashMap<u32, Value>,
+    /// Paths the app created as directories / files through the
+    /// `java.io.File` model (fork milestone 16): the runtime's
+    /// only file-existence state (fresh-install semantics).
+    pub file_dirs: std::collections::HashSet<String>,
+    pub file_files: std::collections::HashSet<String>,
+    /// The host's shared `java.lang.ClassLoader` (fork milestone
+    /// 16): one app loader for the whole session, returned by
+    /// `Class.getClassLoader()`; its `loadClass` resolves like
+    /// `Class.forName`.
+    pub app_class_loader: Option<Value>,
+    /// An `invalidateOptionsMenu()` request waiting for the
+    /// runtime (fork milestone 16): the activity whose menu must
+    /// be rebuilt at the next host entry point. HLE methods cannot
+    /// run the DEX callback synchronously, so — like navigation
+    /// and runnables — it is drained by `AppRuntime`.
+    pub pending_menu_refresh: Option<Value>,
 }
 
 /// One entry of the activity stack (fork milestone 9).
@@ -386,6 +466,18 @@ pub enum HleObject {
     /// `addFirst`/`pollLast` and friends are vector operations.
     /// Elements are VM `Value`s, like `ArrayList`.
     LinkedList(Vec<Value>),
+    /// A `java.util.concurrent.CopyOnWriteArrayList` (fork
+    /// milestone 16): the same value-vector storage as `ArrayList`
+    /// (copy-on-write snapshot iteration is indistinguishable at
+    /// this scale — iterators here snapshot anyway). AndroidX
+    /// listener registries (`ContextAwareHelper`, FragmentManager)
+    /// are built on it, so an unconverted instance was fatal to
+    /// ComponentActivity construction.
+    CopyOnWriteArrayList(Vec<Value>),
+    /// A `java.util.concurrent.CopyOnWriteArraySet` (fork
+    /// milestone 16): set semantics over the same vector storage
+    /// as `HashSet`.
+    CopyOnWriteArraySet(Vec<Value>),
     /// A `java.util.TreeMap` (fork milestone 14): key/value pairs
     /// kept sorted by the keys' natural ordering (`natural_cmp`) at
     /// insertion time, so `keySet`/`entrySet` iteration comes out
@@ -393,6 +485,15 @@ pub enum HleObject {
     /// is accepted but the comparator is not consulted — natural
     /// ordering is used (documented in MILESTONE.md).
     TreeMap(Vec<(Value, Value)>),
+    /// A `java.util.LinkedHashMap` (fork milestone 16): the same
+    /// insertion-ordered pair vector as `HashMap` — which is
+    /// exactly LinkedHashMap's contract (iteration in insertion
+    /// order). It is a separate variant so `class_of` reports the
+    /// real class: Kotlin's `MapsKt.mapOf` builds one, and before
+    /// this variant existed the object stayed a plain instance
+    /// whose `Map.put` fell through to the stub and silently
+    /// dropped every entry.
+    LinkedHashMap(Vec<(Value, Value)>),
     /// The live `keySet()` view of the map object behind the value
     /// (fork milestone 11): size/contains/iteration delegate to the
     /// map, exactly like Android's view.
@@ -457,6 +558,164 @@ pub enum HleObject {
     /// accumulates `DialogData`; its setters return the builder
     /// itself, as the fluent API requires.
     DialogBuilder(DialogData),
+    /// An `android.view.Menu` (fork milestone 16): the options
+    /// menu the runtime hands to `onCreateOptionsMenu`. See
+    /// `MenuData`.
+    Menu(MenuData),
+    /// An `android.view.SubMenu` (fork milestone 16): a `Menu`
+    /// owned by one item of another menu; its `MenuData` records
+    /// the parent item for `SubMenu.getItem()`.
+    SubMenu(MenuData),
+    /// An `android.view.MenuItem` (fork milestone 16): a live
+    /// handle on one item of a menu — the menu object plus the
+    /// item's host-unique uid, resolved on every access, so
+    /// handles handed out before a mutation (or held by app code
+    /// across callbacks, as Editor holds its search item) always
+    /// see current state. The uid, not the item ID, is the
+    /// identity: sibling items routinely share one ID. The ID is
+    /// kept alongside for `getItemId` without a lookup.
+    MenuItem {
+        menu: Value,
+        id: i32,
+        uid: u64,
+    },
+    /// An `android.view.MenuInflater` (fork milestone 16): a
+    /// stateless handle; `inflate(int, Menu)` parses the compiled
+    /// menu XML through the host's resource table.
+    MenuInflater,
+    /// The session's app `java.lang.ClassLoader` (fork milestone
+    /// 16): a stateless handle whose `loadClass` resolves names
+    /// exactly like `Class.forName`.
+    ClassLoader,
+    /// A `java.nio.charset.Charset` (fork milestone 16): the
+    /// canonical name is the whole state — encoding itself never
+    /// happens in the HLE paths that ask for charsets (menu
+    /// building in Editor's `onPrepareOptionsMenu` reads the
+    /// *names* out of `availableCharsets()`).
+    Charset(String),
+    /// A system service handed out by `Context.getSystemService`
+    /// (fork milestone 16): the service name (`"layout_inflater"`,
+    /// `"input_method"`, …). Stateless and inert, except the
+    /// layout inflater, whose `inflate` really inflates. The
+    /// generic invoke stub already answers calls on it with
+    /// zero values, which is the right behaviour for the input
+    /// method / clipboard / window managers' fire-and-forget
+    /// surface.
+    SystemService(String),
+    /// The main `android.os.Looper` (fork milestone 16): a
+    /// singleton handle. There is one thread in this runtime —
+    /// the host drives everything — so the main looper and the
+    /// current thread are constants, which is all framework code
+    /// (AndroidX lifecycle checks) ever asks.
+    Looper,
+    /// A `java.lang.Thread` (fork milestone 16): just a name —
+    /// the runtime's single thread is `"main"`.
+    Thread(String),
+    /// A `java.util.Random` (fork milestone 16): a SplitMix64
+    /// state. `thread_local` marks the object as the
+    /// `ThreadLocalRandom.current()` singleton (its class is
+    /// `java.util.concurrent.ThreadLocalRandom`, a `Random`
+    /// subclass); the arithmetic is identical.
+    Random {
+        state: u64,
+        thread_local: bool,
+    },
+    /// A `java.util.Locale` (fork milestone 16): language /
+    /// country / variant, the whole observable state for the
+    /// `toLanguageTag` / `getLanguage` surface AppCompat's
+    /// configuration code reads.
+    Locale {
+        language: String,
+        country: String,
+        variant: String,
+    },
+    /// An `android.os.LocaleList` (fork milestone 16): the
+    /// locales in order.
+    LocaleList(Vec<Value>),
+    /// An `android.view.Window` (fork milestone 16): one per
+    /// activity. Holds the window callback (ART's PhoneWindow
+    /// starts with the activity itself as callback) and the
+    /// decor view once asked for. This is a *handle*, not the
+    /// PhoneWindow subsystem: no features, no layout params
+    /// machinery, no decor hierarchy beyond an empty root.
+    Window {
+        activity: Value,
+        callback: Option<Value>,
+        decor: Option<Value>,
+    },
+    /// An `android.content.res.TypedArray` (fork milestone 16):
+    /// the result of `obtainStyledAttributes` with **no values**
+    /// — theme attribute resolution against the app theme is not
+    /// modelled, so every query answers "absent" (defaults /
+    /// null), which is what an unstyled attribute means to
+    /// callers. Only the array length (the styleable's size) is
+    /// real.
+    TypedArray {
+        len: i32,
+    },
+    /// The `android.content.pm.PackageManager` (fork milestone
+    /// 16): a stateless handle; info queries answer with plain
+    /// info objects whose fields read as defaults (which is how
+    /// "no parent activity / no metadata" presents to callers
+    /// like `NavUtils`).
+    PackageManager,
+    /// The framework `android.app.FragmentManager` (fork
+    /// milestone 16): a lookup handle — no framework fragments
+    /// are ever added through it in this runtime (AndroidX
+    /// fragments live in the app's own FragmentManager), so
+    /// finds answer null and transactions are inert.
+    FrameworkFragmentManager,
+    /// A `java.lang.ref.WeakReference` / `SoftReference` (fork
+    /// milestone 16): the referent. Nothing is garbage-collected
+    /// in this runtime, so the reference never clears on its
+    /// own — `get()` returns the referent until `clear()` is
+    /// called. (AndroidX holds every LifecycleOwner this way;
+    /// a stubbed null `get()` reads as "owner already GC'd".)
+    Reference {
+        class: String,
+        referent: Value,
+    },
+    /// An `android.os.Handler` (fork milestone 16): its looper.
+    /// There is no message loop in this runtime — posted
+    /// runnables/messages are accepted and never delivered
+    /// (documented); what framework code actually *depends* on
+    /// is `getLooper()` identity (`FragmentManager` compares it
+    /// against `Looper.myLooper()`).
+    Handler {
+        looper: Value,
+    },
+    /// An `android.app.FragmentTransaction` (fork milestone
+    /// 16): fluent no-ops ending in a dummy commit id.
+    FragmentTransaction,
+    /// A `java.lang.Package` (fork milestone 16): the package
+    /// name, which is all `getName()` (and Kotlin's
+    /// `javaClass.package.name` idiom) reads.
+    Package(String),
+    /// An `android.webkit.WebSettings` (fork milestone 16): a
+    /// stateless handle — every setter is a no-op and getters
+    /// answer defaults. There is no web engine behind the
+    /// WebView in this runtime (a ranked architectural
+    /// blocker); this only keeps the *configuration* surface
+    /// apps drive at startup from faulting.
+    WebSettings,
+    /// A `java.text.DateFormat` / `SimpleDateFormat` (fork
+    /// milestone 16): the resolved pattern string. Style-based
+    /// factories resolve their style to a pattern at creation;
+    /// formatting runs through `hle_calendar::format_pattern`.
+    DateFormat(String),
+    /// A `java.io.File` (fork milestone 16): its path. The
+    /// runtime has no backing file store yet — existence is
+    /// tracked only for paths the app itself created via
+    /// `mkdirs`/`createNewFile` (fresh-install semantics), and
+    /// stream I/O over real contents is a documented wall.
+    FilePath(String),
+    /// A `java.util.Calendar` (fork milestone 16): the instant
+    /// as epoch milliseconds, interpreted in UTC (the runtime
+    /// does not model time zones; `getTimeZone` answers UTC).
+    Calendar(i64),
+    /// A `java.util.Date` (fork milestone 16): epoch
+    /// milliseconds.
+    Date(i64),
     Null,
 }
 
@@ -469,12 +728,22 @@ pub enum HleObject {
 /// host Back still finishes the activity).
 #[derive(Debug, Clone, Default)]
 pub struct DialogData {
+    /// The `Context` the builder was constructed with (fork
+    /// milestone 16): `Builder.getContext()` is a real accessor
+    /// apps use to reach services (Editor's go-to dialog pulls
+    /// the layout inflater from it).
+    pub context: Option<Value>,
     pub title: Option<String>,
     pub message: Option<String>,
     pub buttons: Vec<DialogButton>,
     pub items: Option<Vec<String>>,
     pub items_listener: Option<Value>,
     pub cancelable: bool,
+    /// The custom content view from `Builder.setView` (fork
+    /// milestone 16): `Dialog.findViewById` searches this tree —
+    /// Editor's go-to dialog finds its SeekBar in the inflated
+    /// layout it installed.
+    pub view: Option<Value>,
 }
 
 /// One dialog button (fork milestone 12): `which` is the
@@ -486,6 +755,97 @@ pub struct DialogButton {
     pub which: i32,
     pub label: String,
     pub listener: Option<Value>,
+}
+
+/// One options-menu item (fork milestone 16). Menus are real HLE
+/// state: menu XML inflation (`MenuInflater.inflate`) and the
+/// programmatic `Menu.add` family both land here, and an app's
+/// `onPrepareOptionsMenu` mutations (`setVisible`, `setChecked`)
+/// are exactly what the host-side menu listing then shows — the
+/// same contract the dialog state has with `click_dialog`.
+/// `submenu` is the `HleObject::SubMenu` object an item with a
+/// nested `<menu>` (or an `addSubMenu` call) owns; `action_view`
+/// is the materialised `actionViewClass` view (`getActionView`),
+/// created lazily because apps like Editor's grab it in
+/// `onPrepareOptionsMenu` and immediately use it as a SearchView.
+#[derive(Debug, Clone)]
+pub struct MenuItemData {
+    /// Host-unique identity (fork milestone 16): item IDs are
+    /// NOT unique in a real menu — apps add whole submenus of
+    /// items sharing one ID (Editor adds 30 typeface entries all
+    /// with `R.id.typeface`) — so `MenuItem` handles resolve
+    /// through this uid, never through the ID alone.
+    pub uid: u64,
+    pub group_id: i32,
+    pub id: i32,
+    /// The `orderInCategory` sort key; items are kept sorted by
+    /// it (stable for ties), as `MenuImpl` keeps them.
+    pub order: i32,
+    pub title: String,
+    pub title_condensed: Option<String>,
+    pub visible: bool,
+    pub enabled: bool,
+    pub checkable: bool,
+    pub checked: bool,
+    /// The `android:showAsAction` flags; recorded, not rendered
+    /// (there is no action bar layout to place items in).
+    pub show_as_action: i32,
+    pub action_view_class: Option<String>,
+    pub action_view: Option<Value>,
+    pub action_expanded: bool,
+    /// A `MenuItem.OnMenuItemClickListener` registered on this
+    /// item; the runtime delivers it before the activity's
+    /// `onOptionsItemSelected`, as Android does.
+    pub click_listener: Option<Value>,
+    pub submenu: Option<Value>,
+}
+
+impl Default for MenuItemData {
+    fn default() -> Self {
+        Self {
+            uid: 0,
+            group_id: 0,
+            id: 0,
+            order: 0,
+            title: String::new(),
+            title_condensed: None,
+            visible: true,
+            enabled: true,
+            checkable: false,
+            checked: false,
+            show_as_action: 0,
+            action_view_class: None,
+            action_view: None,
+            action_expanded: false,
+            click_listener: None,
+            submenu: None,
+        }
+    }
+}
+
+/// The state of one `android.view.Menu` / `SubMenu` object (fork
+/// milestone 16): its top-level items in display order, the
+/// checkable behaviour recorded per group (`group id → (checkable,
+/// exclusive)` — from `android:checkableBehavior` in XML or
+/// `Menu.setGroupCheckable`), and, for a submenu, the parent item
+/// that owns it (`SubMenu.getItem`).
+#[derive(Debug, Clone, Default)]
+pub struct MenuData {
+    pub items: Vec<MenuItemData>,
+    pub group_checkable: std::collections::HashMap<i32, (bool, bool)>,
+    pub parent_item: Option<(Value, i32)>,
+}
+
+/// One row of the host-side options-menu listing (fork milestone
+/// 16): what `AppRuntime::menu_items` and the demo's menu panel
+/// show. Submenu children follow their parent at `depth + 1`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MenuEntry {
+    pub id: i32,
+    pub title: String,
+    pub checked: bool,
+    pub has_submenu: bool,
+    pub depth: usize,
 }
 
 /// A boxed primitive value (fork milestone 11). The variant *is*
@@ -866,6 +1226,69 @@ impl HleHost {
             HleObject::DialogBuilder(_) => {
                 Some("Landroid/app/AlertDialog$Builder;".to_string())
             }
+            HleObject::Menu(_) => Some("Landroid/view/Menu;".to_string()),
+            HleObject::SubMenu(_) => Some("Landroid/view/SubMenu;".to_string()),
+            HleObject::MenuItem { .. } => {
+                Some("Landroid/view/MenuItem;".to_string())
+            }
+            HleObject::MenuInflater => {
+                Some("Landroid/view/MenuInflater;".to_string())
+            }
+            HleObject::ClassLoader => {
+                Some("Ljava/lang/ClassLoader;".to_string())
+            }
+            HleObject::Charset(_) => {
+                Some("Ljava/nio/charset/Charset;".to_string())
+            }
+            HleObject::Looper => Some("Landroid/os/Looper;".to_string()),
+            HleObject::Thread(_) => Some("Ljava/lang/Thread;".to_string()),
+            HleObject::Random { thread_local, .. } => Some(if *thread_local {
+                "Ljava/util/concurrent/ThreadLocalRandom;".to_string()
+            } else {
+                "Ljava/util/Random;".to_string()
+            }),
+            HleObject::Locale { .. } => Some("Ljava/util/Locale;".to_string()),
+            HleObject::LocaleList(_) => {
+                Some("Landroid/os/LocaleList;".to_string())
+            }
+            HleObject::Window { .. } => Some("Landroid/view/Window;".to_string()),
+            HleObject::TypedArray { .. } => {
+                Some("Landroid/content/res/TypedArray;".to_string())
+            }
+            HleObject::PackageManager => {
+                Some("Landroid/content/pm/PackageManager;".to_string())
+            }
+            HleObject::FrameworkFragmentManager => {
+                Some("Landroid/app/FragmentManager;".to_string())
+            }
+            HleObject::Reference { class, .. } => Some(class.clone()),
+            HleObject::Handler { .. } => {
+                Some("Landroid/os/Handler;".to_string())
+            }
+            HleObject::FragmentTransaction => {
+                Some("Landroid/app/FragmentTransaction;".to_string())
+            }
+            HleObject::Package(_) => Some("Ljava/lang/Package;".to_string()),
+            HleObject::WebSettings => {
+                Some("Landroid/webkit/WebSettings;".to_string())
+            }
+            HleObject::DateFormat(_) => {
+                Some("Ljava/text/SimpleDateFormat;".to_string())
+            }
+            HleObject::FilePath(_) => Some("Ljava/io/File;".to_string()),
+            HleObject::Calendar(_) => Some("Ljava/util/Calendar;".to_string()),
+            HleObject::Date(_) => Some("Ljava/util/Date;".to_string()),
+            HleObject::SystemService(name) => Some(match name.as_str() {
+                "layout_inflater" => "Landroid/view/LayoutInflater;".to_string(),
+                "input_method" => {
+                    "Landroid/view/inputmethod/InputMethodManager;".to_string()
+                }
+                "clipboard" => "Landroid/content/ClipboardManager;".to_string(),
+                "window" => "Landroid/view/WindowManager;".to_string(),
+                "activity" => "Landroid/app/ActivityManager;".to_string(),
+                "search" => "Landroid/app/SearchManager;".to_string(),
+                _ => "Ljava/lang/Object;".to_string(),
+            }),
             HleObject::SharedPreferences { .. } => {
                 Some("Landroid/content/SharedPreferences;".to_string())
             }
@@ -874,10 +1297,19 @@ impl HleHost {
             }
             HleObject::Boxed(b) => Some(b.class_desc().to_string()),
             HleObject::ArrayList(_) => Some("Ljava/util/ArrayList;".to_string()),
+            HleObject::CopyOnWriteArrayList(_) => {
+                Some("Ljava/util/concurrent/CopyOnWriteArrayList;".to_string())
+            }
+            HleObject::CopyOnWriteArraySet(_) => {
+                Some("Ljava/util/concurrent/CopyOnWriteArraySet;".to_string())
+            }
             HleObject::ArrayBackedList(_) => {
                 Some("Ljava/util/Arrays$ArrayList;".to_string())
             }
             HleObject::HashMap(_) => Some("Ljava/util/HashMap;".to_string()),
+            HleObject::LinkedHashMap(_) => {
+                Some("Ljava/util/LinkedHashMap;".to_string())
+            }
             HleObject::HashSet(_) => Some("Ljava/util/HashSet;".to_string()),
             HleObject::LinkedList(_) => Some("Ljava/util/LinkedList;".to_string()),
             HleObject::TreeMap(_) => Some("Ljava/util/TreeMap;".to_string()),
@@ -1329,7 +1761,9 @@ impl HleHost {
     fn collection_elements_snapshot(&self, v: Value) -> Option<Vec<Value>> {
         match &self.objects[self.obj_slot(v)?] {
             HleObject::ArrayList(elems)
+            | HleObject::CopyOnWriteArrayList(elems)
             | HleObject::HashSet(elems)
+            | HleObject::CopyOnWriteArraySet(elems)
             | HleObject::LinkedList(elems) => Some(elems.clone()),
             HleObject::ArrayBackedList(arr) => Some(self.array_elems(*arr)),
             HleObject::MapKeys(map) => self.map_keys(*map),
@@ -1701,9 +2135,9 @@ impl HleHost {
     /// contract, which is defined over any `List` implementation.
     fn list_elements_of(&self, v: Value) -> Option<Vec<Value>> {
         match &self.objects[self.obj_slot(v)?] {
-            HleObject::ArrayList(elems) | HleObject::LinkedList(elems) => {
-                Some(elems.clone())
-            }
+            HleObject::ArrayList(elems)
+            | HleObject::CopyOnWriteArrayList(elems)
+            | HleObject::LinkedList(elems) => Some(elems.clone()),
             HleObject::ArrayBackedList(arr) => Some(self.array_elems(*arr)),
             _ => None,
         }
@@ -1715,7 +2149,9 @@ impl HleHost {
     pub fn collection_elements(&mut self, v: Value) -> Option<Vec<Value>> {
         match &self.objects[self.obj_slot(v)?] {
             HleObject::ArrayList(elems)
+            | HleObject::CopyOnWriteArrayList(elems)
             | HleObject::HashSet(elems)
+            | HleObject::CopyOnWriteArraySet(elems)
             | HleObject::LinkedList(elems) => Some(elems.clone()),
             HleObject::ArrayBackedList(arr) => Some(self.array_elems(*arr)),
             HleObject::MapKeys(map) => self.map_keys(*map),
@@ -1738,7 +2174,7 @@ impl HleHost {
     /// sorted, milestone 14).
     pub fn map_keys(&self, v: Value) -> Option<Vec<Value>> {
         match &self.objects[self.obj_slot(v)?] {
-            HleObject::HashMap(pairs) | HleObject::TreeMap(pairs) => {
+            HleObject::HashMap(pairs) | HleObject::TreeMap(pairs) | HleObject::LinkedHashMap(pairs) => {
                 Some(pairs.iter().map(|(k, _)| *k).collect())
             }
             _ => None,
@@ -1749,7 +2185,7 @@ impl HleHost {
     /// `HashMap`, key-sorted order for `TreeMap`).
     pub fn map_values(&self, v: Value) -> Option<Vec<Value>> {
         match &self.objects[self.obj_slot(v)?] {
-            HleObject::HashMap(pairs) | HleObject::TreeMap(pairs) => {
+            HleObject::HashMap(pairs) | HleObject::TreeMap(pairs) | HleObject::LinkedHashMap(pairs) => {
                 Some(pairs.iter().map(|(_, val)| *val).collect())
             }
             _ => None,
@@ -1760,7 +2196,7 @@ impl HleHost {
     /// `HashMap`, key-sorted order for `TreeMap`).
     pub fn map_pairs(&self, v: Value) -> Option<Vec<(Value, Value)>> {
         match &self.objects[self.obj_slot(v)?] {
-            HleObject::HashMap(pairs) | HleObject::TreeMap(pairs) => {
+            HleObject::HashMap(pairs) | HleObject::TreeMap(pairs) | HleObject::LinkedHashMap(pairs) => {
                 Some(pairs.clone())
             }
             _ => None,
@@ -1811,7 +2247,9 @@ impl HleHost {
             return true;
         }
         match &mut self.objects[slot] {
-            HleObject::ArrayList(e) | HleObject::LinkedList(e) => {
+            HleObject::ArrayList(e)
+            | HleObject::CopyOnWriteArrayList(e)
+            | HleObject::LinkedList(e) => {
                 *e = elems;
                 true
             }
@@ -1947,6 +2385,11 @@ impl HleHost {
         }
         match name {
             "uiMode" => Some(Value::Int(0x11)),
+            // The device locale (fork milestone 16): allocated
+            // alongside the shared Configuration (see
+            // `default_locale`); reads before that fall back to
+            // instance storage (unset → null), as before.
+            "locale" => self.default_locale,
             "fontScale" => Some(Value::Int(1.0f32.to_bits() as i32)),
             "orientation" => Some(Value::Int(1)),
             "keyboardHidden" | "hardKeyboardHidden" => Some(Value::Int(1)),
@@ -2131,14 +2574,20 @@ impl HleHost {
                         format!("AlertDialog$Builder@{:x}", slot + 1)
                     }
                     HleObject::Boxed(b) => b.java_string(),
-                    HleObject::ArrayList(elems) => self.collection_to_string(elems),
+                    HleObject::ArrayList(elems)
+                    | HleObject::CopyOnWriteArrayList(elems) => {
+                        self.collection_to_string(elems)
+                    }
                     HleObject::ArrayBackedList(arr) => {
                         let elems = self.array_elems(*arr);
                         self.collection_to_string(&elems)
                     }
-                    HleObject::HashSet(elems) => self.collection_to_string(elems),
+                    HleObject::HashSet(elems)
+                    | HleObject::CopyOnWriteArraySet(elems) => {
+                        self.collection_to_string(elems)
+                    }
                     HleObject::LinkedList(elems) => self.collection_to_string(elems),
-                    HleObject::HashMap(pairs) | HleObject::TreeMap(pairs) => {
+                    HleObject::HashMap(pairs) | HleObject::TreeMap(pairs) | HleObject::LinkedHashMap(pairs) => {
                         let parts: Vec<String> = pairs
                             .iter()
                             .map(|(k, v)| {
@@ -2222,6 +2671,87 @@ impl HleHost {
                     HleObject::EditableText { view } => {
                         self.view_text(*view).unwrap_or_default()
                     }
+                    HleObject::Menu(data) => {
+                        format!("Menu[{} items]@{:x}", data.items.len(), slot + 1)
+                    }
+                    HleObject::SubMenu(data) => {
+                        format!("SubMenu[{} items]@{:x}", data.items.len(), slot + 1)
+                    }
+                    HleObject::MenuItem { id, .. } => {
+                        format!("MenuItem[id={id}]@{:x}", slot + 1)
+                    }
+                    HleObject::MenuInflater => {
+                        format!("MenuInflater@{:x}", slot + 1)
+                    }
+                    HleObject::ClassLoader => {
+                        format!("ClassLoader@{:x}", slot + 1)
+                    }
+                    HleObject::Charset(name) => name.clone(),
+                    HleObject::SystemService(name) => {
+                        format!("SystemService[{name}]@{:x}", slot + 1)
+                    }
+                    HleObject::Looper => {
+                        format!("Looper@{:x}", slot + 1)
+                    }
+                    HleObject::Thread(name) => {
+                        format!("Thread[{name}]@{:x}", slot + 1)
+                    }
+                    HleObject::Random { .. } => {
+                        format!("Random@{:x}", slot + 1)
+                    }
+                    HleObject::Locale {
+                        language,
+                        country,
+                        ..
+                    } => {
+                        if country.is_empty() {
+                            language.clone()
+                        } else {
+                            format!("{language}_{country}")
+                        }
+                    }
+                    HleObject::LocaleList(locales) => {
+                        format!("LocaleList[{}]@{:x}", locales.len(), slot + 1)
+                    }
+                    HleObject::Window { .. } => {
+                        format!("Window@{:x}", slot + 1)
+                    }
+                    HleObject::TypedArray { len } => {
+                        format!("TypedArray[{len}]@{:x}", slot + 1)
+                    }
+                    HleObject::PackageManager => {
+                        format!("PackageManager@{:x}", slot + 1)
+                    }
+                    HleObject::FrameworkFragmentManager => {
+                        format!("FragmentManager@{:x}", slot + 1)
+                    }
+                    HleObject::Reference { class, .. } => {
+                        format!("{}@{:x}", dotted_name(class), slot + 1)
+                    }
+                    HleObject::Handler { .. } => {
+                        format!("Handler@{:x}", slot + 1)
+                    }
+                    HleObject::FragmentTransaction => {
+                        format!("FragmentTransaction@{:x}", slot + 1)
+                    }
+                    HleObject::Package(name) => {
+                        format!("package {name}")
+                    }
+                    HleObject::WebSettings => {
+                        format!("WebSettings@{:x}", slot + 1)
+                    }
+                    HleObject::DateFormat(p) => {
+                        format!("SimpleDateFormat@{:x}({p})", slot + 1)
+                    }
+                    HleObject::FilePath(p) => format!("File({p})"),
+                    HleObject::Calendar(ms) => format!(
+                        "{}",
+                        crate::android::hle_calendar::format_date(*ms)
+                    ),
+                    HleObject::Date(ms) => format!(
+                        "{}",
+                        crate::android::hle_calendar::format_date(*ms)
+                    ),
                     HleObject::Null => "null".to_string(),
                 },
                 None => "null".to_string(),
@@ -2414,6 +2944,130 @@ impl HleHost {
             return Some(v);
         }
 
+        // Options-menu surface (milestone 16): Menu / SubMenu /
+        // MenuItem / MenuInflater objects. Must run before the
+        // generic <init> stub below — a MenuInflater constructor
+        // converts the fresh instance into the handle object.
+        if let Some(v) = self.try_invoke_menu(method, args) {
+            return Some(v);
+        }
+
+        // The layout inflater service (fork milestone 16).
+        if let Some(v) = self.try_invoke_layout_inflater(method, args) {
+            return Some(v);
+        }
+
+        // java.util.Random / ThreadLocalRandom (fork milestone 16).
+        if let Some(v) = self.try_invoke_random(method, args) {
+            return Some(v);
+        }
+
+        // java.util.Locale / LocaleList / Configuration.getLocales
+        // (fork milestone 16).
+        if let Some(v) = self.try_invoke_locale(method, args) {
+            return Some(v);
+        }
+
+        // android.view.Window / TypedArray (fork milestone 16).
+        if let Some(v) = self.try_invoke_window(method, args) {
+            return Some(v);
+        }
+
+        // android.content.pm.PackageManager (fork milestone 16).
+        if let Some(v) = self.try_invoke_package_manager(method, args) {
+            return Some(v);
+        }
+
+        // Framework FragmentManager / FragmentTransaction
+        // (fork milestone 16).
+        if let Some(v) = self.try_invoke_framework_fragments(method, args) {
+            return Some(v);
+        }
+
+        // java.lang.ref.WeakReference / SoftReference (fork
+        // milestone 16).
+        if let Some(v) = self.try_invoke_reference(method, args) {
+            return Some(v);
+        }
+
+        // java.lang.Package (fork milestone 16).
+        if let Some(v) = self.try_invoke_package(method, args) {
+            return Some(v);
+        }
+
+        // java.util.Calendar / java.util.Date (fork milestone 16).
+        if let Some(v) = self.try_invoke_calendar(method, args) {
+            return Some(v);
+        }
+
+        // java.text.DateFormat / SimpleDateFormat (fork
+        // milestone 16).
+        if let Some(v) = self.try_invoke_date_format(method, args) {
+            return Some(v);
+        }
+
+        // java.io.File (fork milestone 16).
+        if let Some(v) = self.try_invoke_file(method, args) {
+            return Some(v);
+        }
+
+        // `Object.getClass()` (fork milestone 16): final, so no
+        // DEX override can exist; every receiver's runtime class
+        // is known to the host. AppCompat's delegate constructor
+        // keys its night-mode map by `context.getClass().getName()`
+        // — a stubbed null there was fatal.
+        if method.name == "getClass"
+            && method.proto.parameters.is_empty()
+            && method.proto.return_type == "Ljava/lang/Class;"
+        {
+            if let Some(recv) = args.first().copied() {
+                if let Some(desc) = self.class_of(recv) {
+                    return Some(self.alloc_class(desc));
+                }
+            }
+        }
+
+        // `Object.clone()` (fork milestone 16): enum `values()`
+        // is `$VALUES.clone()`, so a stubbed clone made every
+        // enum's values() return null. Arrays clone to a new
+        // array with the same elements/component; plain instances
+        // clone to a shallow field copy (the `Cloneable`
+        // contract). Other HLE objects are shared handles whose
+        // state lives in the host — cloning them returns the
+        // same handle (documented approximation).
+        if method.name == "clone"
+            && method.proto.parameters.is_empty()
+            && method.proto.return_type == "Ljava/lang/Object;"
+        {
+            if let Some(recv) = args.first().copied() {
+                if let Some(slot) = self.obj_slot(recv) {
+                    let cloned = match &self.objects[slot] {
+                        HleObject::Array {
+                            len,
+                            elems,
+                            component,
+                        } => Some(HleObject::Array {
+                            len: *len,
+                            elems: elems.clone(),
+                            component: component.clone(),
+                        }),
+                        HleObject::Instance { class, fields } => {
+                            Some(HleObject::Instance {
+                                class: class.clone(),
+                                fields: fields.clone(),
+                            })
+                        }
+                        _ => None,
+                    };
+                    if let Some(obj) = cloned {
+                        self.objects.push(obj);
+                        return Some(Value::Obj(self.objects.len() as u32));
+                    }
+                    return Some(recv);
+                }
+            }
+        }
+
         // Core Java library (milestone 11): java.util collections,
         // boxed primitives, java.lang.Math, java.util.Formatter.
         // Must run before the generic <init> stub below — collection
@@ -2549,6 +3203,36 @@ impl HleHost {
                 return self.try_invoke_prefs_editor(method, args)
             }
             "Ljava/lang/Class;" => return self.try_invoke_class(method, args),
+            "Ljava/lang/ClassLoader;" => {
+                return self.try_invoke_class_loader(method, args)
+            }
+            "Ljava/nio/charset/Charset;" => {
+                return self.try_invoke_charset(method, args)
+            }
+            "Landroid/view/LayoutInflater;" if method.name == "from" => {
+                return Some(self.system_service("layout_inflater"))
+            }
+            "Landroid/os/Looper;" | "Ljava/lang/Thread;" => {
+                return self.try_invoke_looper(method, args)
+            }
+            "Landroid/os/Handler;" => {
+                return self.try_invoke_handler(method, args)
+            }
+            "Ljava/lang/Enum;" => return self.try_invoke_enum(method, args),
+            "Ljava/lang/Throwable;" => match method.name.as_str() {
+                // ART never returns a null stack trace; code
+                // that post-processes traces (Kotlin's
+                // Intrinsics.sanitizeStackTrace) array-lengths
+                // the result unconditionally (fork milestone 16).
+                "getStackTrace" => {
+                    return Some(self.alloc_array_elems_typed(
+                        Vec::new(),
+                        Some("Ljava/lang/StackTraceElement;".to_string()),
+                    ))
+                }
+                "fillInStackTrace" => return Some(*args.first()?),
+                _ => return None,
+            },
             // Milestone 15: `PreferenceManager.getDefaultSharedPreferences`
             // is how most pre-AndroidX apps get their prefs. The
             // default store's name is `<package>_preferences`, the
@@ -3533,6 +4217,351 @@ impl HleHost {
         }
     }
 
+    // ---- Options menus (fork milestone 16) ----
+
+    /// Allocate an empty `android.view.Menu` object.
+    pub fn alloc_menu(&mut self) -> Value {
+        self.objects.push(HleObject::Menu(MenuData::default()));
+        Value::Obj(self.objects.len() as u32)
+    }
+
+    /// Allocate the `android.view.SubMenu` owned by item `id` of
+    /// `parent_menu`.
+    pub fn alloc_submenu(&mut self, parent_menu: Value, id: i32) -> Value {
+        self.objects.push(HleObject::SubMenu(MenuData {
+            items: Vec::new(),
+            group_checkable: std::collections::HashMap::new(),
+            parent_item: Some((parent_menu, id)),
+        }));
+        Value::Obj(self.objects.len() as u32)
+    }
+
+    /// Allocate a live `android.view.MenuItem` handle on the
+    /// item with host uid `uid` under `menu` (the handle resolves
+    /// recursively from `menu`, so it may name an item of a
+    /// nested submenu). `id` is the item's Android ID, carried
+    /// for `getItemId`.
+    pub fn alloc_menu_item(&mut self, menu: Value, id: i32, uid: u64) -> Value {
+        self.objects.push(HleObject::MenuItem { menu, id, uid });
+        Value::Obj(self.objects.len() as u32)
+    }
+
+    /// The menu object recorded for an activity (fork milestone
+    /// 16), if its `onCreateOptionsMenu` produced one.
+    pub fn menu_for_activity(&self, activity: Value) -> Option<Value> {
+        let key = self.obj_key(activity)?;
+        self.activity_menus.get(&key).copied()
+    }
+
+    fn menu_data(&self, v: Value) -> Option<&MenuData> {
+        match &self.objects[self.obj_slot(v)?] {
+            HleObject::Menu(d) | HleObject::SubMenu(d) => Some(d),
+            _ => None,
+        }
+    }
+
+    fn menu_data_mut(&mut self, v: Value) -> Option<&mut MenuData> {
+        let slot = self.obj_slot(v)?;
+        match &mut self.objects[slot] {
+            HleObject::Menu(d) | HleObject::SubMenu(d) => Some(d),
+            _ => None,
+        }
+    }
+
+    /// Every menu object reachable from `root` (itself plus all
+    /// submenu objects, depth-first). Group operations and item
+    /// removal span submenus in Android, so mutating callers first
+    /// gather the objects read-only, then mutate them one by one.
+    fn menu_tree(&self, root: Value) -> Vec<Value> {
+        let mut out = Vec::new();
+        let mut stack = vec![root];
+        while let Some(m) = stack.pop() {
+            if !out.contains(&m) {
+                out.push(m);
+            }
+            if let Some(data) = self.menu_data(m) {
+                for item in &data.items {
+                    if let Some(sub) = item.submenu {
+                        stack.push(sub);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Locate item `id` under `root`: the owning menu object and
+    /// the item's index in it. Searches submenus recursively, like
+    /// `Menu.findItem`.
+    pub fn locate_menu_item(&self, root: Value, id: i32) -> Option<(Value, usize)> {
+        for m in self.menu_tree(root) {
+            let data = self.menu_data(m)?;
+            if let Some(idx) = data.items.iter().position(|i| i.id == id) {
+                return Some((m, idx));
+            }
+        }
+        None
+    }
+
+    /// A snapshot of item `id`'s data under `root`, if it exists.
+    pub fn menu_item_data(&self, root: Value, id: i32) -> Option<MenuItemData> {
+        let (owner, idx) = self.locate_menu_item(root, id)?;
+        self.menu_data(owner)?.items.get(idx).cloned()
+    }
+
+    fn menu_item_mut(&mut self, root: Value, id: i32) -> Option<&mut MenuItemData> {
+        let (owner, idx) = self.locate_menu_item(root, id)?;
+        self.menu_data_mut(owner)?.items.get_mut(idx)
+    }
+
+    /// Locate the item with host uid `uid` under `root`: the
+    /// owning menu object and the item's index in it (fork
+    /// milestone 16). Uids are unique across the whole menu tree,
+    /// unlike item IDs.
+    pub fn locate_menu_item_by_uid(
+        &self,
+        root: Value,
+        uid: u64,
+    ) -> Option<(Value, usize)> {
+        for m in self.menu_tree(root) {
+            let data = self.menu_data(m)?;
+            if let Some(idx) = data.items.iter().position(|i| i.uid == uid) {
+                return Some((m, idx));
+            }
+        }
+        None
+    }
+
+    /// A snapshot of the data of the item with host uid `uid`.
+    pub fn menu_item_data_by_uid(&self, root: Value, uid: u64) -> Option<MenuItemData> {
+        let (owner, idx) = self.locate_menu_item_by_uid(root, uid)?;
+        self.menu_data(owner)?.items.get(idx).cloned()
+    }
+
+    fn menu_item_mut_by_uid(
+        &mut self,
+        root: Value,
+        uid: u64,
+    ) -> Option<&mut MenuItemData> {
+        let (owner, idx) = self.locate_menu_item_by_uid(root, uid)?;
+        self.menu_data_mut(owner)?.items.get_mut(idx)
+    }
+
+    /// Insert an item into `menu`, keeping display order (sorted
+    /// by `order`, stable for ties — `MenuImpl`'s rule) and
+    /// applying the group's recorded checkable behaviour. Assigns
+    /// the item's host uid and returns it.
+    pub fn menu_add(&mut self, menu: Value, mut item: MenuItemData) -> u64 {
+        self.next_menu_uid += 1;
+        item.uid = self.next_menu_uid;
+        let uid = item.uid;
+        let behaviour = self
+            .menu_data(menu)
+            .and_then(|d| d.group_checkable.get(&item.group_id).copied());
+        if let Some((checkable, _)) = behaviour {
+            item.checkable = item.checkable || checkable;
+        }
+        if let Some(data) = self.menu_data_mut(menu) {
+            let pos = data
+                .items
+                .iter()
+                .position(|i| i.order > item.order)
+                .unwrap_or(data.items.len());
+            data.items.insert(pos, item);
+        }
+        uid
+    }
+
+    /// `MenuItem.setChecked` semantics (fork milestone 16): the
+    /// addressed item — by host uid, since sibling IDs repeat —
+    /// takes the new state; in an exclusive group
+    /// (`checkableBehavior="single"` / `setGroupCheckable(…,
+    /// true)`), checking it also unchecks its group siblings in
+    /// the same menu.
+    pub fn menu_set_checked(&mut self, root: Value, uid: u64, checked: bool) {
+        let Some(item) = self.menu_item_data_by_uid(root, uid) else {
+            return;
+        };
+        let (owner, _) = self.locate_menu_item_by_uid(root, uid).unwrap();
+        let exclusive = checked
+            && item.group_id != 0
+            && self
+                .menu_data(owner)
+                .and_then(|d| d.group_checkable.get(&item.group_id).copied())
+                .map(|(_, ex)| ex)
+                .unwrap_or(false);
+        if let Some(data) = self.menu_data_mut(owner) {
+            for it in &mut data.items {
+                if it.uid == uid {
+                    it.checked = checked;
+                } else if exclusive && it.group_id == item.group_id {
+                    it.checked = false;
+                }
+            }
+        }
+    }
+
+    /// The flattened host-side listing of a menu (fork milestone
+    /// 16): items in display order, submenu children following
+    /// their parent one level deeper. Invisible items are included
+    /// — visibility is app state the listing consumer may filter;
+    /// `onPrepareOptionsMenu` toggles it per state, as Editor does.
+    pub fn menu_entries(&self, root: Value) -> Vec<MenuEntry> {
+        fn walk(
+            host: &HleHost,
+            menu: Value,
+            depth: usize,
+            out: &mut Vec<MenuEntry>,
+        ) {
+            let Some(data) = host.menu_data(menu) else {
+                return;
+            };
+            for item in &data.items {
+                out.push(MenuEntry {
+                    id: item.id,
+                    title: item.title.clone(),
+                    checked: item.checked,
+                    has_submenu: item.submenu.is_some(),
+                    depth,
+                });
+                if let Some(sub) = item.submenu {
+                    walk(host, sub, depth + 1, out);
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(self, root, 0, &mut out);
+        out
+    }
+
+    /// Number of top-level items in a menu.
+    pub fn menu_top_count(&self, root: Value) -> usize {
+        self.menu_data(root).map(|d| d.items.len()).unwrap_or(0)
+    }
+
+    /// Parse a compiled menu resource and add its items to `menu`
+    /// (fork milestone 16): `<item>` elements (id, title incl.
+    /// `@string` references, checkable/checked, visible/enabled,
+    /// `orderInCategory`, `showAsAction`, `actionViewClass`),
+    /// `<group>` elements (id, `checkableBehavior`, visible/
+    /// enabled defaults for their items) and nested `<menu>`
+    /// submenus. Icons, shortcuts and action layouts are parsed
+    /// by the AXML reader but not modelled. Returns false when
+    /// the resource does not resolve to a menu file.
+    pub fn inflate_menu(&mut self, menu: Value, res_id: u32) -> bool {
+        let Some(res) = self.resources.clone() else {
+            return false;
+        };
+        let Some(root) = res.menu(res_id) else {
+            return false;
+        };
+        self.inflate_menu_children(menu, &root.children, &res, 0, true, true);
+        true
+    }
+
+    fn inflate_menu_children(
+        &mut self,
+        menu: Value,
+        children: &[crate::apkrt::binxml::XmlElement],
+        res: &crate::android::res::Resources,
+        group_id: i32,
+        group_visible: bool,
+        group_enabled: bool,
+    ) {
+        for el in children {
+            match el.name.as_str() {
+                "group" => {
+                    let gid = menu_attr_ref(el, "id")
+                        .map(|v| v as i32)
+                        .unwrap_or(group_id);
+                    let behaviour = menu_attr_int(el, "checkableBehavior").unwrap_or(0);
+                    if behaviour != 0 {
+                        if let Some(data) = self.menu_data_mut(menu) {
+                            data.group_checkable
+                                .insert(gid, (true, behaviour == 2));
+                        }
+                    }
+                    let vis = menu_attr_bool(el, "visible").unwrap_or(true) && group_visible;
+                    let en = menu_attr_bool(el, "enabled").unwrap_or(true) && group_enabled;
+                    self.inflate_menu_children(menu, &el.children, res, gid, vis, en);
+                }
+                "item" => {
+                    let mut item = MenuItemData {
+                        group_id,
+                        id: menu_attr_ref(el, "id").map(|v| v as i32).unwrap_or(0),
+                        order: menu_attr_int(el, "orderInCategory").unwrap_or(0),
+                        title: menu_attr_text(el, "title", res).unwrap_or_default(),
+                        title_condensed: menu_attr_text(el, "titleCondensed", res),
+                        visible: menu_attr_bool(el, "visible").unwrap_or(group_visible),
+                        enabled: menu_attr_bool(el, "enabled").unwrap_or(group_enabled),
+                        checkable: menu_attr_bool(el, "checkable").unwrap_or(false),
+                        checked: menu_attr_bool(el, "checked").unwrap_or(false),
+                        show_as_action: menu_attr_int(el, "showAsAction").unwrap_or(0),
+                        action_view_class: menu_attr_raw(el, "actionViewClass"),
+                        ..MenuItemData::default()
+                    };
+                    // A nested <menu> element is this item's submenu.
+                    if let Some(sub_el) =
+                        el.children.iter().find(|c| c.name == "menu")
+                    {
+                        let sub = self.alloc_submenu(menu, item.id);
+                        item.submenu = Some(sub);
+                        let sub_children = sub_el.children.clone();
+                        self.inflate_menu_children(sub, &sub_children, res, 0, true, true);
+                    }
+                    self.menu_add(menu, item);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Resolve a class name for `Class.forName` /
+    /// `ClassLoader.loadClass` (fork milestone 16): the dotted
+    /// binary name becomes a descriptor; the class "exists" when
+    /// the DEX defines it or it belongs to the framework the HLE
+    /// itself models (`java.*`, `android.*`, `dalvik.*` — the
+    /// emulated device ships those). A miss raises a catchable
+    /// `ClassNotFoundException` through `pending_throw`, exactly
+    /// what reflective bootstraps (Kotlin's `Reflection` factory
+    /// probe, fragment factories) branch on; the returned value
+    /// is then never used, because the interpreter dispatches the
+    /// pending throw first.
+    pub fn class_for_name(&mut self, dotted: &str) -> Value {
+        let desc = if dotted.starts_with('L') && dotted.ends_with(';') {
+            dotted.to_string()
+        } else if dotted.starts_with('[') {
+            dotted.replace('.', "/")
+        } else {
+            format!("L{};", dotted.replace('.', "/"))
+        };
+        let framework = desc.starts_with("Ljava/")
+            || desc.starts_with("Landroid/")
+            || desc.starts_with("Ldalvik/")
+            || desc.starts_with("Lcom/android/internal/");
+        if framework || self.dex_classes.contains(&desc) {
+            self.alloc_class(desc)
+        } else {
+            self.raise_exception(
+                "Ljava/lang/ClassNotFoundException;",
+                dotted.to_string(),
+            );
+            Value::Int(0)
+        }
+    }
+
+    /// The session's shared app `ClassLoader` object (fork
+    /// milestone 16).
+    pub fn app_class_loader(&mut self) -> Value {
+        if let Some(loader) = self.app_class_loader {
+            return loader;
+        }
+        self.objects.push(HleObject::ClassLoader);
+        let loader = Value::Obj(self.objects.len() as u32);
+        self.app_class_loader = Some(loader);
+        loader
+    }
+
     /// `android.app.AlertDialog` + `AlertDialog$Builder` (fork
     /// milestone 12). The builder accumulates title/message/buttons/
     /// items; every setter returns the builder for chaining.
@@ -3557,11 +4586,30 @@ impl HleHost {
         if is_builder {
             let recv = *args.first()?;
             if name == "<init>" {
-                let _ = self.as_builder(recv)?;
+                let slot = self.as_builder(recv)?;
+                // Remember the constructor's Context for
+                // getContext() (fork milestone 16).
+                if let Some(ctx) = args.get(1).copied() {
+                    if let HleObject::DialogBuilder(d) = &mut self.objects[slot] {
+                        d.context = Some(ctx);
+                    }
+                }
                 return Some(Value::Int(0));
             }
             let slot = self.as_builder(recv)?;
             match name {
+                "getContext" => {
+                    let ctx = match &self.objects[slot] {
+                        HleObject::DialogBuilder(d) => d.context,
+                        _ => None,
+                    };
+                    Some(ctx.unwrap_or_else(|| {
+                        self.activity_stack
+                            .last()
+                            .map(|s| s.activity)
+                            .unwrap_or(Value::Obj(0))
+                    }))
+                }
                 "setTitle" => {
                     let text = self.dialog_text_arg(*args.get(1)?);
                     if let HleObject::DialogBuilder(d) = &mut self.objects[slot] {
@@ -3630,11 +4678,22 @@ impl HleHost {
                     }
                     Some(recv)
                 }
+                "setView" => {
+                    let view = args.get(1).copied().unwrap_or(Value::Obj(0));
+                    if let HleObject::DialogBuilder(d) = &mut self.objects[slot] {
+                        d.view = if Self::is_null_ref(view) {
+                            None
+                        } else {
+                            Some(view)
+                        };
+                    }
+                    Some(recv)
+                }
                 // Accepted and ignored, returning the builder so
                 // chains keep working: no cancel/dismiss event
                 // routing exists to deliver them to.
                 "setOnCancelListener" | "setOnDismissListener" | "setIcon"
-                | "setView" | "setInverseBackgroundForced" => Some(recv),
+                | "setInverseBackgroundForced" => Some(recv),
                 "create" => {
                     let data = match &self.objects[slot] {
                         HleObject::DialogBuilder(d) => d.clone(),
@@ -3702,6 +4761,21 @@ impl HleHost {
                     Some(Value::Int(0))
                 }
                 "setCanceledOnTouchOutside" => Some(Value::Int(0)),
+                // Dialog.findViewById searches the custom view
+                // installed with setView (fork milestone 16).
+                "findViewById" => {
+                    let id = args.get(1)?.as_int();
+                    let root = match &self.objects[slot] {
+                        HleObject::AlertDialog(d) => d.view,
+                        _ => None,
+                    };
+                    Some(match root {
+                        Some(root) => {
+                            self.find_view_by_id(root, id).unwrap_or(Value::Obj(0))
+                        }
+                        None => Value::Obj(0),
+                    })
+                }
                 _ => None,
             }
         }
@@ -3709,6 +4783,2014 @@ impl HleHost {
 
     /// Slot of `v` as a Bundle object, converting a not-yet-
     /// constructed `android.os.Bundle` instance on first use.
+    /// `android.view.Menu` / `SubMenu` / `MenuItem` /
+    /// `MenuInflater` (fork milestone 16). Menus are HLE objects
+    /// end to end: the runtime creates the `Menu`, the app's
+    /// `onCreateOptionsMenu` fills it (usually via
+    /// `MenuInflater.inflate` on a compiled menu resource, whose
+    /// items — submenus, checkable groups and all — land in
+    /// `MenuData`), and `onPrepareOptionsMenu` mutates the same
+    /// state the host later lists and selects from. Dispatch is
+    /// by receiver object kind, so calls through the `Menu` /
+    /// `MenuItem` interface references javac emits land here.
+    fn try_invoke_menu(&mut self, method: &MethodId, args: &[Value]) -> Option<Value> {
+        let class = method.class.as_str();
+        let name = method.name.as_str();
+        if class == "Landroid/view/MenuInflater;" {
+            let recv = *args.first()?;
+            if name == "<init>" {
+                // `new MenuInflater(context)` — and the chained
+                // framework constructor of a subclass — both just
+                // need the handle to exist.
+                self.convert_fresh_instance(recv, HleObject::MenuInflater);
+                return Some(Value::Int(0));
+            }
+            let slot = self.obj_slot(recv)?;
+            if !matches!(self.objects[slot], HleObject::MenuInflater) {
+                return None;
+            }
+            if name == "inflate" {
+                let res_id = args.get(1)?.as_int();
+                let menu = *args.get(2)?;
+                if self.menu_data(menu).is_some() {
+                    self.inflate_menu(menu, res_id as u32);
+                }
+                return Some(Value::Int(0));
+            }
+            return None;
+        }
+        let recv = *args.first()?;
+        let slot = self.obj_slot(recv)?;
+        enum Target {
+            Menu,
+            Item,
+        }
+        let target = match &self.objects[slot] {
+            HleObject::Menu(_) | HleObject::SubMenu(_) => Target::Menu,
+            HleObject::MenuItem { .. } => Target::Item,
+            _ => return None,
+        };
+        match target {
+            Target::Menu => self.invoke_on_menu(method, args, recv),
+            Target::Item => self.invoke_on_menu_item(method, args, recv),
+        }
+    }
+
+    /// The `Menu` surface on a Menu/SubMenu object (fork milestone
+    /// 16): the `add` family (which returns live `MenuItem`
+    /// handles), `addSubMenu`, `findItem`/`getItem`, group
+    /// operations, removal and clearing. Unknown methods fall
+    /// through (`None`) — an app calling an unmodelled `Menu`
+    /// method gets the generic stub, never a wrong answer.
+    fn invoke_on_menu(
+        &mut self,
+        method: &MethodId,
+        args: &[Value],
+        recv: Value,
+    ) -> Option<Value> {
+        let name = method.name.as_str();
+        let params = &method.proto.parameters;
+        match name {
+            "add" => {
+                let (group_id, id, order, title) = match params.len() {
+                    1 => (
+                        0,
+                        0,
+                        0,
+                        args.get(1).and_then(|v| self.string_content(*v))?,
+                    ),
+                    4 => {
+                        let title = if params[3] == "I" {
+                            let rid = args.get(4)?.as_int();
+                            self.resources
+                                .as_ref()
+                                .and_then(|r| r.string(rid as u32))
+                                .unwrap_or_default()
+                        } else {
+                            args.get(4).and_then(|v| self.string_content(*v))?
+                        };
+                        (
+                            args.get(1)?.as_int(),
+                            args.get(2)?.as_int(),
+                            args.get(3)?.as_int(),
+                            title,
+                        )
+                    }
+                    _ => return None,
+                };
+                let uid = self.menu_add(
+                    recv,
+                    MenuItemData {
+                        group_id,
+                        id,
+                        order,
+                        title,
+                        ..MenuItemData::default()
+                    },
+                );
+                Some(self.alloc_menu_item(recv, id, uid))
+            }
+            "addSubMenu" => {
+                let (group_id, id, order, title) = match params.len() {
+                    1 => (
+                        0,
+                        0,
+                        0,
+                        args.get(1).and_then(|v| self.string_content(*v))?,
+                    ),
+                    4 => {
+                        let title = if params[3] == "I" {
+                            let rid = args.get(4)?.as_int();
+                            self.resources
+                                .as_ref()
+                                .and_then(|r| r.string(rid as u32))
+                                .unwrap_or_default()
+                        } else {
+                            args.get(4).and_then(|v| self.string_content(*v))?
+                        };
+                        (
+                            args.get(1)?.as_int(),
+                            args.get(2)?.as_int(),
+                            args.get(3)?.as_int(),
+                            title,
+                        )
+                    }
+                    _ => return None,
+                };
+                let sub = self.alloc_submenu(recv, id);
+                self.menu_add(
+                    recv,
+                    MenuItemData {
+                        group_id,
+                        id,
+                        order,
+                        title,
+                        submenu: Some(sub),
+                        ..MenuItemData::default()
+                    },
+                );
+                Some(sub)
+            }
+            "findItem" => {
+                let id = args.get(1)?.as_int();
+                match self.menu_item_data(recv, id) {
+                    Some(d) => Some(self.alloc_menu_item(recv, id, d.uid)),
+                    None => Some(Value::Obj(0)),
+                }
+            }
+            "getItem" => {
+                if params.is_empty() {
+                    // SubMenu.getItem(): the parent item — the
+                    // item of the parent menu whose submenu this
+                    // object is (resolved by identity, since
+                    // sibling IDs repeat).
+                    let parent_menu = self
+                        .menu_data(recv)
+                        .and_then(|d| d.parent_item)
+                        .map(|(menu, _)| menu);
+                    let found = parent_menu.and_then(|menu| {
+                        self.menu_data(menu).and_then(|d| {
+                            d.items
+                                .iter()
+                                .find(|i| i.submenu == Some(recv))
+                                .map(|i| (menu, i.id, i.uid))
+                        })
+                    });
+                    return Some(match found {
+                        Some((menu, id, uid)) => {
+                            self.alloc_menu_item(menu, id, uid)
+                        }
+                        None => Value::Obj(0),
+                    });
+                }
+                let idx = args.get(1)?.as_int();
+                let item = self
+                    .menu_data(recv)
+                    .and_then(|d| d.items.get(idx as usize))
+                    .map(|i| (i.id, i.uid));
+                match item {
+                    Some((id, uid)) => Some(self.alloc_menu_item(recv, id, uid)),
+                    None => {
+                        self.raise_exception(
+                            "Ljava/lang/IndexOutOfBoundsException;",
+                            format!("menu item index {idx}"),
+                        );
+                        Some(Value::Int(0))
+                    }
+                }
+            }
+            "size" => Some(Value::Int(
+                self.menu_data(recv)
+                    .map(|d| d.items.len() as i32)
+                    .unwrap_or(0),
+            )),
+            "hasVisibleItems" => Some(Value::Int(
+                self.menu_data(recv)
+                    .map(|d| d.items.iter().any(|i| i.visible) as i32)
+                    .unwrap_or(0),
+            )),
+            "removeItem" => {
+                let id = args.get(1)?.as_int();
+                if let Some((owner, idx)) = self.locate_menu_item(recv, id) {
+                    if let Some(data) = self.menu_data_mut(owner) {
+                        data.items.remove(idx);
+                    }
+                }
+                Some(Value::Int(0))
+            }
+            "removeGroup" => {
+                let group = args.get(1)?.as_int();
+                for m in self.menu_tree(recv) {
+                    if let Some(data) = self.menu_data_mut(m) {
+                        data.items.retain(|i| i.group_id != group);
+                    }
+                }
+                Some(Value::Int(0))
+            }
+            "clear" => {
+                if let Some(data) = self.menu_data_mut(recv) {
+                    data.items.clear();
+                }
+                Some(Value::Int(0))
+            }
+            "setGroupCheckable" => {
+                let group = args.get(1)?.as_int();
+                let checkable = args.get(2)?.as_int() != 0;
+                let exclusive = args.get(3).map(|v| v.as_int() != 0).unwrap_or(false);
+                if let Some(data) = self.menu_data_mut(recv) {
+                    data.group_checkable.insert(group, (checkable, exclusive));
+                }
+                for m in self.menu_tree(recv) {
+                    if let Some(data) = self.menu_data_mut(m) {
+                        for item in &mut data.items {
+                            if item.group_id == group {
+                                item.checkable = checkable;
+                            }
+                        }
+                    }
+                }
+                Some(Value::Int(0))
+            }
+            "setGroupVisible" | "setGroupEnabled" => {
+                let group = args.get(1)?.as_int();
+                let flag = args.get(2)?.as_int() != 0;
+                for m in self.menu_tree(recv) {
+                    if let Some(data) = self.menu_data_mut(m) {
+                        for item in &mut data.items {
+                            if item.group_id == group {
+                                if name == "setGroupVisible" {
+                                    item.visible = flag;
+                                } else {
+                                    item.enabled = flag;
+                                }
+                            }
+                        }
+                    }
+                }
+                Some(Value::Int(0))
+            }
+            // SubMenu header/icon setters: the header is not
+            // rendered; the calls chain on the submenu itself.
+            "setHeaderTitle" | "setHeaderIcon" | "setIcon" if self.menu_data(recv).is_some() => {
+                Some(Value::Int(0))
+            }
+            "close" | "setQwertyMode" => Some(Value::Int(0)),
+            "isShortcutKey" | "performShortcut" | "performIdentifierAction" => {
+                Some(Value::Int(0))
+            }
+            _ => None,
+        }
+    }
+
+    /// The `MenuItem` surface on a live item handle (fork
+    /// milestone 16): identity/order reads, the fluent state
+    /// setters apps drive from `onPrepareOptionsMenu` and item
+    /// handlers (`setVisible`, `setChecked`, …), submenu access,
+    /// and the action-view surface (`getActionView` materialises
+    /// the item's `actionViewClass` — Editor's SearchView — as a
+    /// real view object; expand/collapse state is tracked).
+    fn invoke_on_menu_item(
+        &mut self,
+        method: &MethodId,
+        args: &[Value],
+        recv: Value,
+    ) -> Option<Value> {
+        let (menu, id, uid) = match &self.objects[self.obj_slot(recv)?] {
+            HleObject::MenuItem { menu, id, uid } => (*menu, *id, *uid),
+            _ => return None,
+        };
+        let name = method.name.as_str();
+        match name {
+            "getItemId" => Some(Value::Int(id)),
+            "getGroupId" => Some(Value::Int(
+                self.menu_item_data_by_uid(menu, uid)?.group_id,
+            )),
+            "getOrder" => Some(Value::Int(self.menu_item_data_by_uid(menu, uid)?.order)),
+            "getTitle" | "getTitleCondensed" => {
+                let item = self.menu_item_data_by_uid(menu, uid)?;
+                let title = if name == "getTitleCondensed" {
+                    item.title_condensed.unwrap_or(item.title)
+                } else {
+                    item.title
+                };
+                Some(self.alloc_string(title))
+            }
+            "setTitle" => {
+                let title = if method.proto.parameters.first().map(|s| s.as_str())
+                    == Some("I")
+                {
+                    let rid = args.get(1)?.as_int();
+                    self.resources
+                        .as_ref()
+                        .and_then(|r| r.string(rid as u32))
+                        .unwrap_or_default()
+                } else {
+                    args.get(1).and_then(|v| self.string_content(*v))?
+                };
+                self.menu_item_mut_by_uid(menu, uid)?.title = title;
+                Some(recv)
+            }
+            "setTitleCondensed" => {
+                let title = args.get(1).and_then(|v| self.string_content(*v))?;
+                self.menu_item_mut_by_uid(menu, uid)?.title_condensed = Some(title);
+                Some(recv)
+            }
+            "isVisible" => Some(Value::Int(
+                self.menu_item_data_by_uid(menu, uid)?.visible as i32,
+            )),
+            "setVisible" => {
+                let flag = args.get(1)?.as_int() != 0;
+                self.menu_item_mut_by_uid(menu, uid)?.visible = flag;
+                Some(recv)
+            }
+            "isEnabled" => Some(Value::Int(
+                self.menu_item_data_by_uid(menu, uid)?.enabled as i32,
+            )),
+            "setEnabled" => {
+                let flag = args.get(1)?.as_int() != 0;
+                self.menu_item_mut_by_uid(menu, uid)?.enabled = flag;
+                Some(recv)
+            }
+            "isCheckable" => Some(Value::Int(
+                self.menu_item_data_by_uid(menu, uid)?.checkable as i32,
+            )),
+            "setCheckable" => {
+                let flag = args.get(1)?.as_int() != 0;
+                self.menu_item_mut_by_uid(menu, uid)?.checkable = flag;
+                Some(recv)
+            }
+            "isChecked" => Some(Value::Int(
+                self.menu_item_data_by_uid(menu, uid)?.checked as i32,
+            )),
+            "setChecked" => {
+                let flag = args.get(1)?.as_int() != 0;
+                self.menu_set_checked(menu, uid, flag);
+                Some(recv)
+            }
+            "hasSubMenu" => Some(Value::Int(
+                self.menu_item_data_by_uid(menu, uid)?.submenu.is_some() as i32,
+            )),
+            "getSubMenu" => Some(
+                self.menu_item_data_by_uid(menu, uid)?
+                    .submenu
+                    .unwrap_or(Value::Obj(0)),
+            ),
+            "getActionView" => {
+                let item = self.menu_item_data_by_uid(menu, uid)?;
+                if let Some(view) = item.action_view {
+                    return Some(view);
+                }
+                let class_name = item.action_view_class?;
+                let desc = format!("L{};", class_name.replace('.', "/"));
+                let view = self.alloc_view(&desc);
+                self.menu_item_mut_by_uid(menu, uid)?.action_view = Some(view);
+                Some(view)
+            }
+            "setActionView" => {
+                let view = if method.proto.parameters.first().map(|s| s.as_str())
+                    == Some("I")
+                {
+                    let rid = args.get(1)?.as_int();
+                    if rid > 0 {
+                        self.inflate_layout(rid as u32)
+                    } else {
+                        None
+                    }
+                } else {
+                    args.get(1).copied()
+                };
+                self.menu_item_mut_by_uid(menu, uid)?.action_view = view;
+                Some(recv)
+            }
+            "expandActionView" => {
+                self.menu_item_mut_by_uid(menu, uid)?.action_expanded = true;
+                Some(Value::Int(1))
+            }
+            "collapseActionView" => {
+                let item = self.menu_item_mut_by_uid(menu, uid)?;
+                let was = item.action_expanded;
+                item.action_expanded = false;
+                Some(Value::Int(was as i32))
+            }
+            "isActionViewExpanded" => Some(Value::Int(
+                self.menu_item_data_by_uid(menu, uid)?.action_expanded as i32,
+            )),
+            "setOnMenuItemClickListener" => {
+                let listener = args.get(1).copied().unwrap_or(Value::Obj(0));
+                self.menu_item_mut_by_uid(menu, uid)?.click_listener =
+                    if Self::is_null_ref(listener) {
+                        None
+                    } else {
+                        Some(listener)
+                    };
+                Some(recv)
+            }
+            "getMenuInfo" => Some(Value::Obj(0)),
+            "getIntent" => Some(Value::Obj(0)),
+            "getActionProvider" => Some(Value::Obj(0)),
+            "getAlphabeticShortcut" | "getNumericShortcut" => Some(Value::Int(0)),
+            // Fluent no-ops: icons, shortcuts and providers are
+            // accepted and not modelled (no action-bar rendering).
+            "setIcon" | "setIntent" | "setAlphabeticShortcut"
+            | "setNumericShortcut" | "setShortcut" | "setActionProvider"
+            | "setOnActionExpandListener" => Some(recv),
+            "setShowAsAction" => Some(Value::Int(0)),
+            "setShowAsActionFlags" => Some(recv),
+            _ => None,
+        }
+    }
+
+    /// `java.lang.ClassLoader` (fork milestone 16): `loadClass`
+    /// resolves exactly like `Class.forName` (including the
+    /// catchable `ClassNotFoundException`); the parent chain is
+    /// not modelled — the bootstrap loader is null, as on Android.
+    fn try_invoke_class_loader(
+        &mut self,
+        method: &MethodId,
+        args: &[Value],
+    ) -> Option<Value> {
+        // Static entry point: no receiver argument.
+        if method.name == "getSystemClassLoader" {
+            return Some(self.app_class_loader());
+        }
+        let recv = *args.first()?;
+        let slot = self.obj_slot(recv)?;
+        if !matches!(self.objects[slot], HleObject::ClassLoader) {
+            return None;
+        }
+        match method.name.as_str() {
+            "loadClass" => {
+                let name = self.string_content(*args.get(1)?)?;
+                Some(self.class_for_name(&name))
+            }
+            "getParent" => Some(Value::Obj(0)),
+            _ => None,
+        }
+    }
+
+    /// The session's `Application` object (fork milestone 16),
+    /// allocated on first request.
+    pub fn application(&mut self) -> Value {
+        if let Some(v) = self.application {
+            return v;
+        }
+        self.objects.push(HleObject::Instance {
+            class: "Landroid/app/Application;".to_string(),
+            fields: Vec::new(),
+        });
+        let v = Value::Obj(self.objects.len() as u32);
+        self.application = Some(v);
+        v
+    }
+
+    /// The shared object for system service `name` (fork
+    /// milestone 16), allocated on first request.
+    pub fn system_service(&mut self, name: &str) -> Value {
+        if let Some(v) = self.system_services.get(name) {
+            return *v;
+        }
+        self.objects
+            .push(HleObject::SystemService(name.to_string()));
+        let v = Value::Obj(self.objects.len() as u32);
+        self.system_services.insert(name.to_string(), v);
+        v
+    }
+
+    /// `android.view.LayoutInflater` (fork milestone 16): the
+    /// object is the `"layout_inflater"` system service. `inflate`
+    /// really inflates through the same resource path as
+    /// `setContentView`; with `attachToRoot` and a non-null root
+    /// Android returns the root, which is honoured. An
+    /// unresolvable resource degrades to an empty `FrameLayout`
+    /// rather than the `InflateException` ART would throw —
+    /// dialog-building code (Editor's find dialogs) only needs a
+    /// view tree to search with `findViewById`.
+    fn try_invoke_layout_inflater(
+        &mut self,
+        method: &MethodId,
+        args: &[Value],
+    ) -> Option<Value> {
+        let recv = *args.first()?;
+        let is_inflater = matches!(
+            &self.objects[self.obj_slot(recv)?],
+            HleObject::SystemService(name) if name == "layout_inflater"
+        );
+        if !is_inflater || method.name != "inflate" {
+            return None;
+        }
+        let res_id = args.get(1)?.as_int();
+        let root = args.get(2).copied().unwrap_or(Value::Obj(0));
+        let attach = args.get(3).map(|v| v.as_int() != 0).unwrap_or(false);
+        let view = self
+            .inflate_layout(res_id as u32)
+            .unwrap_or_else(|| self.alloc_view("Landroid/widget/FrameLayout;"));
+        if attach && !Self::is_null_ref(root) {
+            return Some(root);
+        }
+        Some(view)
+    }
+
+    /// The main `Looper` singleton (fork milestone 16).
+    pub fn main_looper(&mut self) -> Value {
+        if let Some(v) = self.main_looper {
+            return v;
+        }
+        self.objects.push(HleObject::Looper);
+        let v = Value::Obj(self.objects.len() as u32);
+        self.main_looper = Some(v);
+        v
+    }
+
+    /// The main `Thread` singleton (fork milestone 16): the only
+    /// thread this runtime has.
+    pub fn main_thread(&mut self) -> Value {
+        if let Some(v) = self.main_thread {
+            return v;
+        }
+        self.objects.push(HleObject::Thread("main".to_string()));
+        let v = Value::Obj(self.objects.len() as u32);
+        self.main_thread = Some(v);
+        v
+    }
+
+    /// `java.lang.Enum` (fork milestone 16): the constructor's
+    /// `(name, ordinal)` are captured into `enum_info`, and the
+    /// `final` accessors/comparison are answered from it —
+    /// `name()`, `ordinal()` and `compareTo()` are final in
+    /// `Enum`, so no DEX override can exist to shadow.
+    /// (`toString()` is NOT final and is deliberately left to
+    /// DEX dispatch / the stub.)
+    fn try_invoke_enum(&mut self, method: &MethodId, args: &[Value]) -> Option<Value> {
+        match method.name.as_str() {
+            "<init>" => {
+                let recv = *args.first()?;
+                let name = args.get(1).and_then(|v| self.string_content(*v))?;
+                let ordinal = args.get(2)?.as_int();
+                let key = self.obj_key(recv)?;
+                self.enum_info.insert(key, (name, ordinal));
+                Some(Value::Int(0))
+            }
+            "name" => {
+                let recv = *args.first()?;
+                let (name, _) = self.enum_info.get(&self.obj_key(recv)?)?.clone();
+                Some(self.alloc_string(name))
+            }
+            "ordinal" => {
+                let recv = *args.first()?;
+                let (_, ordinal) = self.enum_info.get(&self.obj_key(recv)?)?;
+                Some(Value::Int(*ordinal))
+            }
+            "compareTo" => {
+                let recv = *args.first()?;
+                let other = *args.get(1)?;
+                let (_, a) = self.enum_info.get(&self.obj_key(recv)?)?;
+                let (_, b) = self.enum_info.get(&self.obj_key(other)?)?;
+                Some(Value::Int(a - b))
+            }
+            _ => None,
+        }
+    }
+
+    /// `android.os.Looper` / `java.lang.Thread` statics and the
+    /// Looper's thread accessor (fork milestone 16). Everything
+    /// runs on the host's single thread, so `myLooper()` is the
+    /// main looper and `currentThread()` is the main thread —
+    /// which makes AndroidX's `isMainThread()` checks come out
+    /// true, as they are for code running in `onCreate`.
+    fn try_invoke_looper(&mut self, method: &MethodId, args: &[Value]) -> Option<Value> {
+        let class = method.class.as_str();
+        let name = method.name.as_str();
+        match (class, name) {
+            ("Landroid/os/Looper;", "getMainLooper")
+            | ("Landroid/os/Looper;", "myLooper") => Some(self.main_looper()),
+            ("Landroid/os/Looper;", "getThread") => Some(self.main_thread()),
+            ("Landroid/os/Looper;", "prepare")
+            | ("Landroid/os/Looper;", "prepareMainLooper")
+            | ("Landroid/os/Looper;", "loop")
+            | ("Landroid/os/Looper;", "quit")
+            | ("Landroid/os/Looper;", "quitSafely") => Some(Value::Int(0)),
+            ("Landroid/os/Looper;", "isCurrentThread") => Some(Value::Int(1)),
+            ("Ljava/lang/Thread;", "currentThread") => Some(self.main_thread()),
+            ("Ljava/lang/Thread;", "getName") => {
+                let recv = *args.first()?;
+                match &self.objects[self.obj_slot(recv)?] {
+                    HleObject::Thread(n) => {
+                        let n = n.clone();
+                        Some(self.alloc_string(n))
+                    }
+                    _ => None,
+                }
+            }
+            ("Ljava/lang/Thread;", "getId") => Some(Value::Wide(1)),
+            ("Ljava/lang/Thread;", "isAlive") => Some(Value::Int(1)),
+            _ => None,
+        }
+    }
+
+    /// `java.util.Random` / `ThreadLocalRandom` (fork milestone
+    /// 16): a real SplitMix64 generator behind the `Random`
+    /// surface. `ThreadLocalRandom.current()` returns a singleton
+    /// (Kotlin's platform random unwraps it during
+    /// `ActivityResultRegistry` key generation in ComponentActivity
+    /// construction, so a stubbed null there is fatal).
+    /// `Random`'s constructor converts the fresh instance;
+    /// `nextInt(bound)` validates the bound like the JDK.
+    fn try_invoke_random(&mut self, method: &MethodId, args: &[Value]) -> Option<Value> {
+        let class = method.class.as_str();
+        let name = method.name.as_str();
+        if class == "Ljava/util/concurrent/ThreadLocalRandom;" && name == "current" {
+            if let Some(v) = self.thread_local_random {
+                return Some(v);
+            }
+            self.objects.push(HleObject::Random {
+                state: 0x2545F4914F6CDD1D,
+                thread_local: true,
+            });
+            let v = Value::Obj(self.objects.len() as u32);
+            self.thread_local_random = Some(v);
+            return Some(v);
+        }
+        if name == "<init>"
+            && (class == "Ljava/util/Random;"
+                || class == "Ljava/util/concurrent/ThreadLocalRandom;")
+        {
+            let recv = *args.first()?;
+            let seed = match args.get(1) {
+                Some(s) => (s.as_wide() as u64) ^ 0x9E3779B97F4A7C15,
+                None => 0x2545F4914F6CDD1D,
+            };
+            if self.convert_fresh_instance(
+                recv,
+                HleObject::Random {
+                    state: seed,
+                    thread_local: class == "Ljava/util/concurrent/ThreadLocalRandom;",
+                },
+            ) {
+                return Some(Value::Int(0));
+            }
+            return None;
+        }
+        let recv = *args.first()?;
+        let slot = self.obj_slot(recv)?;
+        if !matches!(self.objects[slot], HleObject::Random { .. }) {
+            return None;
+        }
+        // SplitMix64 step.
+        fn next64(host: &mut HleHost, slot: usize) -> u64 {
+            if let HleObject::Random { state, .. } = &mut host.objects[slot] {
+                *state = state.wrapping_add(0x9E3779B97F4A7C15);
+                let mut z = *state;
+                z = (z ^ (z >> 30)).wrapping_mul(0xBF58476D1CE4E5B9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94D049BB133111EB);
+                z ^ (z >> 31)
+            } else {
+                0
+            }
+        }
+        match name {
+            "nextInt" => {
+                if method.proto.parameters.is_empty() {
+                    Some(Value::Int(next64(self, slot) as u32 as i32))
+                } else {
+                    let bound = args.get(1)?.as_int();
+                    if bound <= 0 {
+                        self.raise_exception(
+                            "Ljava/lang/IllegalArgumentException;",
+                            "bound must be positive".to_string(),
+                        );
+                        return Some(Value::Int(0));
+                    }
+                    // JDK's power-of-two / rejection algorithm,
+                    // simplified to a modulo — the distribution
+                    // skew is irrelevant to every caller here.
+                    let r = (next64(self, slot) >> 33) as u32;
+                    Some(Value::Int((r % bound as u32) as i32))
+                }
+            }
+            "nextLong" => Some(Value::Wide(next64(self, slot) as i64)),
+            "nextDouble" => {
+                let r = (next64(self, slot) >> 11) as f64 / (1u64 << 53) as f64;
+                Some(Value::Wide(r.to_bits() as i64))
+            }
+            "nextFloat" => {
+                let r = ((next64(self, slot) >> 40) as f32) / (1u64 << 24) as f32;
+                Some(Value::Int(r.to_bits() as i32))
+            }
+            "nextBoolean" => Some(Value::Int((next64(self, slot) >> 63) as i32)),
+            "nextBytes" => {
+                let arr = *args.get(1)?;
+                let len = self.array_len(arr).unwrap_or(0).max(0) as usize;
+                let mut bytes = Vec::with_capacity(len);
+                for _ in 0..len {
+                    bytes.push(Value::Int((next64(self, slot) & 0xff) as i32));
+                }
+                if let Some(slot2) = self.obj_slot(arr) {
+                    if let HleObject::Array { elems, .. } = &mut self.objects[slot2] {
+                        *elems = bytes;
+                    }
+                }
+                Some(Value::Int(0))
+            }
+            "setSeed" => {
+                let seed = args.get(1)?.as_wide() as u64;
+                if let HleObject::Random { state, .. } = &mut self.objects[slot] {
+                    *state = seed ^ 0x9E3779B97F4A7C15;
+                }
+                Some(Value::Int(0))
+            }
+            _ => None,
+        }
+    }
+
+    /// The default `Locale` (`en_US`), allocated on first
+    /// request (fork milestone 16).
+    pub fn default_locale(&mut self) -> Value {
+        if let Some(v) = self.default_locale {
+            return v;
+        }
+        self.objects.push(HleObject::Locale {
+            language: "en".to_string(),
+            country: "US".to_string(),
+            variant: String::new(),
+        });
+        let v = Value::Obj(self.objects.len() as u32);
+        self.default_locale = Some(v);
+        v
+    }
+
+    /// Allocate a `Locale` object from parts.
+    fn alloc_locale(&mut self, language: &str, country: &str, variant: &str) -> Value {
+        self.objects.push(HleObject::Locale {
+            language: language.to_string(),
+            country: country.to_string(),
+            variant: variant.to_string(),
+        });
+        Value::Obj(self.objects.len() as u32)
+    }
+
+    /// `java.util.Locale` + `android.os.LocaleList` +
+    /// `Configuration.getLocales` (fork milestone 16). AppCompat's
+    /// configuration path reads the config's locale and converts
+    /// it with `toLanguageTag()` unconditionally — a null locale
+    /// was fatal there.
+    fn try_invoke_locale(&mut self, method: &MethodId, args: &[Value]) -> Option<Value> {
+        let class = method.class.as_str();
+        let name = method.name.as_str();
+        if class == "Ljava/util/Locale;" {
+            match name {
+                "getDefault" => return Some(self.default_locale()),
+                "forLanguageTag" => {
+                    let tag = self.string_content(*args.first()?)?;
+                    let mut parts = tag.split(['-', '_']);
+                    let language = parts.next().unwrap_or("").to_lowercase();
+                    let country = parts.next().unwrap_or("").to_uppercase();
+                    let variant = parts.next().unwrap_or("").to_string();
+                    return Some(self.alloc_locale(&language, &country, &variant));
+                }
+                "getAvailableLocales" => {
+                    let loc = self.default_locale();
+                    return Some(self.alloc_array_elems_typed(
+                        vec![loc],
+                        Some("Ljava/util/Locale;".to_string()),
+                    ));
+                }
+                "<init>" => {
+                    let recv = *args.first()?;
+                    let language = args
+                        .get(1)
+                        .and_then(|v| self.string_content(*v))
+                        .unwrap_or_default()
+                        .to_lowercase();
+                    let country = args
+                        .get(2)
+                        .and_then(|v| self.string_content(*v))
+                        .unwrap_or_default()
+                        .to_uppercase();
+                    let variant = args
+                        .get(3)
+                        .and_then(|v| self.string_content(*v))
+                        .unwrap_or_default();
+                    if self.convert_fresh_instance(
+                        recv,
+                        HleObject::Locale {
+                            language,
+                            country,
+                            variant,
+                        },
+                    ) {
+                        return Some(Value::Int(0));
+                    }
+                    return None;
+                }
+                _ => {}
+            }
+            let recv = *args.first()?;
+            let slot = self.obj_slot(recv)?;
+            let (language, country, variant) = match &self.objects[slot] {
+                HleObject::Locale {
+                    language,
+                    country,
+                    variant,
+                } => (language.clone(), country.clone(), variant.clone()),
+                _ => return None,
+            };
+            return match name {
+                "toLanguageTag" => {
+                    let mut tag = language.clone();
+                    if !country.is_empty() {
+                        tag.push('-');
+                        tag.push_str(&country);
+                    }
+                    if !variant.is_empty() {
+                        tag.push('-');
+                        tag.push_str(&variant);
+                    }
+                    Some(self.alloc_string(tag))
+                }
+                "getLanguage" => Some(self.alloc_string(language)),
+                "getCountry" => Some(self.alloc_string(country)),
+                "getVariant" => Some(self.alloc_string(variant)),
+                "toString" | "getDisplayName" | "getDisplayLanguage"
+                | "getDisplayCountry" => {
+                    let mut s = language.clone();
+                    if !country.is_empty() {
+                        s.push('_');
+                        s.push_str(&country);
+                    }
+                    if !variant.is_empty() {
+                        s.push('_');
+                        s.push_str(&variant);
+                    }
+                    Some(self.alloc_string(s))
+                }
+                "equals" => {
+                    let other = *args.get(1)?;
+                    let eq = match self.obj_slot(other)
+                        .and_then(|s| self.objects.get(s))
+                    {
+                        Some(HleObject::Locale {
+                            language: l2,
+                            country: c2,
+                            variant: v2,
+                        }) => *l2 == language && *c2 == country && *v2 == variant,
+                        _ => false,
+                    };
+                    Some(Value::Int(eq as i32))
+                }
+                "hashCode" => {
+                    let h = language
+                        .bytes()
+                        .fold(country.bytes().fold(0i32, |a, b| {
+                            a.wrapping_mul(31).wrapping_add(b as i32)
+                        }), |a, b| a.wrapping_mul(31).wrapping_add(b as i32));
+                    Some(Value::Int(h))
+                }
+                "clone" => Some(recv),
+                _ => None,
+            };
+        }
+        if class == "Landroid/os/LocaleList;" {
+            let recv = *args.first()?;
+            let slot = self.obj_slot(recv)?;
+            if !matches!(self.objects[slot], HleObject::LocaleList(_)) {
+                return None;
+            }
+            return match name {
+                "get" => {
+                    let idx = args.get(1)?.as_int();
+                    match &self.objects[slot] {
+                        HleObject::LocaleList(list) => list
+                            .get(idx as usize)
+                            .copied()
+                            .or(Some(Value::Obj(0))),
+                        _ => None,
+                    }
+                }
+                "size" => match &self.objects[slot] {
+                    HleObject::LocaleList(list) => {
+                        Some(Value::Int(list.len() as i32))
+                    }
+                    _ => None,
+                },
+                "isEmpty" => match &self.objects[slot] {
+                    HleObject::LocaleList(list) => {
+                        Some(Value::Int(list.is_empty() as i32))
+                    }
+                    _ => None,
+                },
+                _ => None,
+            };
+        }
+        if class == "Landroid/content/res/Configuration;" && name == "getLocales" {
+            let loc = self.default_locale();
+            self.objects.push(HleObject::LocaleList(vec![loc]));
+            return Some(Value::Obj(self.objects.len() as u32));
+        }
+        None
+    }
+
+    /// The `Window` belonging to `activity` (fork milestone 16),
+    /// allocated on first request with the activity itself as
+    /// the initial callback (PhoneWindow's arrangement).
+    pub fn window_for_activity(&mut self, activity: Value) -> Option<Value> {
+        let key = self.obj_key(activity)?;
+        if let Some(w) = self.windows.get(&key) {
+            return Some(*w);
+        }
+        self.objects.push(HleObject::Window {
+            activity,
+            callback: Some(activity),
+            decor: None,
+        });
+        let w = Value::Obj(self.objects.len() as u32);
+        self.windows.insert(key, w);
+        Some(w)
+    }
+
+    /// `android.view.Window` + `TypedArray` (fork milestone 16),
+    /// dispatched by receiver kind. The window surface is the
+    /// callback hand-off AppCompat performs in `attachToWindow`,
+    /// a decor root, and content installation through the same
+    /// host path `Activity.setContentView` uses. The TypedArray
+    /// surface answers every query with "no value" (see the
+    /// variant's documentation).
+    fn try_invoke_window(&mut self, method: &MethodId, args: &[Value]) -> Option<Value> {
+        let recv = *args.first()?;
+        let slot = self.obj_slot(recv)?;
+        let name = method.name.as_str();
+        match &self.objects[slot] {
+            HleObject::Window { .. } => {}
+            HleObject::TypedArray { len } => {
+                let len = *len;
+                return match name {
+                    "length" => Some(Value::Int(len)),
+                    "getIndexCount" => Some(Value::Int(0)),
+                    "hasValue" | "hasValueOrEmpty" => Some(Value::Int(0)),
+                    "getResourceId" | "getInt" | "getInteger" | "getColor"
+                    | "getDimensionPixelSize" | "getDimensionPixelOffset"
+                    | "getLayoutDimension" => {
+                        Some(Value::Int(args.get(2).map(|v| v.as_int()).unwrap_or(0)))
+                    }
+                    "getBoolean" => {
+                        Some(Value::Int(args.get(2).map(|v| v.as_int()).unwrap_or(0)))
+                    }
+                    "getFloat" => {
+                        Some(Value::Int(args.get(2).copied().unwrap_or(Value::Int(0)).as_int()))
+                    }
+                    "getDimension" => Some(Value::Int(0)),
+                    "getString" | "getText" | "getDrawable" | "getDrawableIfKnown" => {
+                        Some(Value::Obj(0))
+                    }
+                    "recycle" => Some(Value::Int(0)),
+                    _ => None,
+                };
+            }
+            _ => return None,
+        }
+        match name {
+            "getCallback" => match &self.objects[slot] {
+                HleObject::Window { callback, .. } => {
+                    Some(callback.unwrap_or(Value::Obj(0)))
+                }
+                _ => None,
+            },
+            "setCallback" => {
+                let cb = args.get(1).copied().unwrap_or(Value::Obj(0));
+                if let HleObject::Window { callback, .. } = &mut self.objects[slot] {
+                    *callback = if Self::is_null_ref(cb) { None } else { Some(cb) };
+                }
+                Some(Value::Int(0))
+            }
+            "getDecorView" => {
+                let existing = match &self.objects[slot] {
+                    HleObject::Window { decor, .. } => *decor,
+                    _ => None,
+                };
+                if let Some(d) = existing {
+                    return Some(d);
+                }
+                let decor = self.alloc_view("Landroid/widget/FrameLayout;");
+                if let HleObject::Window { decor: d, .. } = &mut self.objects[slot] {
+                    *d = Some(decor);
+                }
+                Some(decor)
+            }
+            "getContext" => match &self.objects[slot] {
+                HleObject::Window { activity, .. } => Some(*activity),
+                _ => None,
+            },
+            "getAttributes" => Some(self.alloc_instance(
+                "Landroid/view/WindowManager$LayoutParams;".to_string(),
+            )),
+            "setAttributes" | "setBackgroundDrawable" | "addFlags" | "clearFlags"
+            | "setFlags" | "requestFeature" | "setType" | "setFormat"
+            | "setSoftInputMode" | "setWindowAnimations" => Some(Value::Int(0)),
+            "hasFeature" => Some(Value::Int(0)),
+            "setContentView" => {
+                if let Some(arg) = args.get(1).copied() {
+                    if self
+                        .obj_slot(arg)
+                        .is_some_and(|s| matches!(self.objects[s], HleObject::View { .. }))
+                    {
+                        self.install_content_view(arg);
+                    } else if let Value::Int(layout_id) = arg {
+                        if layout_id > 0 {
+                            if let Some(root) = self.inflate_layout(layout_id as u32) {
+                                self.install_content_view(root);
+                            }
+                        }
+                    }
+                }
+                Some(Value::Int(0))
+            }
+            _ => None,
+        }
+    }
+
+    /// The `PackageManager` singleton (fork milestone 16).
+    pub fn package_manager(&mut self) -> Value {
+        if let Some(v) = self.package_manager {
+            return v;
+        }
+        self.objects.push(HleObject::PackageManager);
+        let v = Value::Obj(self.objects.len() as u32);
+        self.package_manager = Some(v);
+        v
+    }
+
+    /// `android.content.pm.PackageManager` queries (fork
+    /// milestone 16), dispatched by receiver kind. Info objects
+    /// are plain instances of the framework info classes, so
+    /// their public fields read as JVM defaults — "no parent
+    /// activity, no metadata" — which callers like
+    /// `NavUtils.getParentActivityName` handle by design.
+    fn try_invoke_package_manager(
+        &mut self,
+        method: &MethodId,
+        args: &[Value],
+    ) -> Option<Value> {
+        let recv = *args.first()?;
+        let slot = self.obj_slot(recv)?;
+        if !matches!(self.objects[slot], HleObject::PackageManager) {
+            return None;
+        }
+        match method.name.as_str() {
+            "getActivityInfo" => Some(self.alloc_instance(
+                "Landroid/content/pm/ActivityInfo;".to_string(),
+            )),
+            "getApplicationInfo" => Some(self.alloc_instance(
+                "Landroid/content/pm/ApplicationInfo;".to_string(),
+            )),
+            "getPackageInfo" => Some(self.alloc_instance(
+                "Landroid/content/pm/PackageInfo;".to_string(),
+            )),
+            "getApplicationLabel" => {
+                let pkg = self.package_name.clone();
+                Some(self.alloc_string(pkg))
+            }
+            "queryIntentActivities" | "queryIntentServices"
+            | "queryBroadcastReceivers" => {
+                self.objects.push(HleObject::ArrayList(Vec::new()));
+                Some(Value::Obj(self.objects.len() as u32))
+            }
+            "getLaunchIntentForPackage" | "getInstallerPackageName" => {
+                Some(Value::Obj(0))
+            }
+            "hasSystemFeature" => Some(Value::Int(0)),
+            _ => None,
+        }
+    }
+
+    /// The framework `FragmentManager` belonging to `activity`
+    /// (fork milestone 16), allocated on first request.
+    pub fn framework_fragment_manager(
+        &mut self,
+        activity: Value,
+    ) -> Option<Value> {
+        let key = self.obj_key(activity)?;
+        if let Some(m) = self.framework_fragment_managers.get(&key) {
+            return Some(*m);
+        }
+        self.objects.push(HleObject::FrameworkFragmentManager);
+        let m = Value::Obj(self.objects.len() as u32);
+        self.framework_fragment_managers.insert(key, m);
+        Some(m)
+    }
+
+    /// Framework `FragmentManager` / `FragmentTransaction`
+    /// (fork milestone 16), dispatched by receiver kind: finds
+    /// answer null (nothing is ever added through the framework
+    /// manager here) and transactions are fluent no-ops.
+    fn try_invoke_framework_fragments(
+        &mut self,
+        method: &MethodId,
+        args: &[Value],
+    ) -> Option<Value> {
+        let recv = *args.first()?;
+        let slot = self.obj_slot(recv)?;
+        let name = method.name.as_str();
+        match &self.objects[slot] {
+            HleObject::FrameworkFragmentManager => match name {
+                "findFragmentByTag" | "findFragmentById" => Some(Value::Obj(0)),
+                "beginTransaction" => {
+                    self.objects.push(HleObject::FragmentTransaction);
+                    Some(Value::Obj(self.objects.len() as u32))
+                }
+                "executePendingTransactions" => Some(Value::Int(1)),
+                "getBackStackEntryCount" | "getFragmentCount" => {
+                    Some(Value::Int(0))
+                }
+                "popBackStack" | "popBackStackImmediate" => Some(Value::Int(0)),
+                _ => None,
+            },
+            HleObject::FragmentTransaction => match name {
+                "commit" | "commitAllowingStateLoss" => Some(Value::Int(-1)),
+                "commitNow" | "commitNowAllowingStateLoss" | "runOnCommit"
+                | "disallowAddToBackStack" => Some(Value::Int(0)),
+                // The fluent transaction builders return `this`.
+                _ => Some(recv),
+            },
+            _ => None,
+        }
+    }
+
+    /// `java.lang.ref.WeakReference` / `SoftReference` (fork
+    /// milestone 16): the constructor captures the referent;
+    /// `get()` returns it (nothing is collected here). Only
+    /// exact-class instances convert — a subclass keeps its DEX
+    /// identity and fields.
+    fn try_invoke_reference(&mut self, method: &MethodId, args: &[Value]) -> Option<Value> {
+        let class = method.class.as_str();
+        if class != "Ljava/lang/ref/WeakReference;"
+            && class != "Ljava/lang/ref/SoftReference;"
+            && class != "Ljava/lang/ref/Reference;"
+        {
+            return None;
+        }
+        let recv = *args.first()?;
+        if method.name == "<init>" {
+            let referent = args.get(1).copied().unwrap_or(Value::Obj(0));
+            let exact = matches!(
+                &self.objects[self.obj_slot(recv)?],
+                HleObject::Instance { class: c, .. }
+                    if c == "Ljava/lang/ref/WeakReference;"
+                        || c == "Ljava/lang/ref/SoftReference;"
+            );
+            if exact {
+                let class = self.class_of(recv)?;
+                if self.convert_fresh_instance(
+                    recv,
+                    HleObject::Reference {
+                        class,
+                        referent,
+                    },
+                ) {
+                    return Some(Value::Int(0));
+                }
+            }
+            return None;
+        }
+        let slot = self.obj_slot(recv)?;
+        if !matches!(self.objects[slot], HleObject::Reference { .. }) {
+            return None;
+        }
+        match method.name.as_str() {
+            "get" => match &self.objects[slot] {
+                HleObject::Reference { referent, .. } => Some(*referent),
+                _ => None,
+            },
+            "clear" => {
+                if let HleObject::Reference { referent, .. } =
+                    &mut self.objects[slot]
+                {
+                    *referent = Value::Obj(0);
+                }
+                Some(Value::Int(0))
+            }
+            "enqueue" | "isEnqueued" => Some(Value::Int(0)),
+            _ => None,
+        }
+    }
+
+    /// `android.os.Handler` (fork milestone 16): construction
+    /// captures the looper (defaulting to the main looper, as
+    /// the deprecated no-arg constructor does on the main
+    /// thread); posts are accepted and dropped — there is no
+    /// message loop to deliver them (see the variant docs).
+    fn try_invoke_handler(&mut self, method: &MethodId, args: &[Value]) -> Option<Value> {
+        if method.class != "Landroid/os/Handler;" {
+            return None;
+        }
+        let recv = *args.first()?;
+        if method.name == "<init>" {
+            // The looper is whichever Looper-typed argument was
+            // passed; absent one, the current (main) looper.
+            let looper = args
+                .iter()
+                .skip(1)
+                .find(|v| {
+                    self.obj_slot(**v).is_some_and(|s| {
+                        matches!(self.objects[s], HleObject::Looper)
+                    })
+                })
+                .copied()
+                .unwrap_or_else(|| self.main_looper());
+            if self.convert_fresh_instance(recv, HleObject::Handler { looper }) {
+                return Some(Value::Int(0));
+            }
+            return None;
+        }
+        let slot = self.obj_slot(recv)?;
+        if !matches!(self.objects[slot], HleObject::Handler { .. }) {
+            return None;
+        }
+        match method.name.as_str() {
+            "getLooper" => match &self.objects[slot] {
+                HleObject::Handler { looper } => Some(*looper),
+                _ => None,
+            },
+            "post" | "postDelayed" | "postAtFrontOfQueue" | "sendMessage"
+            | "sendMessageDelayed" | "sendEmptyMessage"
+            | "sendEmptyMessageDelayed" | "sendEmptyMessageAtTime"
+            | "postAtTime" | "sendMessageAtFrontOfQueue" => Some(Value::Int(1)),
+            "obtainMessage" => Some(
+                self.alloc_instance("Landroid/os/Message;".to_string()),
+            ),
+            "removeCallbacks" | "removeMessages" | "removeCallbacksAndMessages" => {
+                Some(Value::Int(0))
+            }
+            "hasMessages" | "hasCallbacks" => Some(Value::Int(0)),
+            _ => None,
+        }
+    }
+
+    /// `java.lang.Package` accessors (fork milestone 16).
+    fn try_invoke_package(&mut self, method: &MethodId, args: &[Value]) -> Option<Value> {
+        if method.class != "Ljava/lang/Package;" {
+            return None;
+        }
+        let recv = *args.first()?;
+        let slot = self.obj_slot(recv)?;
+        let name = match &self.objects[slot] {
+            HleObject::Package(n) => n.clone(),
+            _ => return None,
+        };
+        match method.name.as_str() {
+            "getName" => Some(self.alloc_string(name)),
+            "toString" => Some(self.alloc_string(format!("package {name}"))),
+            "getImplementationTitle" | "getImplementationVendor"
+            | "getImplementationVersion" | "getSpecificationTitle"
+            | "getSpecificationVendor" | "getSpecificationVersion" => {
+                Some(Value::Obj(0))
+            }
+            "isSealed" => Some(Value::Int(0)),
+            _ => None,
+        }
+    }
+
+    /// `java.text.DateFormat` / `SimpleDateFormat` (fork
+    /// milestone 16): style factories resolve to patterns
+    /// (en-US defaults — the runtime's locale is en_US),
+    /// `SimpleDateFormat(pattern)` keeps its pattern, and
+    /// `format(...)` runs the `hle_calendar` pattern engine.
+    /// Parsing is best-effort (answers "now": the strings this
+    /// runtime formats are dates the app just produced).
+    fn try_invoke_date_format(
+        &mut self,
+        method: &MethodId,
+        args: &[Value],
+    ) -> Option<Value> {
+        use crate::android::hle_calendar as cal;
+        let is_df = matches!(
+            method.class.as_str(),
+            "Ljava/text/DateFormat;"
+                | "Ljava/text/SimpleDateFormat;"
+                | "Ljava/text/Format;"
+        );
+        if !is_df {
+            return None;
+        }
+        let name = method.name.as_str();
+        let date_pattern = |style: i32| -> String {
+            match style {
+                0 => "EEEE, MMMM d, yyyy", // FULL
+                1 => "MMMM d, yyyy",       // LONG
+                3 => "M/d/yy",             // SHORT
+                _ => "MMM d, yyyy",        // MEDIUM / DEFAULT
+            }
+            .to_string()
+        };
+        let time_pattern = |style: i32| -> String {
+            match style {
+                0 | 1 => "h:mm:ss a z",
+                3 => "h:mm a",
+                _ => "h:mm:ss a",
+            }
+            .to_string()
+        };
+        // Static factories (receiver is a Class object).
+        if matches!(
+            name,
+            "getDateInstance" | "getTimeInstance" | "getDateTimeInstance"
+                | "getInstance"
+        ) {
+            let style = args
+                .iter()
+                .find_map(|v| match v {
+                    Value::Int(i) => Some(*i),
+                    _ => None,
+                })
+                .unwrap_or(2);
+            let pattern = match name {
+                "getTimeInstance" => time_pattern(style),
+                "getDateTimeInstance" => {
+                    format!("{} {}", date_pattern(style), time_pattern(style))
+                }
+                _ => date_pattern(style),
+            };
+            self.objects.push(HleObject::DateFormat(pattern));
+            return Some(Value::Obj(self.objects.len() as u32));
+        }
+        let recv = *args.first()?;
+        let slot = self.obj_slot(recv)?;
+        if name == "<init>" {
+            if !matches!(self.objects[slot], HleObject::Instance { .. }) {
+                return Some(Value::Int(0));
+            }
+            // SimpleDateFormat(String[, ...]): the pattern is the
+            // first string argument; the no-arg DateFormat()
+            // constructor gets the MEDIUM date pattern.
+            let pattern = args
+                .iter()
+                .skip(1)
+                .find_map(|v| self.string_content(*v))
+                .unwrap_or_else(|| date_pattern(2));
+            self.objects[slot] = HleObject::DateFormat(pattern);
+            return Some(Value::Int(0));
+        }
+        let pattern = match &self.objects[slot] {
+            HleObject::DateFormat(p) => p.clone(),
+            _ => return None,
+        };
+        let arg_millis = |v: Value| -> i64 {
+            self.date_millis(v)
+                .or_else(|| self.calendar_millis(v))
+                .unwrap_or_else(|| v.as_wide())
+        };
+        Some(match name {
+            "format" => {
+                // format(Date) / format(Object) -> String;
+                // format(Date, StringBuffer, FieldPosition)
+                // appends to the buffer and returns it.
+                let target = args.get(1).copied().unwrap_or(Value::Obj(0));
+                let ms = arg_millis(target);
+                let text = cal::format_pattern(ms, &pattern);
+                if method.proto.parameters.len() >= 3 {
+                    let buf = args.get(2).copied().unwrap_or(Value::Obj(0));
+                    if let Some(bslot) = self.obj_slot(buf) {
+                        if let HleObject::StringBuilder(s) =
+                            &mut self.objects[bslot]
+                        {
+                            s.push_str(&text);
+                        }
+                    }
+                    buf
+                } else {
+                    self.alloc_string(text)
+                }
+            }
+            "parse" => {
+                self.objects.push(HleObject::Date(cal::now_millis()));
+                Value::Obj(self.objects.len() as u32)
+            }
+            "applyPattern" | "applyLocalizedPattern" => {
+                if let Some(p) = args.get(1).and_then(|v| self.string_content(*v))
+                {
+                    self.objects[slot] = HleObject::DateFormat(p);
+                }
+                Value::Int(0)
+            }
+            "toPattern" | "toLocalizedPattern" => self.alloc_string(pattern),
+            "setTimeZone" | "setCalendar" | "setLenient" | "setNumberFormat" => {
+                Value::Int(0)
+            }
+            "isLenient" => Value::Int(1),
+            "getCalendar" => {
+                self.objects
+                    .push(HleObject::Calendar(cal::now_millis()));
+                Value::Obj(self.objects.len() as u32)
+            }
+            "clone" => {
+                self.objects.push(HleObject::DateFormat(pattern));
+                Value::Obj(self.objects.len() as u32)
+            }
+            _ => return None,
+        })
+    }
+
+    /// `java.util.Calendar` / `GregorianCalendar` /
+    /// `java.util.Date` (fork milestone 16): a real instant
+    /// model over epoch milliseconds in UTC (see
+    /// `hle_calendar`). Time zones are not modelled — the
+    /// default zone answers UTC, which is what the field math
+    /// assumes.
+    fn try_invoke_calendar(&mut self, method: &MethodId, args: &[Value]) -> Option<Value> {
+        use crate::android::hle_calendar as cal;
+        let is_calendar_class = matches!(
+            method.class.as_str(),
+            "Ljava/util/Calendar;" | "Ljava/util/GregorianCalendar;"
+        );
+        let is_date_class = method.class == "Ljava/util/Date;";
+        if !is_calendar_class && !is_date_class {
+            return None;
+        }
+        let name = method.name.as_str();
+        // Static factories first (receiver is a Class object).
+        if is_calendar_class && name == "getInstance" {
+            self.objects.push(HleObject::Calendar(cal::now_millis()));
+            return Some(Value::Obj(self.objects.len() as u32));
+        }
+        let recv = *args.first()?;
+        let slot = self.obj_slot(recv)?;
+        // Constructor conversion: a plain Instance of Calendar /
+        // Date (or a subclass instance allocated by new-instance)
+        // becomes the value handle.
+        if name == "<init>" {
+            let is_instance = matches!(self.objects[slot], HleObject::Instance { .. });
+            if !is_instance {
+                return Some(Value::Int(0));
+            }
+            if is_date_class {
+                let ms = if method.proto.parameters.first().map(|s| s.as_str())
+                    == Some("J")
+                {
+                    args.get(1).map(|v| v.as_wide()).unwrap_or(0)
+                } else {
+                    cal::now_millis()
+                };
+                self.objects[slot] = HleObject::Date(ms);
+                return Some(Value::Int(0));
+            }
+            // Calendar (III)/(IIIIII) constructors set fields;
+            // the no-arg and (TimeZone, Locale) ones mean "now".
+            let ints: Vec<i64> = args[1..]
+                .iter()
+                .filter(|v| matches!(v, Value::Int(_)))
+                .map(|v| v.as_int() as i64)
+                .collect();
+            let ms = if ints.len() >= 3 {
+                let mut p = cal::parts_from_millis(0);
+                p.year = ints[0];
+                p.month0 = ints[1];
+                p.day = ints[2];
+                p.hour = ints.get(3).copied().unwrap_or(0);
+                p.minute = ints.get(4).copied().unwrap_or(0);
+                p.second = ints.get(5).copied().unwrap_or(0);
+                p.millis = 0;
+                p.day_of_week = 0;
+                p.day_of_year = 0;
+                cal::millis_from_parts(&p)
+            } else {
+                cal::now_millis()
+            };
+            self.objects[slot] = HleObject::Calendar(ms);
+            return Some(Value::Int(0));
+        }
+        if is_date_class {
+            let ms = match &self.objects[slot] {
+                HleObject::Date(ms) => *ms,
+                _ => return None,
+            };
+            return Some(match name {
+                "getTime" => Value::Wide(ms),
+                "setTime" => {
+                    let v = args.get(1).map(|v| v.as_wide()).unwrap_or(0);
+                    self.objects[slot] = HleObject::Date(v);
+                    Value::Int(0)
+                }
+                "before" => {
+                    let other = args
+                        .get(1)
+                        .and_then(|v| self.date_millis(*v))
+                        .unwrap_or(ms);
+                    Value::Int((ms < other) as i32)
+                }
+                "after" => {
+                    let other = args
+                        .get(1)
+                        .and_then(|v| self.date_millis(*v))
+                        .unwrap_or(ms);
+                    Value::Int((ms > other) as i32)
+                }
+                "compareTo" => {
+                    let other = args
+                        .get(1)
+                        .and_then(|v| self.date_millis(*v))
+                        .unwrap_or(ms);
+                    Value::Int(ms.cmp(&other) as i32)
+                }
+                "equals" => {
+                    let other = args.get(1).and_then(|v| self.date_millis(*v));
+                    Value::Int((other == Some(ms)) as i32)
+                }
+                "hashCode" => Value::Int((ms ^ (ms >> 32)) as i32),
+                "toString" => self.alloc_string(cal::format_date(ms)),
+                "clone" => {
+                    self.objects.push(HleObject::Date(ms));
+                    Value::Obj(self.objects.len() as u32)
+                }
+                _ => return None,
+            });
+        }
+        // Calendar instance methods.
+        let ms = match &self.objects[slot] {
+            HleObject::Calendar(ms) => *ms,
+            _ => return None,
+        };
+        let field_value = |field: i32, ms: i64| -> i64 {
+            let p = cal::parts_from_millis(ms);
+            match field {
+                0 => 1, // ERA = AD
+                1 => p.year,
+                2 => p.month0,
+                3 => (p.day_of_year - 1) / 7 + 1, // WEEK_OF_YEAR (approx)
+                4 => (p.day - 1) / 7 + 1,         // WEEK_OF_MONTH
+                5 => p.day,                       // DAY_OF_MONTH
+                6 => p.day_of_year,
+                7 => p.day_of_week,
+                8 => (p.day - 1) / 7 + 1, // DAY_OF_WEEK_IN_MONTH
+                9 => (p.hour >= 12) as i64, // AM_PM
+                10 => p.hour % 12,        // HOUR
+                11 => p.hour,             // HOUR_OF_DAY
+                12 => p.minute,
+                13 => p.second,
+                14 => p.millis,
+                15 | 16 => 0, // ZONE_OFFSET / DST_OFFSET (UTC)
+                _ => 0,
+            }
+        };
+        let apply_field = |ms: i64, field: i32, value: i64, add: bool| -> i64 {
+            let mut p = cal::parts_from_millis(ms);
+            let cur = field_value(field, ms);
+            let v = if add { cur + value } else { value };
+            match field {
+                1 => p.year = v,
+                2 => p.month0 = v,
+                3 | 4 => {
+                    // Week fields: shift by whole weeks.
+                    return ms + (v - cur) * 7 * cal::DAY_MS;
+                }
+                5 => p.day = v,
+                6 => {
+                    let jan1 =
+                        cal::days_from_civil(p.year, 1, 1) * cal::DAY_MS;
+                    return jan1 + (v - 1) * cal::DAY_MS
+                        + (ms.rem_euclid(cal::DAY_MS));
+                }
+                7 => return ms + (v - cur) * cal::DAY_MS,
+                9 => {
+                    let pm = v != 0;
+                    p.hour = (p.hour % 12) + if pm { 12 } else { 0 };
+                }
+                10 => {
+                    let pm = p.hour >= 12;
+                    p.hour = v.rem_euclid(12) + if pm { 12 } else { 0 };
+                }
+                11 => p.hour = v,
+                12 => p.minute = v,
+                13 => p.second = v,
+                14 => p.millis = v,
+                _ => return ms,
+            }
+            cal::millis_from_parts(&p)
+        };
+        Some(match name {
+            "get" => {
+                let f = args.get(1).map(|v| v.as_int()).unwrap_or(0);
+                Value::Int(field_value(f, ms) as i32)
+            }
+            "set" => {
+                let ints: Vec<i64> = args[1..]
+                    .iter()
+                    .filter(|v| matches!(v, Value::Int(_)))
+                    .map(|v| v.as_int() as i64)
+                    .collect();
+                let new_ms = if ints.len() == 2 {
+                    apply_field(ms, ints[0] as i32, ints[1], false)
+                } else if ints.len() >= 3 {
+                    let mut p = cal::parts_from_millis(ms);
+                    p.year = ints[0];
+                    p.month0 = ints[1];
+                    p.day = ints[2];
+                    if ints.len() >= 5 {
+                        p.hour = ints[3];
+                        p.minute = ints[4];
+                    }
+                    if ints.len() >= 6 {
+                        p.second = ints[5];
+                    }
+                    cal::millis_from_parts(&p)
+                } else {
+                    ms
+                };
+                self.objects[slot] = HleObject::Calendar(new_ms);
+                Value::Int(0)
+            }
+            "add" => {
+                let f = args.get(1).map(|v| v.as_int()).unwrap_or(0);
+                let amt = args.get(2).map(|v| v.as_int() as i64).unwrap_or(0);
+                let new_ms = match f {
+                    // Day-based fields add directly; month/year
+                    // go through the field machinery (which
+                    // carries into the year).
+                    5 | 6 | 7 | 3 | 4 => ms + amt * cal::DAY_MS,
+                    10 | 11 => ms + amt * 3_600_000,
+                    12 => ms + amt * 60_000,
+                    13 => ms + amt * 1_000,
+                    14 => ms + amt,
+                    _ => apply_field(ms, f, amt, true),
+                };
+                self.objects[slot] = HleObject::Calendar(new_ms);
+                Value::Int(0)
+            }
+            "roll" => {
+                let f = args.get(1).map(|v| v.as_int()).unwrap_or(0);
+                let amt = args.get(2).map(|v| v.as_int() as i64).unwrap_or(0);
+                // Approximation: roll == add for the fields
+                // apps roll in practice.
+                let new_ms = apply_field(ms, f, amt, true);
+                self.objects[slot] = HleObject::Calendar(new_ms);
+                Value::Int(0)
+            }
+            "getTime" => {
+                self.objects.push(HleObject::Date(ms));
+                Value::Obj(self.objects.len() as u32)
+            }
+            "setTime" => {
+                if let Some(d) = args.get(1).and_then(|v| self.date_millis(*v)) {
+                    self.objects[slot] = HleObject::Calendar(d);
+                }
+                Value::Int(0)
+            }
+            "getTimeInMillis" => Value::Wide(ms),
+            "setTimeInMillis" => {
+                let v = args.get(1).map(|v| v.as_wide()).unwrap_or(0);
+                self.objects[slot] = HleObject::Calendar(v);
+                Value::Int(0)
+            }
+            "clear" => {
+                self.objects[slot] = HleObject::Calendar(0);
+                Value::Int(0)
+            }
+            "isSet" => Value::Int(1),
+            "getFirstDayOfWeek" => Value::Int(1),
+            "getMinimalDaysInFirstWeek" => Value::Int(1),
+            "setFirstDayOfWeek" | "setMinimalDaysInFirstWeek" | "setLenient"
+            | "setTimeZone" => Value::Int(0),
+            "isLenient" => Value::Int(1),
+            "getTimeZone" => {
+                self.alloc_instance("Ljava/util/TimeZone;".to_string())
+            }
+            "getActualMaximum" => {
+                let f = args.get(1).map(|v| v.as_int()).unwrap_or(0);
+                let p = cal::parts_from_millis(ms);
+                let v = match f {
+                    2 => 11,
+                    5 => cal::days_in_month(p.year, p.month0 + 1),
+                    6 => {
+                        if cal::is_leap(p.year) {
+                            366
+                        } else {
+                            365
+                        }
+                    }
+                    7 => 7,
+                    10 => 11,
+                    11 => 23,
+                    12 | 13 => 59,
+                    14 => 999,
+                    _ => field_value(f, ms),
+                };
+                Value::Int(v as i32)
+            }
+            "getActualMinimum" => Value::Int(0),
+            "before" => {
+                let other = args
+                    .get(1)
+                    .and_then(|v| self.calendar_millis(*v))
+                    .unwrap_or(ms);
+                Value::Int((ms < other) as i32)
+            }
+            "after" => {
+                let other = args
+                    .get(1)
+                    .and_then(|v| self.calendar_millis(*v))
+                    .unwrap_or(ms);
+                Value::Int((ms > other) as i32)
+            }
+            "compareTo" => {
+                let other = args
+                    .get(1)
+                    .and_then(|v| self.calendar_millis(*v))
+                    .unwrap_or(ms);
+                Value::Int(ms.cmp(&other) as i32)
+            }
+            "equals" => {
+                let other = args.get(1).and_then(|v| self.calendar_millis(*v));
+                Value::Int((other == Some(ms)) as i32)
+            }
+            "hashCode" => Value::Int((ms ^ (ms >> 32)) as i32),
+            "toString" => self.alloc_string(cal::format_date(ms)),
+            "clone" => {
+                self.objects.push(HleObject::Calendar(ms));
+                Value::Obj(self.objects.len() as u32)
+            }
+            _ => return None,
+        })
+    }
+
+    /// The string of a `android.net.Uri` handle, if `v` is one.
+    fn uri_text(&self, v: Value) -> Option<String> {
+        let slot = self.obj_slot(v)?;
+        match &self.objects[slot] {
+            HleObject::Uri(s) => Some(s.clone()),
+            _ => None,
+        }
+    }
+
+    /// The path of a `java.io.File` handle, if `v` is one.
+    fn file_path(&self, v: Value) -> Option<String> {
+        let slot = self.obj_slot(v)?;
+        match &self.objects[slot] {
+            HleObject::FilePath(p) => Some(p.clone()),
+            _ => None,
+        }
+    }
+
+    fn alloc_file(&mut self, path: String) -> Value {
+        self.objects.push(HleObject::FilePath(path));
+        Value::Obj(self.objects.len() as u32)
+    }
+
+    /// `java.io.File` (fork milestone 16): a path model with
+    /// fresh-install existence semantics — nothing exists until
+    /// the app creates it with `mkdirs`/`createNewFile` (both
+    /// tracked host-side). Directory listings are empty and
+    /// lengths/timestamps zero, matching an empty folder; byte
+    /// streams over file contents are the documented wall
+    /// behind this model.
+    fn try_invoke_file(&mut self, method: &MethodId, args: &[Value]) -> Option<Value> {
+        if method.class != "Ljava/io/File;" {
+            return None;
+        }
+        let name = method.name.as_str();
+        let recv = *args.first()?;
+        if name == "<init>" {
+            let slot = self.obj_slot(recv)?;
+            if !matches!(self.objects[slot], HleObject::Instance { .. }) {
+                return Some(Value::Int(0));
+            }
+            let params = &method.proto.parameters;
+            // File(String): the single-argument path; the
+            // two-argument and URI forms are computed below.
+            let path = if params.len() == 1
+                && params[0] == "Ljava/lang/String;"
+            {
+                self.string_content(*args.get(1)?).unwrap_or_default()
+            } else {
+                String::new()
+            };
+            let path = if params.len() == 2 {
+                let parent = if params[0] == "Ljava/io/File;" {
+                    self.file_path(*args.get(1)?).unwrap_or_default()
+                } else {
+                    self.string_content(*args.get(1)?).unwrap_or_default()
+                };
+                let child = self
+                    .string_content(*args.get(2)?)
+                    .unwrap_or_default();
+                join_path(&parent, &child)
+            } else if params.first().map(|s| s.as_str())
+                == Some("Landroid/net/Uri;")
+            {
+                let uri = args
+                    .get(1)
+                    .and_then(|v| self.uri_text(*v))
+                    .unwrap_or_default();
+                uri_path(&uri).unwrap_or_default()
+            } else {
+                path
+            };
+            self.objects[slot] = HleObject::FilePath(path);
+            return Some(Value::Int(0));
+        }
+        let path = self.file_path(recv)?;
+        Some(match name {
+            "getPath" | "getAbsolutePath" | "getCanonicalPath" | "toString" => {
+                self.alloc_string(path.clone())
+            }
+            "getName" => {
+                let n = path.rsplit('/').next().unwrap_or("").to_string();
+                self.alloc_string(n)
+            }
+            "getParent" => {
+                match parent_path(&path) {
+                    Some(p) => self.alloc_string(p),
+                    None => Value::Obj(0),
+                }
+            }
+            "getParentFile" => match parent_path(&path) {
+                Some(p) => self.alloc_file(p),
+                None => Value::Obj(0),
+            },
+            "getAbsoluteFile" | "getCanonicalFile" => self.alloc_file(path.clone()),
+            "exists" => Value::Int(
+                (self.file_dirs.contains(&path)
+                    || self.file_files.contains(&path))
+                    as i32,
+            ),
+            "isDirectory" => {
+                Value::Int(self.file_dirs.contains(&path) as i32)
+            }
+            "isFile" => Value::Int(self.file_files.contains(&path) as i32),
+            "isHidden" => Value::Int(
+                path.rsplit('/').next().is_some_and(|n| n.starts_with('.'))
+                    as i32,
+            ),
+            "canRead" | "canWrite" | "canExecute" => Value::Int(0),
+            "length" => Value::Wide(0),
+            "lastModified" => Value::Wide(0),
+            "mkdir" | "mkdirs" => {
+                self.file_dirs.insert(path.clone());
+                Value::Int(1)
+            }
+            "createNewFile" => {
+                if self.file_files.contains(&path) {
+                    Value::Int(0)
+                } else {
+                    self.file_files.insert(path.clone());
+                    Value::Int(1)
+                }
+            }
+            "delete" => {
+                let a = self.file_dirs.remove(&path);
+                let b = self.file_files.remove(&path);
+                Value::Int((a || b) as i32)
+            }
+            "renameTo" => {
+                let dest = args.get(1).and_then(|v| self.file_path(*v))?;
+                if self.file_dirs.remove(&path) {
+                    self.file_dirs.insert(dest);
+                } else if self.file_files.remove(&path) {
+                    self.file_files.insert(dest);
+                }
+                Value::Int(1)
+            }
+            "list" => {
+                self.objects.push(HleObject::Array {
+                    len: 0,
+                    elems: Vec::new(),
+                    component: Some("Ljava/lang/String;".to_string()),
+                });
+                Value::Obj(self.objects.len() as u32)
+            }
+            "listFiles" => {
+                self.objects.push(HleObject::Array {
+                    len: 0,
+                    elems: Vec::new(),
+                    component: Some("Ljava/io/File;".to_string()),
+                });
+                Value::Obj(self.objects.len() as u32)
+            }
+            "toURI" => {
+                let absolute = if path.starts_with('/') {
+                    path.clone()
+                } else {
+                    format!("/{path}")
+                };
+                self.objects
+                    .push(HleObject::Uri(format!("file://{absolute}")));
+                Value::Obj(self.objects.len() as u32)
+            }
+            "equals" => {
+                let other = args.get(1).and_then(|v| self.file_path(*v));
+                Value::Int((other.as_deref() == Some(path.as_str())) as i32)
+            }
+            "hashCode" => Value::Int(path_hash(&path)),
+            "compareTo" => {
+                let other = args
+                    .get(1)
+                    .and_then(|v| self.file_path(*v))
+                    .unwrap_or_default();
+                Value::Int(path.cmp(&other) as i32)
+            }
+            "setLastModified" | "setReadOnly" | "setWritable" | "setReadable"
+            | "setExecutable" => Value::Int(1),
+            _ => return None,
+        })
+    }
+
+    /// The epoch millis of a Date handle, if `v` is one.
+    fn date_millis(&self, v: Value) -> Option<i64> {
+        let slot = self.obj_slot(v)?;
+        match &self.objects[slot] {
+            HleObject::Date(ms) => Some(*ms),
+            _ => None,
+        }
+    }
+
+    /// The epoch millis of a Calendar handle, if `v` is one.
+    fn calendar_millis(&self, v: Value) -> Option<i64> {
+        let slot = self.obj_slot(v)?;
+        match &self.objects[slot] {
+            HleObject::Calendar(ms) => Some(*ms),
+            _ => None,
+        }
+    }
+
+    /// `java.nio.charset.Charset` (fork milestone 16).
+    /// `availableCharsets()` returns a real sorted map (a
+    /// `TreeMap` HLE object) from canonical name to `Charset`
+    /// object — apps iterate its key set to *build UI* (Editor's
+    /// charset submenu), so the names must be genuine even though
+    /// no byte encoding ever happens here. The list is the
+    /// standard charsets every Android runtime guarantees plus
+    /// the common legacy ones; it is not ICU's full registry.
+    /// `forName` on an unknown name raises the catchable
+    /// `UnsupportedCharsetException`, as ART does.
+    fn try_invoke_charset(&mut self, method: &MethodId, args: &[Value]) -> Option<Value> {
+        const CHARSET_NAMES: &[&str] = &[
+            "Big5", "EUC-JP", "EUC-KR", "GBK", "ISO-2022-JP", "ISO-8859-1",
+            "ISO-8859-2", "KOI8-R", "Shift_JIS", "US-ASCII", "UTF-16",
+            "UTF-16BE", "UTF-16LE", "UTF-32", "UTF-32BE", "UTF-32LE",
+            "UTF-8", "windows-1250", "windows-1252",
+        ];
+        match method.name.as_str() {
+            "availableCharsets" => {
+                let mut pairs = Vec::new();
+                for name in CHARSET_NAMES {
+                    let key = self.alloc_string(name.to_string());
+                    self.objects.push(HleObject::Charset(name.to_string()));
+                    let val = Value::Obj(self.objects.len() as u32);
+                    pairs.push((key, val));
+                }
+                // TreeMap storage is kept sorted by natural key
+                // order; the constant list above is already in
+                // Java String order.
+                self.objects.push(HleObject::TreeMap(pairs));
+                Some(Value::Obj(self.objects.len() as u32))
+            }
+            "forName" => {
+                let name = self.string_content(*args.first()?)?;
+                if CHARSET_NAMES.contains(&name.as_str()) {
+                    self.objects.push(HleObject::Charset(name));
+                    Some(Value::Obj(self.objects.len() as u32))
+                } else {
+                    self.raise_exception(
+                        "Ljava/nio/charset/UnsupportedCharsetException;",
+                        name,
+                    );
+                    Some(Value::Int(0))
+                }
+            }
+            "defaultCharset" => {
+                self.objects.push(HleObject::Charset("UTF-8".to_string()));
+                Some(Value::Obj(self.objects.len() as u32))
+            }
+            "name" | "toString" => {
+                let recv = *args.first()?;
+                match &self.objects[self.obj_slot(recv)?] {
+                    HleObject::Charset(name) => {
+                        let name = name.clone();
+                        Some(self.alloc_string(name))
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
     fn as_bundle(&mut self, v: Value) -> Option<usize> {
         let slot = self.obj_slot(v)?;
         match &self.objects[slot] {
@@ -4134,6 +7216,41 @@ impl HleHost {
             self.objects.push(HleObject::Uri(s));
             return Some(Value::Obj(self.objects.len() as u32));
         }
+        if name == "fromFile" {
+            // Uri.fromFile(File) -> "file://" + absolute path
+            // (fork milestone 16; Diary builds its WebView base
+            // URL from it).
+            let f = *args.first()?;
+            let path = self.file_path(f).unwrap_or_default();
+            let absolute = if path.starts_with('/') {
+                path
+            } else {
+                format!("/{path}")
+            };
+            self.objects
+                .push(HleObject::Uri(format!("file://{absolute}")));
+            return Some(Value::Obj(self.objects.len() as u32));
+        }
+        if name == "fromParts" {
+            let scheme = args
+                .first()
+                .and_then(|v| self.string_content(*v))
+                .unwrap_or_default();
+            let ssp = args
+                .get(1)
+                .and_then(|v| self.string_content(*v))
+                .unwrap_or_default();
+            let frag = args
+                .get(2)
+                .and_then(|v| self.string_content(*v));
+            let mut uri = format!("{scheme}:{ssp}");
+            if let Some(f) = frag {
+                uri.push('#');
+                uri.push_str(&f);
+            }
+            self.objects.push(HleObject::Uri(uri));
+            return Some(Value::Obj(self.objects.len() as u32));
+        }
         let recv = *args.first()?;
         let slot = self.obj_slot(recv)?;
         let text = match &self.objects[slot] {
@@ -4247,10 +7364,22 @@ impl HleHost {
     /// milestone 9): enough for code that inspects the class literals
     /// it passes around.
     fn try_invoke_class(&mut self, method: &MethodId, args: &[Value]) -> Option<Value> {
+        // `Class.forName(...)` is static: its first argument is
+        // the class-name String, not a Class object (fork
+        // milestone 16). Resolution is honest — a name the DEX
+        // and the framework do not provide raises a catchable
+        // `ClassNotFoundException` (see `class_for_name`).
+        if method.name == "forName" {
+            let name = self.string_content(*args.first()?)?;
+            return Some(self.class_for_name(&name));
+        }
         let recv = *args.first()?;
         let desc = self.class_descriptor(recv)?;
         match method.name.as_str() {
             "getName" => Some(self.alloc_string(dotted_name(&desc))),
+            // The app class loader (fork milestone 16): a real
+            // handle whose loadClass resolves like forName.
+            "getClassLoader" => Some(self.app_class_loader()),
             "getSimpleName" => {
                 let dotted = dotted_name(&desc);
                 let simple = dotted
@@ -4259,6 +7388,44 @@ impl HleHost {
                     .unwrap_or(&dotted)
                     .to_string();
                 Some(self.alloc_string(simple))
+            }
+            // Fork milestone 16: ViewModelProvider rejects a
+            // class whose canonical name is null ("Local and
+            // anonymous classes can not be ViewModels") — the
+            // stubbed null made *every* class look anonymous.
+            // Canonical names nest with '.' instead of '$';
+            // anonymous classes (a trailing all-digits `$N`
+            // segment) genuinely have none.
+            "getCanonicalName" => {
+                if is_anonymous_class(&desc) {
+                    return Some(Value::Obj(0));
+                }
+                let canonical = dotted_name(&desc).replace('$', ".");
+                Some(self.alloc_string(canonical))
+            }
+            "isAnonymousClass" => {
+                Some(Value::Int(is_anonymous_class(&desc) as i32))
+            }
+            "isMemberClass" => Some(Value::Int(
+                (desc.contains('$') && !is_anonymous_class(&desc)) as i32,
+            )),
+            "isArray" => Some(Value::Int(desc.starts_with('[') as i32)),
+            "isPrimitive" => Some(Value::Int(
+                (desc.len() == 1 && "VZBCSIJFD".contains(desc.as_str())) as i32,
+            )),
+            // The class's package (fork milestone 16): derived
+            // from the descriptor — the dotted name minus its
+            // last segment. The default package yields a null
+            // Package in ART; every app class has one.
+            "getPackage" => {
+                let dotted = dotted_name(&desc);
+                match dotted.rfind('.') {
+                    Some(i) => {
+                        self.objects.push(HleObject::Package(dotted[..i].to_string()));
+                        Some(Value::Obj(self.objects.len() as u32))
+                    }
+                    None => Some(Value::Obj(0)),
+                }
             }
             _ => None,
         }
@@ -4304,6 +7471,11 @@ impl HleHost {
                     "Landroid/content/res/Configuration;".to_string(),
                 );
                 self.configuration = Some(cfg);
+                // The Configuration's `locale` field reads the
+                // host's default locale (fork milestone 16);
+                // allocate it now, since `framework_field_value`
+                // cannot allocate through `&self`.
+                let _ = self.default_locale();
                 Some(cfg)
             }
             // Milestone 15 (third-party APKs): `getStringArray` /
@@ -4539,7 +7711,12 @@ impl HleHost {
             return None;
         }
         let on_stack = self.activity_stack.iter().any(|s| s.activity == recv);
-        if !on_stack && !self.activity_stack.is_empty() {
+        // The Application object is a context too (fork milestone
+        // 16): AppCompat asks `getApplicationContext().getResources()`
+        // during delegate setup, and the application is never on
+        // the activity stack.
+        let is_application = self.application == Some(recv);
+        if !on_stack && !is_application && !self.activity_stack.is_empty() {
             return None;
         }
         let name = method.name.as_str();
@@ -4622,6 +7799,62 @@ impl HleHost {
                 let bar = Value::Obj(self.objects.len() as u32);
                 self.action_bars.insert(key, bar);
                 Some(bar)
+            }
+            // Milestone 16: the options-menu surface on Activity.
+            // One shared inflater per session; invalidation is
+            // recorded and drained by the runtime, which re-runs
+            // the activity's menu callbacks between batches.
+            "getMenuInflater" => {
+                if let Some(inf) = self.menu_inflater {
+                    return Some(inf);
+                }
+                self.objects.push(HleObject::MenuInflater);
+                let inf = Value::Obj(self.objects.len() as u32);
+                self.menu_inflater = Some(inf);
+                Some(inf)
+            }
+            "invalidateOptionsMenu" => {
+                self.pending_menu_refresh = Some(recv);
+                Some(Value::Int(0))
+            }
+            "openOptionsMenu" | "closeOptionsMenu" => Some(Value::Int(0)),
+            // The attached Application (fork milestone 16): ART
+            // sets it before onCreate, and AndroidX refuses to
+            // hand out a ViewModelStore while it is null.
+            "getApplication" | "getApplicationContext" => {
+                Some(self.application())
+            }
+            // The activity's Window (fork milestone 16).
+            "getWindow" => self.window_for_activity(recv),
+            "getPackageManager" => Some(self.package_manager()),
+            "getFragmentManager" => self.framework_fragment_manager(recv),
+            // The activity's layout inflater is the
+            // "layout_inflater" system service (fork milestone
+            // 16) — ViewBinding's generated `inflate` calls it
+            // unconditionally.
+            "getLayoutInflater" => Some(self.system_service("layout_inflater")),
+            // Styled attributes (fork milestone 16): an empty
+            // TypedArray — theme resolution is not modelled, so
+            // every attribute reads as absent (see the variant).
+            "obtainStyledAttributes" => {
+                let len = args
+                    .last()
+                    .and_then(|v| self.array_len(*v))
+                    .unwrap_or(0);
+                self.objects.push(HleObject::TypedArray { len });
+                Some(Value::Obj(self.objects.len() as u32))
+            }
+            // One inert-but-real object per service name (fork
+            // milestone 16). Android returns null for unknown
+            // names; an inert Object handle is returned instead
+            // so a call chain on an unmodelled service degrades
+            // to stub answers rather than an NPE cascade.
+            "getSystemService" => {
+                let name = args
+                    .get(1)
+                    .and_then(|v| self.string_content(*v))
+                    .unwrap_or_default();
+                Some(self.system_service(&name))
             }
             "getPackageName" => {
                 let pkg = self.package_name.clone();
@@ -4840,6 +8073,74 @@ impl HleHost {
             | "setBackgroundColor" | "setLayoutParams" | "setGravity" | "setPadding" => {
                 Some(Value::Int(0))
             }
+            // android.widget.SearchView (fork milestone 16): a
+            // menu item's action view (Editor's search item) is a
+            // real view object of this class, and the app drives
+            // it from onPrepareOptionsMenu. The query lives in the
+            // view's text, like an EditText's; the configuration
+            // setters and listener registrations are inert (there
+            // is no search UI to submit through).
+            "setSubmitButtonEnabled" | "setImeOptions" | "setOnQueryTextListener"
+            | "setOnCloseListener" | "setOnSearchClickListener" | "setQueryHint"
+            | "setIconifiedByDefault" => Some(Value::Int(0)),
+            "getQuery" => {
+                let text = self.view_text(recv).unwrap_or_default();
+                Some(self.alloc_string(text))
+            }
+            "setQuery" => {
+                if let Some(q) = args.get(1).and_then(|v| self.string_content(*v)) {
+                    self.set_view_text_value(recv, &q);
+                }
+                Some(Value::Int(0))
+            }
+            "isIconified" => Some(Value::Int(0)),
+            // android.webkit.WebView (fork milestone 16): the
+            // settings object is real (apps configure it
+            // unconditionally at startup); navigation calls are
+            // accepted and dropped — there is no web engine
+            // behind this view (architectural blocker, see
+            // MILESTONE.md). `getUrl` answers the last URL a
+            // load call named, so state reads stay plausible.
+            "getSettings" => {
+                // Only WebView has this method (the return type
+                // identifies it); the receiver may be an app
+                // subclass of WebView (Diary's MarkdownView),
+                // whose exact class the host cannot hierarchy-
+                // check — the signature is the discriminator.
+                if method.proto.return_type != "Landroid/webkit/WebSettings;" {
+                    return None;
+                }
+                let key = self.obj_key(recv)?;
+                if let Some(s) = self.web_settings.get(&key) {
+                    return Some(*s);
+                }
+                self.objects.push(HleObject::WebSettings);
+                let s = Value::Obj(self.objects.len() as u32);
+                self.web_settings.insert(key, s);
+                Some(s)
+            }
+            "loadUrl" | "loadData" | "loadDataWithBaseURL" => {
+                if name == "loadUrl" {
+                    if let Some(url) = args.get(1).and_then(|v| self.string_content(*v))
+                    {
+                        self.set_view_text_value(recv, &url);
+                    }
+                }
+                Some(Value::Int(0))
+            }
+            "getUrl" | "getOriginalUrl" => {
+                let url = self.view_text(recv).unwrap_or_default();
+                if url.is_empty() {
+                    Some(Value::Obj(0))
+                } else {
+                    Some(self.alloc_string(url))
+                }
+            }
+            "setWebViewClient" | "setWebChromeClient" | "evaluateJavascript"
+            | "reload" | "stopLoading" | "clearHistory" | "clearCache"
+            | "onResume" | "onPause" | "destroy" => Some(Value::Int(0)),
+            "canGoBack" | "canGoForward" => Some(Value::Int(0)),
+            "goBack" | "goForward" => Some(Value::Int(0)),
             _ => None,
         }
     }
@@ -5876,6 +9177,57 @@ impl HleHost {
             return Some(Value::Obj(self.objects.len() as u32));
         }
 
+        // `Arrays.copyOf` / `copyOfRange` (fork milestone 16):
+        // Kotlin's `ArraysKt.copyOf` null-checks the result, so
+        // the stubbed null was fatal inside AppCompat preload.
+        // The copy keeps the source array's component type and
+        // pads with zero/null, as the JDK does.
+        if class == "Ljava/util/Arrays;" && (name == "copyOf" || name == "copyOfRange") {
+            let arr = *args.first()?;
+            let slot = self.obj_slot(arr)?;
+            let (elems, component) = match &self.objects[slot] {
+                HleObject::Array {
+                    elems, component, ..
+                } => (elems.clone(), component.clone()),
+                _ => return None,
+            };
+            let (from, to) = if name == "copyOf" {
+                (0usize, args.get(1)?.as_int().max(0) as usize)
+            } else {
+                (
+                    args.get(1)?.as_int().max(0) as usize,
+                    args.get(2)?.as_int().max(0) as usize,
+                )
+            };
+            if from > elems.len() || (name == "copyOfRange" && from > to) {
+                self.raise_exception(
+                    "Ljava/lang/ArrayIndexOutOfBoundsException;",
+                    format!("copyOfRange from={from} to={to} len={}", elems.len()),
+                );
+                return Some(Value::Int(0));
+            }
+            let mut out: Vec<Value> = elems
+                .iter()
+                .skip(from)
+                .take(to - from)
+                .copied()
+                .collect();
+            out.resize(to - from, Value::Int(0));
+            // A `copyOf(array, len, NewType.class)` overload names
+            // the new component type explicitly.
+            let component = match args.last().and_then(|v| self.class_descriptor(*v)) {
+                Some(d) if d.starts_with('[') => Some(d[1..].to_string()),
+                _ => component,
+            };
+            let len = out.len() as i32;
+            self.objects.push(HleObject::Array {
+                len,
+                elems: out,
+                component,
+            });
+            return Some(Value::Obj(self.objects.len() as u32));
+        }
+
         if name == "<init>" {
             return self.collection_init(method, args);
         }
@@ -5891,8 +9243,11 @@ impl HleHost {
         if !matches!(
             self.objects[slot],
             HleObject::ArrayList(_)
+                | HleObject::CopyOnWriteArrayList(_)
+                | HleObject::CopyOnWriteArraySet(_)
                 | HleObject::ArrayBackedList(_)
                 | HleObject::HashMap(_)
+                | HleObject::LinkedHashMap(_)
                 | HleObject::HashSet(_)
                 | HleObject::LinkedList(_)
                 | HleObject::TreeMap(_)
@@ -5930,19 +9285,23 @@ impl HleHost {
                     return Some(Value::Int(if eq { 1 } else { 0 }));
                 }
                 let eq = match &self.objects[slot] {
-                    HleObject::HashSet(e) => match self.obj_slot(other) {
-                        Some(os) => match &self.objects[os] {
-                            HleObject::HashSet(o) => {
-                                e.len() == o.len()
-                                    && e.iter().all(|a| {
-                                        o.iter().any(|b| self.values_equal(*a, *b))
-                                    })
-                            }
-                            _ => false,
-                        },
-                        None => false,
-                    },
-                    HleObject::HashMap(pairs) | HleObject::TreeMap(pairs) => match self.map_pairs(other) {
+                    HleObject::HashSet(e) | HleObject::CopyOnWriteArraySet(e) => {
+                        match self.obj_slot(other) {
+                            Some(os) => match &self.objects[os] {
+                                HleObject::HashSet(o)
+                                | HleObject::CopyOnWriteArraySet(o) => {
+                                    e.len() == o.len()
+                                        && e.iter().all(|a| {
+                                            o.iter()
+                                                .any(|b| self.values_equal(*a, *b))
+                                        })
+                                }
+                                _ => false,
+                            },
+                            None => false,
+                        }
+                    }
+                    HleObject::HashMap(pairs) | HleObject::TreeMap(pairs) | HleObject::LinkedHashMap(pairs) => match self.map_pairs(other) {
                         Some(o) => {
                             pairs.len() == o.len()
                                 && pairs.iter().all(|(k, v)| {
@@ -5983,21 +9342,21 @@ impl HleHost {
             }
             "hashCode" => {
                 let h = match &self.objects[slot] {
-                    HleObject::ArrayList(e) | HleObject::LinkedList(e) => {
-                        e.iter().fold(1i32, |acc, v| {
-                            acc.wrapping_mul(31).wrapping_add(self.value_hash(*v))
-                        })
-                    }
+                    HleObject::ArrayList(e)
+                    | HleObject::CopyOnWriteArrayList(e)
+                    | HleObject::LinkedList(e) => e.iter().fold(1i32, |acc, v| {
+                        acc.wrapping_mul(31).wrapping_add(self.value_hash(*v))
+                    }),
                     HleObject::ArrayBackedList(arr) => {
                         let elems = self.array_elems(*arr);
                         elems.iter().fold(1i32, |acc, v| {
                             acc.wrapping_mul(31).wrapping_add(self.value_hash(*v))
                         })
                     }
-                    HleObject::HashSet(e) => e
+                    HleObject::HashSet(e) | HleObject::CopyOnWriteArraySet(e) => e
                         .iter()
                         .fold(0i32, |acc, v| acc.wrapping_add(self.value_hash(*v))),
-                    HleObject::HashMap(pairs) | HleObject::TreeMap(pairs) => pairs
+                    HleObject::HashMap(pairs) | HleObject::TreeMap(pairs) | HleObject::LinkedHashMap(pairs) => pairs
                         .iter()
                         .fold(0i32, |acc, (k, v)| {
                             acc.wrapping_add(self.value_hash(*k) ^ self.value_hash(*v))
@@ -6019,11 +9378,18 @@ impl HleHost {
 
         match &self.objects[slot] {
             HleObject::ArrayList(_) => self.invoke_array_list(recv, method, args),
+            HleObject::CopyOnWriteArrayList(_) => {
+                self.invoke_array_list(recv, method, args)
+            }
             HleObject::ArrayBackedList(_) => {
                 self.invoke_array_backed_list(recv, method, args)
             }
             HleObject::HashSet(_) => self.invoke_hash_set(recv, method, args),
+            HleObject::CopyOnWriteArraySet(_) => {
+                self.invoke_hash_set(recv, method, args)
+            }
             HleObject::HashMap(_) => self.invoke_hash_map(recv, method, args),
+            HleObject::LinkedHashMap(_) => self.invoke_hash_map(recv, method, args),
             HleObject::LinkedList(_) => self.invoke_linked_list(recv, method, args),
             HleObject::TreeMap(_) => self.invoke_tree_map(recv, method, args),
             HleObject::MapKeys(_) | HleObject::MapValues(_) | HleObject::MapEntries(_) => {
@@ -6063,6 +9429,52 @@ impl HleHost {
                     None
                 }
             }
+            "Ljava/util/concurrent/CopyOnWriteArrayList;" => {
+                let elems = match p0 {
+                    None => Vec::new(),
+                    Some("Ljava/util/Collection;") => {
+                        self.collection_elements(*args.get(1)?)?
+                    }
+                    Some("[Ljava/lang/Object;") => {
+                        self.array_elems(*args.get(1)?)
+                    }
+                    _ => return None,
+                };
+                if self.convert_exact_instance(
+                    recv,
+                    class,
+                    HleObject::CopyOnWriteArrayList(elems),
+                ) {
+                    Some(Value::Int(0))
+                } else {
+                    None
+                }
+            }
+            "Ljava/util/concurrent/CopyOnWriteArraySet;" => {
+                let elems = match p0 {
+                    None => Vec::new(),
+                    Some("Ljava/util/Collection;") => {
+                        let src = self.collection_elements(*args.get(1)?)?;
+                        let mut out: Vec<Value> = Vec::new();
+                        for e in src {
+                            if !out.iter().any(|x| self.values_equal(*x, e)) {
+                                out.push(e);
+                            }
+                        }
+                        out
+                    }
+                    _ => return None,
+                };
+                if self.convert_exact_instance(
+                    recv,
+                    class,
+                    HleObject::CopyOnWriteArraySet(elems),
+                ) {
+                    Some(Value::Int(0))
+                } else {
+                    None
+                }
+            }
             "Ljava/util/HashSet;" => {
                 let elems = match p0 {
                     None | Some("I") | Some("IF") => Vec::new(),
@@ -6093,6 +9505,24 @@ impl HleHost {
                     _ => return None,
                 };
                 if self.convert_exact_instance(recv, class, HleObject::HashMap(pairs)) {
+                    Some(Value::Int(0))
+                } else {
+                    None
+                }
+            }
+            "Ljava/util/LinkedHashMap;" => {
+                let pairs = match p0 {
+                    None | Some("I") | Some("IF") | Some("IFZ") => Vec::new(),
+                    Some("Ljava/util/Map;") => {
+                        self.map_pairs(*args.get(1)?)?
+                    }
+                    _ => return None,
+                };
+                if self.convert_exact_instance(
+                    recv,
+                    class,
+                    HleObject::LinkedHashMap(pairs),
+                ) {
                     Some(Value::Int(0))
                 } else {
                     None
@@ -6292,8 +9722,9 @@ impl HleHost {
         // the result is written back at the end. Lists at this
         // scale are small, and Bundle already clones its map the
         // same way.
-        let mut elems = match &self.objects[slot] {
-            HleObject::ArrayList(e) => e.clone(),
+        let (mut elems, is_cow_list) = match &self.objects[slot] {
+            HleObject::ArrayList(e) => (e.clone(), false),
+            HleObject::CopyOnWriteArrayList(e) => (e.clone(), true),
             _ => return None,
         };
         let result = match name {
@@ -6438,14 +9869,19 @@ impl HleHost {
                 }
             }
             "clone" => {
-                self.objects.push(HleObject::ArrayList(elems.clone()));
+                self.objects.push(if is_cow_list {
+                    HleObject::CopyOnWriteArrayList(elems.clone())
+                } else {
+                    HleObject::ArrayList(elems.clone())
+                });
                 Some(Value::Obj(self.objects.len() as u32))
             }
             "ensureCapacity" | "trimToSize" => Some(Value::Int(0)),
             _ => None,
         };
-        if let HleObject::ArrayList(e) = &mut self.objects[slot] {
-            *e = elems;
+        match &mut self.objects[slot] {
+            HleObject::ArrayList(e) | HleObject::CopyOnWriteArrayList(e) => *e = elems,
+            _ => {}
         }
         result
     }
@@ -6458,8 +9894,9 @@ impl HleHost {
     ) -> Option<Value> {
         let name = method.name.as_str();
         let slot = self.obj_slot(recv)?;
-        let mut elems = match &self.objects[slot] {
-            HleObject::HashSet(e) => e.clone(),
+        let (mut elems, is_cow_set) = match &self.objects[slot] {
+            HleObject::HashSet(e) => (e.clone(), false),
+            HleObject::CopyOnWriteArraySet(e) => (e.clone(), true),
             _ => return None,
         };
         let result = match name {
@@ -6499,13 +9936,18 @@ impl HleHost {
                 Some("Ljava/lang/Object;".to_string()),
             )),
             "clone" => {
-                self.objects.push(HleObject::HashSet(elems.clone()));
+                self.objects.push(if is_cow_set {
+                    HleObject::CopyOnWriteArraySet(elems.clone())
+                } else {
+                    HleObject::HashSet(elems.clone())
+                });
                 Some(Value::Obj(self.objects.len() as u32))
             }
             _ => None,
         };
-        if let HleObject::HashSet(e) = &mut self.objects[slot] {
-            *e = elems;
+        match &mut self.objects[slot] {
+            HleObject::HashSet(e) | HleObject::CopyOnWriteArraySet(e) => *e = elems,
+            _ => {}
         }
         result
     }
@@ -6518,8 +9960,12 @@ impl HleHost {
     ) -> Option<Value> {
         let name = method.name.as_str();
         let slot = self.obj_slot(recv)?;
-        let mut pairs = match &self.objects[slot] {
-            HleObject::HashMap(p) => p.clone(),
+        // HashMap and LinkedHashMap share this implementation
+        // (fork milestone 16); the variant is preserved on
+        // write-back and clone.
+        let (mut pairs, is_linked) = match &self.objects[slot] {
+            HleObject::HashMap(p) => (p.clone(), false),
+            HleObject::LinkedHashMap(p) => (p.clone(), true),
             _ => return None,
         };
         let result = match name {
@@ -6633,13 +10079,18 @@ impl HleHost {
                 Some(Value::Obj(self.objects.len() as u32))
             }
             "clone" => {
-                self.objects.push(HleObject::HashMap(pairs.clone()));
+                self.objects.push(if is_linked {
+                    HleObject::LinkedHashMap(pairs.clone())
+                } else {
+                    HleObject::HashMap(pairs.clone())
+                });
                 Some(Value::Obj(self.objects.len() as u32))
             }
             _ => None,
         };
-        if let HleObject::HashMap(p) = &mut self.objects[slot] {
-            *p = pairs;
+        match &mut self.objects[slot] {
+            HleObject::HashMap(p) | HleObject::LinkedHashMap(p) => *p = pairs,
+            _ => {}
         }
         result
     }
@@ -7093,7 +10544,7 @@ impl HleHost {
             }
             "clear" => {
                 if let Some(ms) = self.obj_slot(map) {
-                    if let HleObject::HashMap(p) = &mut self.objects[ms] {
+                    if let HleObject::HashMap(p) | HleObject::LinkedHashMap(p) = &mut self.objects[ms] {
                         p.clear();
                     }
                 }
@@ -7109,7 +10560,7 @@ impl HleHost {
                 match pos {
                     Some(i) => {
                         if let Some(ms) = self.obj_slot(map) {
-                            if let HleObject::HashMap(p) = &mut self.objects[ms] {
+                            if let HleObject::HashMap(p) | HleObject::LinkedHashMap(p) = &mut self.objects[ms] {
                                 if i < p.len() {
                                     p.remove(i);
                                 }
@@ -7162,7 +10613,7 @@ impl HleHost {
                             .position(|(k, _)| self.values_equal(*k, key))
                     });
                 if let Some(ms) = self.obj_slot(map) {
-                    if let HleObject::HashMap(p) = &mut self.objects[ms] {
+                    if let HleObject::HashMap(p) | HleObject::LinkedHashMap(p) = &mut self.objects[ms] {
                         match pos {
                             Some(i) => p[i].1 = val,
                             None => p.push((key, val)),
@@ -7183,13 +10634,15 @@ impl HleHost {
             return 0;
         };
         match &self.objects[slot] {
-            HleObject::ArrayList(e) | HleObject::HashSet(e) | HleObject::LinkedList(e) => {
-                e.len()
-            }
+            HleObject::ArrayList(e)
+            | HleObject::CopyOnWriteArrayList(e)
+            | HleObject::HashSet(e)
+            | HleObject::CopyOnWriteArraySet(e)
+            | HleObject::LinkedList(e) => e.len(),
             HleObject::ArrayBackedList(arr) => {
                 self.array_len(*arr).unwrap_or(0) as usize
             }
-            HleObject::HashMap(p) | HleObject::TreeMap(p) => p.len(),
+            HleObject::HashMap(p) | HleObject::TreeMap(p) | HleObject::LinkedHashMap(p) => p.len(),
             _ => 0,
         }
     }
@@ -7202,7 +10655,9 @@ impl HleHost {
             IterSource::ListOf(_) | IterSource::LinkedListOf(_) | IterSource::SetOf(_) => {
                 match &self.objects[self.obj_slot(backing)?] {
                     HleObject::ArrayList(e)
+                    | HleObject::CopyOnWriteArrayList(e)
                     | HleObject::HashSet(e)
+                    | HleObject::CopyOnWriteArraySet(e)
                     | HleObject::LinkedList(e) => e.get(idx).copied(),
                     HleObject::ArrayBackedList(arr) => {
                         self.array_get(*arr, idx as i32)
@@ -7230,12 +10685,16 @@ impl HleHost {
             return;
         };
         match &mut self.objects[slot] {
-            HleObject::ArrayList(e) | HleObject::HashSet(e) | HleObject::LinkedList(e) => {
+            HleObject::ArrayList(e)
+            | HleObject::CopyOnWriteArrayList(e)
+            | HleObject::HashSet(e)
+            | HleObject::CopyOnWriteArraySet(e)
+            | HleObject::LinkedList(e) => {
                 if idx < e.len() {
                     e.remove(idx);
                 }
             }
-            HleObject::HashMap(p) | HleObject::TreeMap(p) => {
+            HleObject::HashMap(p) | HleObject::TreeMap(p) | HleObject::LinkedHashMap(p) => {
                 if idx < p.len() {
                     p.remove(idx);
                 }
@@ -8466,6 +11925,43 @@ fn view_class_for_tag(tag: &str) -> String {
         "ImageView" => Some("Landroid/widget/ImageView;"),
         "ScrollView" => Some("Landroid/widget/ScrollView;"),
         "ListView" => Some("Landroid/widget/ListView;"),
+        // The rest of the android.widget family (fork milestone
+        // 16): a layout tag the table doesn't know inflates as a
+        // plain View, and the app's check-cast to the real widget
+        // class then fails — Editor's go-to dialog casts its
+        // inflated SeekBar exactly that way.
+        "SeekBar" => Some("Landroid/widget/SeekBar;"),
+        "CheckBox" => Some("Landroid/widget/CheckBox;"),
+        "RadioButton" => Some("Landroid/widget/RadioButton;"),
+        "RadioGroup" => Some("Landroid/widget/RadioGroup;"),
+        "Spinner" => Some("Landroid/widget/Spinner;"),
+        "ProgressBar" => Some("Landroid/widget/ProgressBar;"),
+        "Switch" => Some("Landroid/widget/Switch;"),
+        "ToggleButton" => Some("Landroid/widget/ToggleButton;"),
+        "ImageButton" => Some("Landroid/widget/ImageButton;"),
+        "AutoCompleteTextView" => Some("Landroid/widget/AutoCompleteTextView;"),
+        "GridView" => Some("Landroid/widget/GridView;"),
+        "GridLayout" => Some("Landroid/widget/GridLayout;"),
+        "TableLayout" => Some("Landroid/widget/TableLayout;"),
+        "TableRow" => Some("Landroid/widget/TableRow;"),
+        "HorizontalScrollView" => Some("Landroid/widget/HorizontalScrollView;"),
+        "NumberPicker" => Some("Landroid/widget/NumberPicker;"),
+        "DatePicker" => Some("Landroid/widget/DatePicker;"),
+        "TimePicker" => Some("Landroid/widget/TimePicker;"),
+        "RatingBar" => Some("Landroid/widget/RatingBar;"),
+        "SearchView" => Some("Landroid/widget/SearchView;"),
+        "Toolbar" => Some("Landroid/widget/Toolbar;"),
+        "Space" => Some("Landroid/widget/Space;"),
+        "WebView" => Some("Landroid/webkit/WebView;"),
+        "ViewSwitcher" => Some("Landroid/widget/ViewSwitcher;"),
+        "ViewFlipper" => Some("Landroid/widget/ViewFlipper;"),
+        "ViewAnimator" => Some("Landroid/widget/ViewAnimator;"),
+        "AdapterView" => Some("Landroid/widget/AdapterView;"),
+        "AbsListView" => Some("Landroid/widget/AbsListView;"),
+        "ExpandableListView" => Some("Landroid/widget/ExpandableListView;"),
+        "CheckedTextView" => Some("Landroid/widget/CheckedTextView;"),
+        "TextClock" => Some("Landroid/widget/TextClock;"),
+        "CalendarView" => Some("Landroid/widget/CalendarView;"),
         _ => None,
     };
     if let Some(desc) = known {
@@ -8543,6 +12039,41 @@ fn char_text(n: i32) -> String {
 /// boundary instead of reading only the low half.
 /// The path of a hierarchical URI string (`scheme://auth/path`),
 /// without the query/fragment. `None` for opaque URIs.
+/// Join a parent path and a child name the way `java.io.File`
+/// does (fork milestone 16): an absolute child wins, an empty
+/// parent yields the child, otherwise a single `/` joins them.
+fn join_path(parent: &str, child: &str) -> String {
+    if child.starts_with('/') || parent.is_empty() {
+        child.to_string()
+    } else if parent.ends_with('/') {
+        format!("{parent}{child}")
+    } else {
+        format!("{parent}/{child}")
+    }
+}
+
+/// The parent directory of a path, if it has one.
+fn parent_path(path: &str) -> Option<String> {
+    let trimmed = path.trim_end_matches('/');
+    let idx = trimmed.rfind('/')?;
+    if idx == 0 {
+        Some("/".to_string())
+    } else {
+        Some(trimmed[..idx].to_string())
+    }
+}
+
+/// `java.io.File.hashCode`: a simple stable mix of the path
+/// (the real one hashes the path string with a separator
+/// scramble; equality is what apps depend on).
+fn path_hash(path: &str) -> i32 {
+    let mut h: i64 = 0;
+    for b in path.bytes() {
+        h = h.wrapping_mul(31).wrapping_add(b as i64);
+    }
+    (h ^ (h >> 32)) as i32
+}
+
 fn uri_path(text: &str) -> Option<String> {
     let rest = text.split_once("://")?.1;
     let path_start = rest.find('/')?;
@@ -8676,12 +12207,74 @@ fn descriptor_package(desc: &str) -> String {
 }
 
 /// `Ljava/lang/String;` -> `java.lang.String` (for default toString).
+/// Whether a class descriptor names an anonymous class
+/// (`…$1`, `…$2`, …): the segment after the last `$` is all
+/// digits (fork milestone 16).
+fn is_anonymous_class(desc: &str) -> bool {
+    match desc.rsplit('$').next() {
+        Some(tail) => {
+            let tail = tail.trim_end_matches(';');
+            !tail.is_empty() && tail.chars().all(|c| c.is_ascii_digit())
+        }
+        None => false,
+    }
+}
+
 pub fn dotted_name(desc: &str) -> String {
     let core = desc
         .strip_prefix('L')
         .and_then(|s| s.strip_suffix(';'))
         .unwrap_or(desc);
     core.replace('/', ".")
+}
+
+/// Compiled-XML attribute readers for menu inflation (fork
+/// milestone 16). Attribute names arrive namespace-stripped from
+/// the AXML reader (`id`, `title`, `checkableBehavior`, …), the
+/// same convention layout inflation uses. Value types follow the
+/// resource format: 0x01 reference, 0x03 string, 0x10 int-dec,
+/// 0x12 int-boolean.
+fn menu_attr_ref(el: &crate::apkrt::binxml::XmlElement, name: &str) -> Option<u32> {
+    let attr = el.attrs.iter().find(|a| a.name == name)?;
+    (attr.value.ty == 0x01).then_some(attr.value.data)
+}
+
+fn menu_attr_int(el: &crate::apkrt::binxml::XmlElement, name: &str) -> Option<i32> {
+    let attr = el.attrs.iter().find(|a| a.name == name)?;
+    match attr.value.ty {
+        0x10 | 0x11 => Some(attr.value.data as i32),
+        0x12 => Some((attr.value.data != 0) as i32),
+        _ => None,
+    }
+}
+
+fn menu_attr_bool(el: &crate::apkrt::binxml::XmlElement, name: &str) -> Option<bool> {
+    let attr = el.attrs.iter().find(|a| a.name == name)?;
+    match attr.value.ty {
+        0x12 => Some(attr.value.data != 0),
+        0x10 => Some(attr.value.data != 0),
+        _ => None,
+    }
+}
+
+fn menu_attr_text(
+    el: &crate::apkrt::binxml::XmlElement,
+    name: &str,
+    res: &crate::android::res::Resources,
+) -> Option<String> {
+    let attr = el.attrs.iter().find(|a| a.name == name)?;
+    if attr.value.ty == 0x01 {
+        res.string(attr.value.data)
+    } else if attr.value.ty == 0x03 {
+        attr.raw.clone()
+    } else {
+        attr.raw.clone().filter(|r| !r.starts_with('@'))
+    }
+}
+
+fn menu_attr_raw(el: &crate::apkrt::binxml::XmlElement, name: &str) -> Option<String> {
+    let attr = el.attrs.iter().find(|a| a.name == name)?;
+    attr.raw.clone().filter(|r| !r.is_empty())
 }
 
 /// Method-reference classes the milestone-11 collection dispatch
@@ -8721,7 +12314,10 @@ fn is_collection_ref_class(class: &str) -> bool {
     matches!(
         class,
         "Ljava/util/ArrayList;"
+            | "Ljava/util/concurrent/CopyOnWriteArrayList;"
+            | "Ljava/util/concurrent/CopyOnWriteArraySet;"
             | "Ljava/util/HashMap;"
+            | "Ljava/util/LinkedHashMap;"
             | "Ljava/util/HashSet;"
             | "Ljava/util/LinkedList;"
             | "Ljava/util/TreeMap;"
@@ -11070,5 +14666,99 @@ mod tests {
             .try_invoke(&mid("Ljava/util/Formatter;", "toString", STR, &[]), &[f])
             .expect("formatter toString");
         assert_eq!(host.get_string(out), Some("n=4"));
+    }
+
+    #[test]
+    fn menu_model_add_find_check_groups() {
+        // Fork milestone 16: the HLE Menu/MenuItem model behind
+        // onCreateOptionsMenu — programmatic add with ordering,
+        // findItem, and checkable groups (exclusive unchecks the
+        // rest of the group), driven through try_invoke exactly
+        // as DEX code calls it.
+        const MENU: &str = "Landroid/view/Menu;";
+        const ITEM: &str = "Landroid/view/MenuItem;";
+        let mut host = HleHost::default();
+        let menu = host.alloc_menu();
+        let add = |host: &mut HleHost, group: i32, id: i32, order: i32, title: &str| {
+            let t = host.alloc_string(title.to_string());
+            host.try_invoke(
+                &mid(
+                    MENU,
+                    "add",
+                    ITEM,
+                    &["I", "I", "I", "Ljava/lang/CharSequence;"],
+                ),
+                &[menu, Value::Int(group), Value::Int(id), Value::Int(order), t],
+            )
+            .expect("Menu.add returns the item")
+        };
+        // Added out of order; the menu keeps them order-sorted.
+        let beta = add(&mut host, 7, 102, 20, "Beta");
+        let alpha = add(&mut host, 7, 101, 10, "Alpha");
+        let entries = host.menu_entries(menu);
+        assert_eq!(
+            entries.iter().map(|e| e.title.as_str()).collect::<Vec<_>>(),
+            vec!["Alpha", "Beta"]
+        );
+        // findItem resolves by ID to the same underlying item
+        // (handles are allocated per call; the item's state is
+        // what is shared).
+        let found = host
+            .try_invoke(&mid(MENU, "findItem", ITEM, &["I"]), &[menu, Value::Int(101)])
+            .expect("findItem");
+        let found_id = host
+            .try_invoke(&mid(ITEM, "getItemId", "I", &[]), &[found])
+            .expect("getItemId");
+        assert_eq!(found_id, Value::Int(101));
+        let found_title = host
+            .try_invoke(
+                &mid(ITEM, "getTitle", "Ljava/lang/CharSequence;", &[]),
+                &[found],
+            )
+            .expect("getTitle");
+        assert_eq!(host.get_string(found_title), Some("Alpha"));
+        // An exclusive checkable group: checking Beta unchecks
+        // Alpha.
+        host.try_invoke(
+            &mid(
+                MENU,
+                "setGroupCheckable",
+                "V",
+                &["I", "Z", "Z"],
+            ),
+            &[menu, Value::Int(7), Value::Int(1), Value::Int(1)],
+        );
+        host.try_invoke(
+            &mid(ITEM, "setChecked", ITEM, &["Z"]),
+            &[alpha, Value::Int(1)],
+        );
+        host.try_invoke(
+            &mid(ITEM, "setChecked", ITEM, &["Z"]),
+            &[beta, Value::Int(1)],
+        );
+        let entries = host.menu_entries(menu);
+        assert!(!entries[0].checked, "Alpha unchecked by the group");
+        assert!(entries[1].checked, "Beta stays checked");
+        // Duplicate IDs (Editor's typeface submenu): two items
+        // may share an ID and still be checked independently,
+        // because handles resolve through the host uid.
+        let dup1 = add(&mut host, 0, 555, 30, "Dup A");
+        let dup2 = add(&mut host, 0, 555, 40, "Dup B");
+        host.try_invoke(
+            &mid(ITEM, "setCheckable", ITEM, &["Z"]),
+            &[dup1, Value::Int(1)],
+        );
+        host.try_invoke(
+            &mid(ITEM, "setCheckable", ITEM, &["Z"]),
+            &[dup2, Value::Int(1)],
+        );
+        host.try_invoke(
+            &mid(ITEM, "setChecked", ITEM, &["Z"]),
+            &[dup1, Value::Int(1)],
+        );
+        let entries = host.menu_entries(menu);
+        let dups: Vec<_> = entries.iter().filter(|e| e.id == 555).collect();
+        assert_eq!(dups.len(), 2);
+        assert!(dups[0].checked && !dups[1].checked);
     }
 }

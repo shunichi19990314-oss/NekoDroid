@@ -21,6 +21,11 @@ pub struct ManifestInfo {
     /// Launcher activity as a DEX type descriptor
     /// (`Lcom/example/MainActivity;`), when one is declared.
     pub launcher_activity: Option<String>,
+    /// The `<application android:name>` class as a DEX type
+    /// descriptor (fork milestone 16), when one is declared:
+    /// apps cast `getApplication()` to it, so the runtime
+    /// instantiates the real subclass.
+    pub application_class: Option<String>,
 }
 
 /// Returns (package_name, launcher activity descriptor).
@@ -36,10 +41,12 @@ pub fn parse_manifest(data: &[u8]) -> Result<ManifestInfo> {
 
     // Text fallback used by our own fixtures: "package=com.foo\nactivity=Lcom/foo/Hello;\n"
     if data.starts_with(b"package=") || data.starts_with(b"#nekodroid-manifest") {
-        let (package, launcher_activity) = parse_text_manifest(data)?;
+        let (package, launcher_activity, application_class) =
+            parse_text_manifest(data)?;
         return Ok(ManifestInfo {
             package,
             launcher_activity,
+            application_class,
         });
     }
 
@@ -55,6 +62,7 @@ pub fn parse_manifest(data: &[u8]) -> Result<ManifestInfo> {
                     return Ok(ManifestInfo {
                         package: pkg,
                         launcher_activity: None,
+                        application_class: None,
                     });
                 }
                 return Err(e);
@@ -97,6 +105,7 @@ fn parse_binary_axml(data: &[u8]) -> Result<ManifestInfo> {
     let mut strings: Vec<String> = Vec::new();
     let mut package: Option<String> = None;
     let mut launcher: Option<String> = None;
+    let mut application: Option<String> = None;
 
     // Activity currently being read: (name attr, saw MAIN, saw LAUNCHER).
     let mut activity: Option<(Option<String>, bool, bool)> = None;
@@ -121,6 +130,11 @@ fn parse_binary_axml(data: &[u8]) -> Result<ManifestInfo> {
                         "manifest" => {
                             if let Some(pkg) = el.attr("package") {
                                 package = Some(pkg);
+                            }
+                        }
+                        "application" => {
+                            if application.is_none() {
+                                application = el.attr("name");
                             }
                         }
                         "activity" | "activity-alias" => {
@@ -183,6 +197,8 @@ fn parse_binary_axml(data: &[u8]) -> Result<ManifestInfo> {
     let package =
         package.ok_or_else(|| AndroidError::Manifest("AXML: no package attribute".into()))?;
     Ok(ManifestInfo {
+        application_class: application
+            .map(|name| activity_descriptor(&package, &name)),
         package,
         launcher_activity: launcher,
     })
@@ -324,21 +340,27 @@ fn read_pool_string_utf8(chunk: &[u8], mut off: usize) -> Option<String> {
 // Text manifest fallback (project fixtures)
 // ---------------------------------------------------------------------------
 
-fn parse_text_manifest(data: &[u8]) -> Result<(String, Option<String>)> {
+fn parse_text_manifest(
+    data: &[u8],
+) -> Result<(String, Option<String>, Option<String>)> {
     let text = String::from_utf8_lossy(data);
     let mut package = None;
     let mut activity = None;
+    let mut application = None;
     for line in text.lines() {
         let line = line.trim();
         if let Some(rest) = line.strip_prefix("package=") {
             package = Some(rest.trim().to_string());
         } else if let Some(rest) = line.strip_prefix("activity=") {
             activity = Some(rest.trim().to_string());
+        } else if let Some(rest) = line.strip_prefix("application=") {
+            application = Some(rest.trim().to_string());
         }
     }
     Ok((
         package.ok_or_else(|| AndroidError::Manifest("no package=".into()))?,
         activity,
+        application,
     ))
 }
 
@@ -364,7 +386,8 @@ mod tests {
             parse_text_manifest(manifest).unwrap(),
             (
                 "com.example.app".to_string(),
-                Some("Lcom/example/MainActivity;".to_string())
+                Some("Lcom/example/MainActivity;".to_string()),
+                None
             )
         );
     }
@@ -374,7 +397,7 @@ mod tests {
         let manifest = b"package=com.example.app\n";
         assert_eq!(
             parse_text_manifest(manifest).unwrap(),
-            ("com.example.app".to_string(), None)
+            ("com.example.app".to_string(), None, None)
         );
     }
 

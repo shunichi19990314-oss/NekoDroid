@@ -72,6 +72,7 @@ impl AppRuntime {
             && self.apk.dex.class_def(&class).is_some()
             && self.vm.class_is_a(&class, "Landroid/app/Activity;")
         {
+            self.ensure_application();
             return self.launch_activity(&class);
         }
 
@@ -98,6 +99,80 @@ impl AppRuntime {
         Ok(())
     }
 
+    /// Instantiate the manifest's `<application android:name>`
+    /// class (fork milestone 16), as ART does before any activity:
+    /// run its constructor, register it as the host's Application
+    /// (so `getApplication()` returns the real subclass — apps
+    /// cast it to their own type), and dispatch its `onCreate`.
+    /// A fault anywhere leaves the plain-`Application` fallback
+    /// in place and is only logged: the activity launch proceeds
+    /// either way, and an app that never touches its Application
+    /// subclass is unaffected.
+    fn ensure_application(&mut self) {
+        use crate::android::interp::CallbackOutcome;
+        if self.vm.host.application.is_some() {
+            return;
+        }
+        let Some(class) = self.apk.application_class.clone() else {
+            return;
+        };
+        if self.apk.dex.class_def(&class).is_none()
+            || !self.vm.class_is_a(&class, "Landroid/app/Application;")
+        {
+            return;
+        }
+        let dotted = crate::android::hle::dotted_name(&class);
+        if self.vm.halt_reason.is_none() {
+            self.vm.halted = false;
+        }
+        if self.vm.ensure_initialized(&class).is_err() || self.vm.halted {
+            return;
+        }
+        let obj = self.vm.host.alloc_instance(class.clone());
+        let has_init = self.apk.dex.class_def(&class).is_some_and(|cd| {
+            cd.direct_methods.iter().any(|m| {
+                let mid = &self.apk.dex.methods[m.method_idx as usize];
+                mid.name == "<init>" && mid.proto.parameters.is_empty()
+            })
+        });
+        if has_init {
+            if self
+                .vm
+                .call_resolved(&class, "<init>", &[], "V", &[obj])
+                .is_ok()
+            {
+                let _ = self.vm.run_batch(100_000);
+            }
+            if let Some(reason) = self.vm.halt_reason.clone() {
+                self.vm.host.log_line(format!(
+                    "launch: application {dotted} constructor faulted: {reason}"
+                ));
+                return;
+            }
+        }
+        self.vm.host.application = Some(obj);
+        self.vm.host.log_line(format!(
+            "launch: application {dotted} created"
+        ));
+        self.vm.halted = false;
+        match self.vm.call_callback(obj, "onCreate", &[], "V", &[obj]) {
+            CallbackOutcome::Faulted(reason) => {
+                self.vm.host.log_line(format!(
+                    "launch: application onCreate faulted: {reason}"
+                ));
+            }
+            CallbackOutcome::Returned(_) => {
+                self.vm.host.log_line(format!(
+                    "launch: application {dotted}.onCreate() completed"
+                ));
+            }
+            CallbackOutcome::NotOverridden => {}
+        }
+        if self.vm.halt_reason.is_none() {
+            self.vm.halted = false;
+        }
+    }
+
     /// Instantiate the launcher Activity and dispatch `onCreate`.
     /// Logs logcat-style lines so the web UI shows what happened.
     fn launch_activity(&mut self, class: &str) -> Result<()> {
@@ -119,7 +194,8 @@ impl AppRuntime {
     /// the activity stack first (parking the covered activity's
     /// content view), its starting intent is registered for
     /// `getIntent()`, its DEX constructor runs to completion, and
-    /// `onCreate` receives a real (empty) `android.os.Bundle`.
+    /// `onCreate` receives a null saved-state Bundle (fresh
+    /// launch semantics, fork milestone 16).
     fn enter_activity(
         &mut self,
         class: &str,
@@ -176,10 +252,14 @@ impl AppRuntime {
                 return Ok(());
             }
         }
-        // A real (empty) Bundle: since milestone 9 its getters and
-        // putters work, so an activity that reads its saved-state
-        // bundle gets Android's defaults, not a stub object.
-        let bundle = self.vm.host.alloc_bundle();
+        // The saved-state Bundle is null on a fresh launch —
+        // that is ART's contract, and apps branch on it
+        // (`savedInstanceState == null` means first creation;
+        // Diary 1.105 skips its whole date initialisation when
+        // the bundle is non-null, fork milestone 16). State
+        // restoration (onSaveInstanceState round-trips) is not
+        // modelled, so null is also the honest value here.
+        let bundle = Value::Obj(0);
         self.vm.host.log_line(format!(
             "launch: calling {dotted}.onCreate(Bundle)"
         ));
@@ -207,7 +287,217 @@ impl AppRuntime {
         if self.vm.halt_reason.is_none() {
             self.dispatch_lifecycle(this, "onResume", &[], &[]);
         }
+        // The options menu is created after onCreate (fork
+        // milestone 16): onCreateOptionsMenu fills a fresh Menu,
+        // onPrepareOptionsMenu then adjusts it to current state.
+        if self.vm.halt_reason.is_none() {
+            self.drive_options_menu(this);
+        }
         created
+    }
+
+    /// Build (or rebuild, after `invalidateOptionsMenu`) an
+    /// activity's options menu (fork milestone 16): allocate a
+    /// fresh `Menu`, dispatch `onCreateOptionsMenu(Menu)` when the
+    /// activity's class overrides it in the DEX, and — when it
+    /// returns true — dispatch `onPrepareOptionsMenu(Menu)` the
+    /// same way. The menu is recorded on the host keyed by the
+    /// activity, so `menu_items` / `select_menu_item` (and the
+    /// demo's menu panel) act on exactly the state the app's own
+    /// callbacks produced. A callback that faults is contained
+    /// (`Vm::call_callback` clears the halt) and logged — the app
+    /// keeps running with whatever menu state existed.
+    fn drive_options_menu(&mut self, activity: Value) {
+        use crate::android::interp::CallbackOutcome;
+        if self.vm.halt_reason.is_some() {
+            return;
+        }
+        let Value::Obj(key) = activity else { return };
+        let menu = self.vm.host.alloc_menu();
+        self.vm.host.activity_menus.insert(key, menu);
+        self.vm.halted = false;
+        match self.vm.call_callback(
+            activity,
+            "onCreateOptionsMenu",
+            &["Landroid/view/Menu;"],
+            "Z",
+            &[activity, menu],
+        ) {
+            CallbackOutcome::NotOverridden => {
+                self.vm.host.activity_menus.remove(&key);
+            }
+            CallbackOutcome::Faulted(reason) => {
+                self.vm.host.log_line(format!(
+                    "menu: onCreateOptionsMenu faulted: {reason}"
+                ));
+            }
+            CallbackOutcome::Returned(v) => {
+                if v.as_int() == 0 {
+                    self.vm.host.log_line(
+                        "menu: onCreateOptionsMenu returned false — no menu shown"
+                            .to_string(),
+                    );
+                    self.vm.host.activity_menus.remove(&key);
+                    return;
+                }
+                match self.vm.call_callback(
+                    activity,
+                    "onPrepareOptionsMenu",
+                    &["Landroid/view/Menu;"],
+                    "Z",
+                    &[activity, menu],
+                ) {
+                    CallbackOutcome::Faulted(reason) => {
+                        self.vm.host.log_line(format!(
+                            "menu: onPrepareOptionsMenu faulted: {reason}"
+                        ));
+                    }
+                    _ => {}
+                }
+                let name = self
+                    .vm
+                    .host
+                    .class_of(activity)
+                    .map(|c| crate::android::hle::dotted_name(&c))
+                    .unwrap_or_else(|| "?".to_string());
+                let n = self.vm.host.menu_top_count(menu);
+                self.vm.host.log_line(format!(
+                    "menu: created options menu for {name} ({n} top-level item(s))"
+                ));
+            }
+        }
+    }
+
+    /// The current (top) activity's options menu as a flattened
+    /// listing (fork milestone 16): `(id, title)` pairs in display
+    /// order with submenu children following their parent — what
+    /// a user opening the menu would see, and what
+    /// `select_menu_item` accepts IDs from. Empty when the top
+    /// activity has no menu.
+    pub fn menu_items(&self) -> Vec<crate::android::hle::MenuEntry> {
+        let Some(top) = self.vm.host.activity_stack.last() else {
+            return Vec::new();
+        };
+        let Some(menu) = self.vm.host.menu_for_activity(top.activity) else {
+            return Vec::new();
+        };
+        self.vm.host.menu_entries(menu)
+    }
+
+    /// Deliver a selection of options-menu item `item_id` in the
+    /// current activity's menu (fork milestone 16), following
+    /// Android's delivery order: an item's own
+    /// `OnMenuItemClickListener` runs first; when it declines (or
+    /// there is none), the activity's
+    /// `onOptionsItemSelected(MenuItem)` runs through virtual
+    /// dispatch. The item argument is a live `MenuItem` handle, so
+    /// the handler's `getItemId` / `setChecked` act on the real
+    /// menu state. Selecting a submenu parent opens the submenu
+    /// in Android and dispatches nothing — it returns false here
+    /// too, with a log line. After the handler, navigation /
+    /// deferred work drains and the content re-renders, exactly
+    /// like a view click. Returns whether a handler was invoked.
+    pub fn select_menu_item(&mut self, item_id: i32) -> bool {
+        use crate::android::interp::CallbackOutcome;
+        let Some(top) = self.vm.host.activity_stack.last().map(|s| s.activity) else {
+            self.vm
+                .host
+                .log_line("select_menu_item: no activity".to_string());
+            return false;
+        };
+        let Some(menu) = self.vm.host.menu_for_activity(top) else {
+            self.vm
+                .host
+                .log_line("select_menu_item: the activity has no options menu".to_string());
+            return false;
+        };
+        let Some(data) = self.vm.host.menu_item_data(menu, item_id) else {
+            self.vm.host.log_line(format!(
+                "select_menu_item: no menu item with id {item_id}"
+            ));
+            return false;
+        };
+        if data.submenu.is_some() {
+            self.vm.host.log_line(format!(
+                "select_menu_item: item {item_id} ('{}') opens a submenu — nothing dispatched",
+                data.title
+            ));
+            return false;
+        }
+        let item = self.vm.host.alloc_menu_item(menu, item_id, data.uid);
+        if let Some(listener) = data.click_listener {
+            let lclass = self
+                .vm
+                .host
+                .class_of(listener)
+                .unwrap_or_else(|| "?".to_string());
+            self.vm.host.log_line(format!(
+                "select_menu_item: dispatching onMenuItemClick to {} (item {item_id})",
+                crate::android::hle::dotted_name(&lclass)
+            ));
+            self.vm.halted = false;
+            match self.vm.call_object_method(
+                listener,
+                "onMenuItemClick",
+                &["Landroid/view/MenuItem;"],
+                "Z",
+                &[listener, item],
+            ) {
+                Ok(()) => {
+                    let _ = self.vm.run_batch(100_000);
+                }
+                Err(e) => {
+                    self.vm.host.log_line(format!(
+                        "select_menu_item: onMenuItemClick dispatch failed: {e}"
+                    ));
+                    return false;
+                }
+            }
+            if let Some(reason) = self.vm.halt_reason.clone() {
+                self.vm.host.log_line(format!(
+                    "select_menu_item: onMenuItemClick halted: {reason}"
+                ));
+            }
+            self.drain_navigation();
+            self.drain_deferred();
+            self.refresh();
+            return true;
+        }
+        self.vm.halted = false;
+        let outcome = self.vm.call_callback(
+            top,
+            "onOptionsItemSelected",
+            &["Landroid/view/MenuItem;"],
+            "Z",
+            &[top, item],
+        );
+        let dispatched = match outcome {
+            CallbackOutcome::Returned(v) => {
+                let handled = v.as_int() != 0;
+                self.vm.host.log_line(format!(
+                    "menu: onOptionsItemSelected(item={item_id}) -> {handled}"
+                ));
+                true
+            }
+            CallbackOutcome::Faulted(reason) => {
+                self.vm.host.log_line(format!(
+                    "menu: onOptionsItemSelected faulted: {reason}"
+                ));
+                true
+            }
+            CallbackOutcome::NotOverridden => {
+                self.vm.host.log_line(
+                    "menu: onOptionsItemSelected is not overridden".to_string(),
+                );
+                false
+            }
+        };
+        if dispatched {
+            self.drain_navigation();
+            self.drain_deferred();
+            self.refresh();
+        }
+        dispatched
     }
 
     /// Dispatch an activity lifecycle callback (fork milestone 10)
@@ -583,6 +873,24 @@ impl AppRuntime {
     /// this, so what `content_view_text` / the canvas show always
     /// reflects the latest adapter state.
     fn refresh(&mut self) {
+        // An invalidateOptionsMenu() recorded during the last
+        // batch rebuilds the top activity's menu here (fork
+        // milestone 16) — between batches, like every other
+        // host-driven callback.
+        if self.vm.halt_reason.is_none() {
+            if let Some(activity) = self.vm.host.pending_menu_refresh.take() {
+                let is_top = self
+                    .vm
+                    .host
+                    .activity_stack
+                    .last()
+                    .map(|s| s.activity)
+                    == Some(activity);
+                if is_top {
+                    self.drive_options_menu(activity);
+                }
+            }
+        }
         self.resolve_adapter_rows();
         self.resolve_row_texts();
         self.vm.host.refresh_content_text();
@@ -2426,6 +2734,22 @@ mod tests {
             rt.logs_text()
         );
 
+        // Milestone 16: with Build.VERSION.SDK_INT now honestly
+        // reporting 35, Editor's first run shows its "Access all
+        // files" permission-rationale dialog (it branches on
+        // SDK >= 30 for the all-files-access flow; at the
+        // milestone-15 SDK_INT of 0 this never appeared). A user
+        // dismisses it with Cancel; the editor then works with
+        // limited file access.
+        let dialog = rt.dialog_text().expect("first-run dialog is shown");
+        assert!(
+            dialog.contains("Access all files"),
+            "unexpected first-run dialog: {dialog}"
+        );
+        assert!(rt.click_dialog(-2), "Cancel dismisses the dialog");
+        assert_eq!(rt.vm.halt_reason, None);
+        assert_eq!(rt.dialog_text(), None);
+
         // The first screen is a genuinely blank editor: a
         // ScrollView wrapping an empty EditText (resource name
         // "text"). There is no text to render until the user types
@@ -2475,6 +2799,154 @@ mod tests {
             Some("4\n26"),
             "ActionBar word-count view; logs: {}",
             rt.logs_text()
+        );
+
+        // Milestone 16: the options menu. Editor's
+        // onCreateOptionsMenu inflates its menu XML (37 top-level
+        // entries incl. submenus) and onPrepareOptionsMenu then
+        // populates the charset/typeface submenus from live data
+        // and checks the current settings. Neither callback may
+        // fault.
+        assert!(
+            !rt.logs_text().contains("faulted"),
+            "menu callbacks must not fault; logs: {}",
+            rt.logs_text()
+        );
+        let items = rt.menu_items();
+        assert!(
+            items.len() > 37,
+            "prepare populates submenus beyond the inflated 37; got {}",
+            items.len()
+        );
+        let by_id = |id: i32| items.iter().find(|e| e.id == id);
+        // "Find all" and "Highlight" are plain XML items.
+        assert!(by_id(0x7f05000c).is_some(), "findAll item present");
+        let highlight = by_id(0x7f05000e).expect("highlight item present");
+        assert!(!highlight.checked, "highlight starts unchecked");
+        // Selecting Highlight toggles the app's own checked
+        // state through onOptionsItemSelected (the app calls
+        // setChecked itself) and returns handled both times.
+        assert!(rt.select_menu_item(0x7f05000e));
+        assert_eq!(rt.vm.halt_reason, None);
+        let items = rt.menu_items();
+        assert!(
+            items
+                .iter()
+                .find(|e| e.id == 0x7f05000e)
+                .is_some_and(|e| e.checked),
+            "highlight checked after first select"
+        );
+        assert!(rt.select_menu_item(0x7f05000e));
+        let items = rt.menu_items();
+        assert!(
+            items
+                .iter()
+                .find(|e| e.id == 0x7f05000e)
+                .is_some_and(|e| !e.checked),
+            "highlight unchecked after second select"
+        );
+        // "About" opens Editor's about dialog.
+        assert!(rt.select_menu_item(0x7f050000));
+        assert_eq!(rt.vm.halt_reason, None);
+        let about = rt.dialog_text().expect("About opens a dialog");
+        assert!(
+            about.contains("Editor"),
+            "about dialog names the app: {about}"
+        );
+        assert!(rt.click_dialog(-1), "OK dismisses About");
+        assert_eq!(rt.vm.halt_reason, None);
+    }
+
+    #[test]
+    fn thirdparty_coffee_kotlin_apk_reaches_appcompat_theme_wall() {
+        // Milestone 16: the first THIRD-PARTY KOTLIN app —
+        // Coffee 2.27 (com.github.muellerma.coffee, GPL-3.0,
+        // 2,798,019 bytes, single classes.dex, no native
+        // libraries, no Play Services), from F-Droid (see
+        // testdata/README.md). The run is the milestone's Kotlin
+        // evidence: the Kotlin stdlib's <clinit> chain completes
+        // (honest Class.forName, LinkedHashMap-backed MapsKt,
+        // ThreadLocalRandom), the manifest-declared
+        // CoffeeApplication is instantiated and created, and
+        // MainActivity.onCreate runs through ComponentActivity /
+        // FragmentActivity / AppCompatActivity construction,
+        // LifecycleRegistry + ViewModelStore, the AppCompat
+        // delegate, FragmentManager dispatchCreate and
+        // ViewBinding inflation of activity_main — stopping at
+        // AppCompatDelegateImpl.createSubDecor's theme check,
+        // which needs theme/style resolution the HLE does not
+        // model (the documented wall; see MILESTONE.md).
+        let bytes = std::fs::read("testdata/coffee.apk")
+            .expect("testdata/coffee.apk (Coffee 2.27 from F-Droid, GPL-3.0)");
+        let mut rt = AppRuntime::load(&bytes).expect("load coffee apk");
+        assert_eq!(rt.apk.package_name, "com.github.muellerma.coffee");
+        assert_eq!(
+            rt.apk.launcher_activity.as_deref(),
+            Some("Lcom/github/muellerma/coffee/activities/MainActivity;")
+        );
+        assert_eq!(
+            rt.apk.application_class.as_deref(),
+            Some("Lcom/github/muellerma/coffee/CoffeeApplication;")
+        );
+        rt.launch().expect("launch");
+        let _ = rt.run_batch(100_000).expect("run");
+        assert!(
+            rt.logs_text().contains(
+                "application com.github.muellerma.coffee.CoffeeApplication created"
+            ),
+            "the manifest Application subclass is created; logs: {}",
+            rt.logs_text()
+        );
+        let reason = rt
+            .vm
+            .halt_reason
+            .clone()
+            .expect("the run stops at the AppCompat theme check");
+        assert!(
+            reason.contains("Theme.AppCompat"),
+            "expected the Theme.AppCompat wall, got: {reason}"
+        );
+    }
+
+    #[test]
+    fn thirdparty_diary_apk_launches_to_markdown_wall() {
+        // Milestone 16: Diary 1.105 (org.billthefarmer.diary,
+        // GPL-3.0, 238,619 bytes, single classes.dex, no native
+        // libraries), the milestone-15-verified Java fallback
+        // candidate, from F-Droid (see testdata/README.md). Its
+        // onCreate exercises much of what milestone 16 added
+        // generically: the null saved-state Bundle contract (its
+        // whole date initialisation is gated on it), the
+        // Calendar/GregorianCalendar/Date model, DateFormat
+        // styles, the java.io.File path model, Uri.fromFile and
+        // WebView settings — the first screen (ViewSwitchers,
+        // the entry EditText, the MarkdownView) inflates fully
+        // before the run stops inside the bundled flexmark-based
+        // MarkdownView on a ServiceLoader-discovered option the
+        // runtime does not model (`linkTypes must not be null`).
+        let bytes = std::fs::read("testdata/diary.apk")
+            .expect("testdata/diary.apk (Diary 1.105 from F-Droid, GPL-3.0)");
+        let mut rt = AppRuntime::load(&bytes).expect("load diary apk");
+        assert_eq!(rt.apk.package_name, "org.billthefarmer.diary");
+        assert_eq!(
+            rt.apk.launcher_activity.as_deref(),
+            Some("Lorg/billthefarmer/diary/Diary;")
+        );
+        rt.launch().expect("launch");
+        let _ = rt.run_batch(100_000).expect("run");
+        assert!(
+            rt.vm.host.content_view.is_some(),
+            "Diary's first screen inflated; logs: {}",
+            rt.logs_text()
+        );
+        let reason = rt
+            .vm
+            .halt_reason
+            .clone()
+            .expect("the run stops inside the markdown engine");
+        assert!(
+            reason.contains("linkTypes must not be null"),
+            "expected the flexmark linkTypes wall, got: {reason}"
         );
     }
 }

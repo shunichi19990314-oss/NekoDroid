@@ -7,6 +7,7 @@ pub mod dex;
 pub mod error;
 pub mod fixture;
 pub mod hle;
+pub mod hle_calendar;
 pub mod interp;
 pub mod opcodes;
 pub mod regex;

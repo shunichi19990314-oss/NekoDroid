@@ -1360,3 +1360,260 @@ regex-engine unit tests + the Editor test).
   generic wall.
 - `java.util.TreeSet`; `MethodHandles.Lookup` — unchanged from
   before.
+
+## Milestone 16 — options menus + first Kotlin app (Coffee), and Diary
+
+Two deliverables: the **options-menu lifecycle** (milestone
+15's blocker #3 and the gate on Editor's find/settings UI),
+and the **first Kotlin third-party attempt** (blocker #1),
+with Diary — the verified Java backup — run as a third data
+point. Tests: 252 → **258 passing** (`npm run build` passes).
+
+### Options menus — a real Menu model, driven by the runtime
+
+- **Model**: HLE `Menu` / `SubMenu` / `MenuItem` objects over
+  a shared `MenuData` tree: items kept sorted by
+  `orderInCategory`, group checkable behaviour from both XML
+  (`android:checkableBehavior` = none/single/all) and
+  `setGroupCheckable`, per-item `OnMenuItemClickListener`s,
+  action-view materialisation from `actionViewClass`. One
+  hard-won detail: **item IDs are not unique** — Editor adds
+  30 typeface entries all with `R.id.typeface` — so item
+  handles resolve through a host-unique uid, never the ID.
+- **Creation**: XML inflation from the compiled menu resource
+  (arsc + binxml: ids, `@string` titles, groups, submenus)
+  *and* programmatic `Menu.add`, behind a real
+  `MenuInflater` object. The runtime drives
+  `onCreateOptionsMenu` then `onPrepareOptionsMenu` after
+  onResume (and again on `invalidateOptionsMenu`), via a new
+  fault-containing callback path (`call_callback` distinguishes
+  *not overridden* from *faulted*, so a menu bug can't kill
+  the session).
+- **Selection**: host-side `menu_items()` (id, title, checked,
+  submenu, depth) and `select_menu_item(id)` — per-item
+  listener first, else the activity's
+  `onOptionsItemSelected`, then the usual navigation/deferred
+  drains. Wasm exports `hle_menu` / `hle_select_menu_item`
+  and a demo menu panel mirror the dialog surface.
+
+### Editor re-run — the menu works end-to-end
+
+Editor's menu inflates 37 top-level entries; its own
+`onPrepareOptionsMenu` then populates the charset submenu
+(19 charsets + Detect, from a real
+`Charset.availableCharsets()`) and the typeface submenu from
+`getStringArray` — **85 entries**, with exactly the checked
+states the app sets (Light theme, Medium text, monospace,
+View files, Suggestions). Selecting **Highlight** flips its
+checked state false → true → false across two selections,
+both handled; **About** opens its dialog; **Search** runs
+clean; **Find all** returns handled. (**Go to…** opens its
+dialog, then the app divides by a view size that is 0 in the
+unmeasured text view model — a contained
+`ArithmeticException`, documented as a layout-geometry
+fidelity limit, not a menu bug.) One honest-behaviour change
+surfaced: with `Build.VERSION.SDK_INT` now reporting 35
+(it read 0 before this milestone), Editor's first run shows
+its "Access all files" rationale dialog, as it would on a
+real Android 15 device; the test dismisses it with Cancel,
+as a user would. The extended test asserts all of it.
+
+### Kotlin target selection (verified from the artifacts)
+
+Checked from the downloaded APKs, not the listings: Kotlin
+present (`Lkotlin/` in the DEX), no `.so`, no GMS/Firebase,
+single dex preferred.
+
+- **Chosen: Coffee 2.27** (`com.github.muellerma.coffee`,
+  GPL-3.0, 2,798,019 bytes, versionCode 47) — single dex, no
+  native code, no GMS/Firebase strings; launcher
+  `MainActivity` extends the AppCompat chain (no plain-
+  `Activity` Kotlin app of any quality was found on F-Droid —
+  see rejects).
+- Rejects: `de.markusfisch.android.pielauncher` 1.29.0
+  (336,500 bytes — zero Kotlin, it is Java);
+  `com.serwylo.lexica` 3.13.1 (14.3 MB, heavy AppCompat);
+  `de.markusfisch.android.binaryeye` 1.76.1 (7.5 MB, **12
+  native libraries**); `org.fossasia.badgemagic` 1.18.15
+  (54 MB, 6 `.so`); `org.ligi.passandroid` 3.7.3 and
+  `com.github.muellerma.prepaidbalance` 2.11 (Kotlin, no
+  `.so`, but AppCompat-heavy with no advantage over Coffee);
+  `de.szalkowski.activitylauncher` 2.5.1 (3.6 MB, no `.so`,
+  heavy Kotlin — but a Hilt + Material + AppCompat stack).
+
+### Coffee attempt log — halts → generic fixes → progress
+
+Twenty distinct halts, every fix generic (no Coffee-specific
+code anywhere):
+
+1. `kotlin.jvm.internal.Reflection.<clinit>` probes
+   `Class.forName("kotlin.reflect…ReflectionFactoryImpl")` —
+   **honest `Class.forName`/`loadClass`**: a class exists iff
+   it is in the DEX or under a framework prefix, else a
+   catchable `ClassNotFoundException`. Kotlin falls back
+   correctly (the old stub returned a null-ish value and the
+   fallback NPE'd uncaught).
+2. `CollectionsKt.listOf` returned null — Kotlin
+   `@JvmMultifileClass` facades declare no methods and
+   *extend* the part class holding the statics:
+   **invoke-static resolution now falls back to the
+   superclass chain** (JVMS §5.4.3.3).
+3. `MapsKt.mapOf` built a `LinkedHashMap` the HLE never
+   converted, so `put` silently dropped entries:
+   **`LinkedHashMap` is a first-class collection variant**
+   (insertion-ordered, sharing the HashMap implementation).
+4. `Looper.getMainLooper()` stubbed null →
+   `DefaultTaskExecutor.isMainThread` NPE: **Looper/Thread
+   main-thread identity** (singletons; `isCurrentThread`
+   answers honestly).
+5. `Enum.<init>` was swallowed, so enum name/ordinal were
+   never stored and stubbed `compareTo` made every
+   `Lifecycle.State.isAtLeast(...)` true: **enum identity is
+   captured from `<init>`** and `name()`/`ordinal()`/
+   `compareTo()` answered from it.
+6. `ThreadLocalRandom.current()` stubbed null, and
+   `Intrinsics.sanitizeStackTrace` NPE'd on a null
+   `getStackTrace()`: **`java.util.Random`/`ThreadLocalRandom`**
+   (SplitMix64) and **`Throwable.getStackTrace()` → empty
+   array**.
+7. `CopyOnWriteArraySet` (AndroidX's context-listener set)
+   unconverted: **COW list/set variants** sharing the
+   ArrayList/HashSet implementations.
+8. "activity is not yet attached to the Application":
+   **`getApplication`/`getApplicationContext`** over a host
+   Application object.
+9. "Local and anonymous classes can not be ViewModels":
+   **`Class.getCanonicalName()`** (+ `isAnonymousClass` etc.).
+10. `Object.getClass()` handled nowhere: **universal
+    `getClass()` hook** (it is final; every object answers).
+11. `Arrays.copyOf` stubbed: **real `copyOf`/`copyOfRange`**
+    (component type kept, zero/null padding).
+12. The Application object was rejected as a Context
+    receiver: the context gate now accepts it.
+13. `Configuration.locale` read null: **`Locale`/`LocaleList`
+    model** (default en_US) wired into Configuration.
+14. `Activity.getWindow()` unmodelled: a **`Window` handle**
+    (callback starts as the activity, PhoneWindow-style;
+    lazy decor view; `setContentView` routed through the
+    host) + a **`TypedArray` that answers "no value"**.
+15. `PackageManager.getActivityInfo()` null: a
+    **`PackageManager` handle** returning plain info objects.
+16. Framework `FragmentManager.findFragmentByTag()` null: a
+    **per-activity framework FragmentManager** + fluent
+    `FragmentTransaction`. Also **`Build.VERSION.SDK_INT`
+    was 0** — now 35; every AndroidX/Kotlin version gate had
+    silently taken legacy branches.
+17. Enum `values()` is `$VALUES.clone()` and array `clone()`
+    was stubbed: **`Object.clone()` hook** (arrays copy;
+    instances shallow-copy).
+18. `WeakReference.get()` stubbed: **`Reference` model** —
+    nothing is GC'd in this runtime, so references never
+    clear spontaneously.
+19. `Handler.getLooper()` comparisons in FragmentManager: a
+    **`Handler` model** (ctor captures its Looper; post/
+    sendMessage accepted and dropped — there is no message
+    loop).
+20. The app casts `getApplication()` to its own
+    `CoffeeApplication`: **manifest `<application>` support**
+    — parsed, instantiated before the activity, `onCreate`
+    dispatched (ART order).
+
+**Where Coffee stops**: `CoffeeApplication` is created (its
+own `onCreate` faults, contained, on an
+`XmlResourceParser.close()` over an unmodelled XML pull
+parser — app-internal setup, not the launch path).
+`MainActivity.<clinit>`/`<init>` complete; `onCreate` runs
+through ComponentActivity → FragmentActivity →
+AppCompatActivity, LifecycleRegistry + ViewModelStore, the
+AppCompat delegate's construction and `onCreate`,
+FragmentManager `dispatchCreate`, and **ViewBinding
+inflation of `activity_main`** — then
+`getSupportActionBar()` → `AppCompatDelegateImpl.
+createSubDecor` throws `IllegalStateException: You need to
+use a Theme.AppCompat theme (or descendant) with this
+activity.` That check reads the activity theme's styled
+attributes: answering it honestly requires **theme/style
+resolution** (arsc style bags + parent chains), and behind
+it stands AppCompat's own sub-decor inflation over an
+`XmlPullParser`. Two stacked subsystems — a genuine
+architectural wall, pinned by the regression test
+`thirdparty_coffee_kotlin_apk_reaches_appcompat_theme_wall`.
+
+### Diary — the fallback, run anyway
+
+Diary 1.105 (`org.billthefarmer.diary`, GPL-3.0, 238,619
+bytes) got much further than its milestone-15 scouting
+suggested, on the back of generic fixes its launch path
+forced:
+
+- **The null-Bundle contract**: Diary gates its *entire*
+  date initialisation on `savedInstanceState == null`; the
+  runtime passed an empty Bundle, so `today()` never ran and
+  `onResume` NPE'd on the unset field. `onCreate` now
+  receives null on fresh launches (ART semantics).
+- **`java.util.Calendar`/`GregorianCalendar`/`Date` +
+  `java.text.DateFormat`** (new `hle_calendar` module:
+  civil-date math in UTC, a `SimpleDateFormat` pattern
+  subset) — Diary's title date now formats for real.
+- **`java.io.File`** path model + **`Uri.fromFile`** (its
+  WebView base URL) and the **WebView/WebSettings**
+  configuration surface (its `MarkdownView` is an app
+  subclass — dispatch keys on the `getSettings` signature).
+
+Diary's first screen inflates fully (ViewSwitchers, the
+entry EditText, the MarkdownView, buttons) and `onCreate`
+proceeds through preferences, theme selection, settings and
+date setup into `load()` — stopping inside the bundled
+**flexmark** markdown engine on `linkTypes must not be
+null`: flexmark discovers its extensions via
+`java.util.ServiceLoader` (`META-INF/services`), which the
+runtime does not model. Pinned by
+`thirdparty_diary_apk_launches_to_markdown_wall`.
+
+### Honest status
+
+- **Menus: done and proven** on a real app (Editor),
+  including XML + programmatic creation, prepare-time
+  mutation, checked-state fidelity and dialog interplay.
+- **Kotlin: the stdlib is no longer the wall.** A real
+  Kotlin app's runtime initialises completely and its
+  activity runs deep into AndroidX; the wall moved to
+  **AppCompat theme resolution**, an Android-resource
+  subsystem, not a language one. Plain-`Activity` Kotlin
+  apps (if one is found) would very likely launch today.
+- Diary shows the Java side is now limited by *library*
+  machinery (ServiceLoader, file streams) more than by the
+  framework surface.
+
+### Ranked remaining blockers for third-party apps generally
+
+1. **AppCompat theme resolution** — arsc style bags, parent
+   chains, styled attributes; gates essentially every
+   AppCompat app (Coffee's wall). Behind it: AppCompat's
+   XmlPullParser-based sub-decor inflation.
+2. **Native `.so` libraries** — excluded by architecture
+   (no JNI); unchanged.
+3. **ServiceLoader + file byte streams** — library
+   discovery (`META-INF/services`) and `java.io` stream I/O
+   over a file store; gates Diary's markdown and most
+   persistence (a small in-memory FS + ServiceLoader slice
+   is the natural next step).
+4. **Implicit intents / Storage Access Framework** — file
+   pickers and share flows (Editor's open/save).
+5. **SQLite / Room** — no database engine slice yet.
+6. **Canvas/custom-view drawing and the WebView engine** —
+   whole subsystems, deliberately untouched.
+7. Layout geometry (measured sizes are 0 — Editor's Go to…
+   divide), disk-persisted SharedPreferences, wider
+   lifecycle (onPause/onStop/onDestroy) — fidelity items.
+
+### Next (milestone 17 candidates)
+
+- Theme resolution slice: parse arsc style (bag) entries +
+  parent chains far enough for AppCompat's
+  `windowActionBar`-family checks, and re-run Coffee.
+- `java.util.ServiceLoader` over the APK's
+  `META-INF/services` + an in-memory file store behind
+  `java.io` streams, and re-run Diary.
+- `java.util.TreeSet`; `MethodHandles.Lookup` — unchanged
+  from before.

@@ -15,6 +15,9 @@ use crate::android::res::Resources;
 pub struct LoadedApk {
     pub package_name: String,
     pub launcher_activity: Option<String>,
+    /// The manifest's `<application android:name>` class (fork
+    /// milestone 16), when declared.
+    pub application_class: Option<String>,
     pub dex: DexFile,
     pub apk_size: usize,
     /// Parsed `resources.arsc` + compiled resource files (fork
@@ -83,25 +86,30 @@ pub fn load_apk_bytes(apk_bytes: &[u8]) -> Result<LoadedApk> {
         dex.merge(extra);
     }
 
-    let (package_name, launcher_activity) = if let Some(m) = manifest_bytes.as_deref() {
-        axml::parse_package_and_launcher(m).unwrap_or_else(|_| {
+    let (package_name, launcher_activity, application_class) =
+        if let Some(m) = manifest_bytes.as_deref() {
+            match axml::parse_manifest(m) {
+                Ok(info) => (info.package, info.launcher_activity, info.application_class),
+                Err(_) => (
+                    guess_package_from_dex(&dex),
+                    guess_activity_from_dex(&dex),
+                    None,
+                ),
+            }
+        } else {
             (
                 guess_package_from_dex(&dex),
                 guess_activity_from_dex(&dex),
+                None,
             )
-        })
-    } else {
-        (
-            guess_package_from_dex(&dex),
-            guess_activity_from_dex(&dex),
-        )
-    };
+        };
 
     let resources = Resources::new(arsc_bytes.as_deref(), res_files).map(Rc::new);
 
     Ok(LoadedApk {
         package_name,
         launcher_activity,
+        application_class,
         dex,
         apk_size: apk_bytes.len(),
         resources,

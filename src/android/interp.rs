@@ -29,6 +29,18 @@ struct Frame {
     return_override: Option<Value>,
 }
 
+/// The outcome of a host-driven framework callback (fork
+/// milestone 16, see `Vm::call_callback`): the callback is not
+/// implemented in DEX at all, it ran and returned a value, or it
+/// faulted — with the halt reason preserved for the caller's log
+/// even though the halt state itself is cleared.
+#[derive(Debug, Clone, PartialEq)]
+pub enum CallbackOutcome {
+    NotOverridden,
+    Returned(Value),
+    Faulted(String),
+}
+
 #[derive(Debug)]
 pub struct Vm {
     pub dex: DexFile,
@@ -50,9 +62,18 @@ pub struct Vm {
 
 impl Vm {
     pub fn new(dex: DexFile) -> Self {
+        // The host answers `Class.forName` / `ClassLoader.loadClass`
+        // honestly (fork milestone 16), which requires knowing which
+        // classes the DEX itself defines.
+        let mut host = HleHost::default();
+        host.dex_classes = dex
+            .classes
+            .iter()
+            .map(|c| c.descriptor.clone())
+            .collect();
         Self {
             dex,
-            host: HleHost::default(),
+            host,
             stack: Vec::new(),
             result: Value::Int(0),
             halted: false,
@@ -1309,6 +1330,22 @@ impl Vm {
             .host
             .exception_class(exc)
             .unwrap_or_else(|| "Ljava/lang/Throwable;".to_string());
+        // Debug aid (fork milestone 16): with NEKO_TRACE_EXC set,
+        // print the throw-site stack before handler search pops
+        // the frames — third-party halt diagnosis needs it.
+        if std::env::var_os("NEKO_TRACE_EXC").is_some() {
+            eprintln!("[exc-trace] throw {}:", crate::android::hle::dotted_name(&exc_class));
+            for f in self.stack.iter().rev() {
+                if let Some(m) = self.dex.methods.get(f.method_idx as usize) {
+                    eprintln!(
+                        "[exc-trace]   at {}.{} (pc {})",
+                        crate::android::hle::dotted_name(&m.class),
+                        m.name,
+                        f.pc
+                    );
+                }
+            }
+        }
         let mut origin_pc = self.stack.last().map(|f| f.pc).unwrap_or(0);
         loop {
             let Some(top_idx) = self.stack.len().checked_sub(1) else {
@@ -1899,6 +1936,14 @@ impl Vm {
             ("Landroid/view/View;", "INVISIBLE") => 4,
             ("Landroid/view/View;", "GONE") => 8,
             ("Landroid/view/View;", "NO_ID") => -1,
+            // The emulated device's API level (fork milestone
+            // 16): the runtime models the android-35 platform it
+            // builds test APKs against. Every `SDK_INT >= N` gate
+            // in AndroidX/Kotlin code reads this; at 0 they all
+            // silently took legacy branches (e.g. the pre-29
+            // ReportFragment path), so this value steers a lot of
+            // third-party control flow.
+            ("Landroid/os/Build$VERSION;", "SDK_INT") => 35,
             _ => return None,
         })
     }
@@ -2065,6 +2110,21 @@ impl Vm {
                     None => None,
                 }
             }
+            opcodes::INVOKE_STATIC | opcodes::INVOKE_STATIC_RANGE => {
+                // JVMS §5.4.3.3 method resolution (fork milestone
+                // 16): when the named class declares no matching
+                // method, resolution continues in its superclasses.
+                // Kotlin's @JvmMultifileClass facades depend on
+                // exactly this — `kotlin.collections.CollectionsKt`
+                // declares nothing and *extends* the part class
+                // holding the real statics, so every stdlib facade
+                // call (listOf, emptyList, …) resolves one level
+                // up. Exact lookup first keeps the common case
+                // unchanged.
+                find_encoded(&self.dex, insn.b)
+                    .cloned()
+                    .or_else(|| self.resolve_virtual(&method.class, &method))
+            }
             _ => find_encoded(&self.dex, insn.b).cloned(),
         };
         if let Some(em) = resolved {
@@ -2077,6 +2137,17 @@ impl Vm {
         }
 
         // Unknown native/framework: stub success.
+        if std::env::var_os("NEKO_TRACE_STUB").is_some() {
+            let ret = &method.proto.return_type;
+            if ret.starts_with('L') || ret.starts_with('[') {
+                eprintln!(
+                    "[stub-trace] {}.{} -> {} (object return stubbed to 0)",
+                    crate::android::hle::dotted_name(&method.class),
+                    method.name,
+                    ret
+                );
+            }
+        }
         self.result = Value::Int(0);
         self.stack[frame_idx].pc += insn.size;
         Ok(())
@@ -2943,6 +3014,40 @@ impl Vm {
         Some(self.result)
     }
 
+    /// Call a framework callback the host drives (fork milestone
+    /// 16: the options-menu lifecycle — `onCreateOptionsMenu`,
+    /// `onPrepareOptionsMenu`, `onOptionsItemSelected`) and report
+    /// exactly what happened, unlike `call_dex_method_result`,
+    /// which folds "not overridden" and "faulted" into the same
+    /// `None`. A fault is *contained* the same way (the halt state
+    /// is cleared so the session survives — an app whose menu
+    /// callback throws should not brick the whole runtime), but
+    /// the reason travels back in `CallbackOutcome::Faulted` so
+    /// the caller can log it. `args` includes the receiver first.
+    pub fn call_callback(
+        &mut self,
+        recv: Value,
+        name: &str,
+        params: &[&str],
+        ret: &str,
+        args: &[Value],
+    ) -> CallbackOutcome {
+        let Some((method_idx, code)) = self.dex_body_for(recv, name, params, ret) else {
+            return CallbackOutcome::NotOverridden;
+        };
+        if let Err(e) = self.push_frame(method_idx, code, args, 0) {
+            return CallbackOutcome::Faulted(format!("{e}"));
+        }
+        self.halted = false;
+        self.halt_reason = None;
+        let _ = self.run_batch(100_000);
+        if let Some(reason) = self.halt_reason.take() {
+            self.halted = true;
+            return CallbackOutcome::Faulted(reason);
+        }
+        CallbackOutcome::Returned(self.result)
+    }
+
     /// Snapshot the rows of a `ListView` adapter implemented in DEX
     /// code (fork milestone 13): invoke the adapter's real
     /// `getCount()` and `getItem(int)` through the VM, plus its
@@ -3271,6 +3376,13 @@ fn builtin_parent(class: &str) -> Option<&'static str> {
         "Ljava/util/NoSuchElementException;" => "Ljava/lang/RuntimeException;",
         "Ljava/util/InputMismatchException;" => "Ljava/util/NoSuchElementException;",
         "Ljava/util/IllegalFormatException;" => "Ljava/lang/IllegalArgumentException;",
+        "Ljava/nio/charset/UnsupportedCharsetException;" => {
+            "Ljava/lang/IllegalArgumentException;"
+        }
+        "Ljava/nio/charset/IllegalCharsetNameException;" => {
+            "Ljava/lang/IllegalArgumentException;"
+        }
+        "Ljava/lang/ClassNotFoundException;" => "Ljava/lang/Exception;",
         "Ljava/io/IOException;" => "Ljava/lang/Exception;",
         // Core library chain (milestone 11): wrappers, collections.
         "Ljava/lang/Number;" => "Ljava/lang/Object;",
@@ -3299,6 +3411,7 @@ fn builtin_parent(class: &str) -> Option<&'static str> {
         "Ljava/util/HashSet;" => "Ljava/util/AbstractSet;",
         "Ljava/util/AbstractMap;" => "Ljava/lang/Object;",
         "Ljava/util/HashMap;" => "Ljava/util/AbstractMap;",
+        "Ljava/util/LinkedHashMap;" => "Ljava/util/HashMap;",
         "Ljava/util/HashMap$KeySet;" => "Ljava/util/AbstractSet;",
         "Ljava/util/HashMap$Values;" => "Ljava/util/AbstractCollection;",
         "Ljava/util/HashMap$EntrySet;" => "Ljava/util/AbstractSet;",
@@ -3308,6 +3421,15 @@ fn builtin_parent(class: &str) -> Option<&'static str> {
         "Ljava/util/HashMap$ValueIterator;" => "Ljava/lang/Object;",
         "Ljava/util/HashMap$EntryIterator;" => "Ljava/lang/Object;",
         "Ljava/util/Formatter;" => "Ljava/lang/Object;",
+        "Ljava/util/Calendar;" => "Ljava/lang/Object;",
+        "Ljava/util/GregorianCalendar;" => "Ljava/util/Calendar;",
+        "Ljava/io/File;" => "Ljava/lang/Object;",
+        "Ljava/text/Format;" => "Ljava/lang/Object;",
+        "Ljava/text/DateFormat;" => "Ljava/text/Format;",
+        "Ljava/text/SimpleDateFormat;" => "Ljava/text/DateFormat;",
+        "Ljava/util/Date;" => "Ljava/lang/Object;",
+        "Ljava/sql/Date;" => "Ljava/util/Date;",
+        "Ljava/util/TimeZone;" => "Ljava/lang/Object;",
         "Ljava/lang/String;" => "Ljava/lang/Object;",
         "Ljava/lang/StringBuilder;" => "Ljava/lang/Object;",
         "Ljava/lang/StringBuffer;" => "Ljava/lang/Object;",

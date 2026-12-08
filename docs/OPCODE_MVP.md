@@ -707,3 +707,89 @@ reads `4\n26` (4 words, 26 chars).
 - [ ] **Not yet**: menus (`onCreateOptionsMenu` undriven),
   implicit intents / SAF, SQLite, canvas/WebView, Kotlin
   stdlib — the ranked third-party blockers in MILESTONE.md.
+
+## Milestone 16 — options menus, first Kotlin app (Coffee), Diary
+
+One opcode-adjacent fix (invoke-static resolution) and a large
+generic HLE expansion, driven by two new third-party APKs (see
+`testdata/README.md`): **Coffee 2.27** (Kotlin + AppCompat) and
+**Diary 1.105** (Java), plus Editor's newly-driven menu.
+
+- [x] **invoke-static falls back to the superclass chain**
+  (JVMS §5.4.3.3): Kotlin `@JvmMultifileClass` facades declare
+  no methods and *extend* the part class holding the statics;
+  exact-only lookup made `CollectionsKt.listOf` return null.
+- [x] **Options menus**: a real HLE `Menu`/`SubMenu`/`MenuItem`
+  model (order-sorted, group checkable behaviour incl.
+  exclusive groups, host-unique item uids because item IDs are
+  not unique — Editor adds 30 typeface items under one ID);
+  menu XML inflation from arsc/binxml (groups, submenus,
+  checkableBehavior, `actionViewClass` materialisation) and
+  programmatic `Menu.add`; `MenuInflater` as a host object;
+  the runtime drives `onCreateOptionsMenu` →
+  `onPrepareOptionsMenu` after onResume, `invalidateOptionsMenu`
+  re-drives it, and `select_menu_item(id)` dispatches a
+  per-item listener or `onOptionsItemSelected` into DEX.
+  Wasm exports `hle_menu` / `hle_select_menu_item` + a demo
+  menu panel.
+- [x] **Application class**: the manifest's
+  `<application android:name>` is parsed (binary + text
+  manifests), instantiated before the launcher activity,
+  registered for `getApplication()`/`getApplicationContext()`,
+  and its `onCreate` dispatched — apps cast the Application to
+  their own subclass.
+- [x] **Fresh-launch Bundle contract**: `onCreate` receives a
+  **null** saved-state Bundle (ART semantics; Diary gates its
+  whole date initialisation on `savedInstanceState == null`).
+- [x] **Kotlin/AndroidX survival kit** (all found by Coffee's
+  launch path): honest `Class.forName`/`loadClass` (a class
+  exists iff it is in the DEX or a framework prefix, else a
+  catchable `ClassNotFoundException`); `java.lang.Enum`
+  name/ordinal/compareTo captured from `<init>` (every
+  `Lifecycle.State.isAtLeast` depended on it); `Looper`/`Thread`
+  main-thread identity; `LinkedHashMap` and
+  `CopyOnWriteArrayList`/`CopyOnWriteArraySet` as first-class
+  collection variants; `WeakReference`/`SoftReference` (never
+  clear — nothing is GC'd); `Handler` bound to a looper with
+  post-and-drop semantics; `Object.getClass()` and
+  `Object.clone()` (arrays + shallow instance copies) as
+  universal final hooks; `Arrays.copyOf`/`copyOfRange`;
+  `Class.getCanonicalName`/`getPackage`/`isAnonymousClass`;
+  `java.util.Random`/`ThreadLocalRandom` (SplitMix64);
+  `Throwable.getStackTrace()` → empty array.
+- [x] **Framework handles AndroidX probes at startup**:
+  `Window` (callback = the activity, lazy decor view),
+  `TypedArray` answering "no value", `PackageManager` info
+  objects, framework `FragmentManager`/`FragmentTransaction`,
+  `Activity.getWindow`/`getLayoutInflater`/`getPackageManager`/
+  `getFragmentManager`, `Build.VERSION.SDK_INT` = 35 (was 0 —
+  every version gate in AndroidX/Kotlin took legacy branches),
+  `Locale`/`LocaleList` + `Configuration.locale(s)`.
+- [x] **java.util.Calendar / Date / java.text.DateFormat**:
+  a real instant model in UTC (`src/android/hle_calendar.rs`:
+  Hinnant civil-date math, a `SimpleDateFormat` pattern subset);
+  Calendar field get/set/add with month/year carry, Date
+  ctors/accessors, style factories resolving to patterns.
+- [x] **java.io.File + Uri.fromFile**: a path model with
+  fresh-install existence semantics (only `mkdirs`/
+  `createNewFile` paths exist; listings empty) — byte streams
+  over file contents remain the wall behind it.
+- [x] **WebView configuration surface**: `WebSettings` handle
+  (Diary's `MarkdownView` subclass included — dispatch keys on
+  the `getSettings` signature), navigation calls accepted and
+  dropped; there is still no web engine.
+- [x] **java.nio.charset.Charset**: `availableCharsets()` (19
+  canonical charsets as a real sorted map), `forName` with a
+  catchable `UnsupportedCharsetException`, `defaultCharset`.
+  `AlertDialog.Builder` keeps its constructor Context
+  (`getContext()`), `Builder.setView` is stored and
+  `AlertDialog.findViewById` searches it; the layout tag →
+  widget class table gained the android.widget family
+  (SeekBar, Switch, Spinner, ViewSwitcher, WebView, …).
+- [ ] **Walls hit, honestly**: AppCompat **theme resolution**
+  (Coffee stops at `createSubDecor`'s Theme.AppCompat check —
+  needs style-bag parsing + parent chains, then AppCompat's
+  own XmlPullParser sub-decor inflation); **flexmark**
+  ServiceLoader discovery (Diary's MarkdownView:
+  `linkTypes must not be null`); file **byte streams**;
+  WebView's engine. Ranked list in MILESTONE.md.
