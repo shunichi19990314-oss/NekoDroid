@@ -79,6 +79,16 @@ pub fn decode(insns: &[u16], pc: usize) -> Option<Insn> {
             insn.wide = (*insns.get(pc + 1)? as i16) as i64;
             insn.size = 2;
         }
+        opcodes::CONST_WIDE_HIGH16 => {
+            // 21h: AA|op BBBB — the signed 16-bit literal forms the
+            // TOP 16 bits of the 64-bit value (low 48 bits are zero).
+            // d8 emits this for long/double constants of that shape
+            // (e.g. Long.MIN_VALUE, 1.0). Added in milestone 14; the
+            // opcode previously fell through to the unknown arm.
+            insn.a = ((raw0 >> 8) & 0xff) as u32;
+            insn.wide = ((*insns.get(pc + 1)? as i16) as i64) << 48;
+            insn.size = 2;
+        }
         opcodes::CONST_WIDE_32 => {
             // 31i: AA|op BBBBlo BBBBhi — signed 32-bit literal.
             insn.a = ((raw0 >> 8) & 0xff) as u32;
@@ -311,11 +321,19 @@ pub fn decode(insns: &[u16], pc: usize) -> Option<Insn> {
         | opcodes::MUL_DOUBLE
         | opcodes::DIV_DOUBLE
         | opcodes::REM_DOUBLE => {
-            // 23x: AA|op BBBB CCCC
+            // 23x: AA|op BB|CC — two code units; the second packs the
+            // first source register (low byte) and the second source
+            // register (high byte). vAA is the destination.
+            // (This decoder previously read three units with BB and
+            // CC in separate units — a form no real DEX uses; the
+            // hand-built fixtures matched it, so only real d8 output
+            // exposed the bug, in milestone 14. Same class of bug as
+            // the aget/aput fix in milestone 11.)
+            let packed = *insns.get(pc + 1)?;
             insn.a = ((raw0 >> 8) & 0xff) as u32;
-            insn.b = *insns.get(pc + 1)? as u32;
-            insn.c = *insns.get(pc + 2)? as u32;
-            insn.size = 3;
+            insn.b = (packed & 0xff) as u32;
+            insn.c = ((packed >> 8) & 0xff) as u32;
+            insn.size = 2;
         }
         opcodes::ADD_INT_2ADDR
         | opcodes::SUB_INT_2ADDR
@@ -382,11 +400,18 @@ pub fn decode(insns: &[u16], pc: usize) -> Option<Insn> {
         | opcodes::AND_INT_LIT16
         | opcodes::OR_INT_LIT16
         | opcodes::XOR_INT_LIT16 => {
-            // 22s: AA|op BBBB CCCC — vAA dest, vBBBB source, #CCCC literal
-            insn.a = ((raw0 >> 8) & 0xff) as u32;
-            insn.b = *insns.get(pc + 1)? as u32;
-            insn.c = *insns.get(pc + 2)? as u16 as i16 as i32 as u32;
-            insn.size = 3;
+            // 22s: B|A|op CCCC — two code units; vA (dest) and vB
+            // (source) are the nibbles of the first unit, #CCCC is
+            // the signed 16-bit literal in the second unit.
+            // (This decoder previously read A as a full byte, the
+            // source register from the second unit and the literal
+            // from a third — a form no real DEX uses; the one
+            // hand-built fixture matched it. Fixed in milestone 14,
+            // same audit as the 23x binop fix.)
+            insn.a = ((raw0 >> 8) & 0xf) as u32;
+            insn.b = ((raw0 >> 12) & 0xf) as u32;
+            insn.c = *insns.get(pc + 1)? as u16 as i16 as i32 as u32;
+            insn.size = 2;
         }
         opcodes::ADD_INT_LIT8
         | opcodes::RSUB_INT_LIT8

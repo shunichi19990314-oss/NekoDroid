@@ -273,6 +273,18 @@ pub enum HleObject {
     /// A `java.util.HashSet` (fork milestone 11): a value vector
     /// with set semantics enforced by `values_equal`.
     HashSet(Vec<Value>),
+    /// A `java.util.LinkedList` (fork milestone 14): a value vector
+    /// used with deque discipline — the head is index 0, so
+    /// `addFirst`/`pollLast` and friends are vector operations.
+    /// Elements are VM `Value`s, like `ArrayList`.
+    LinkedList(Vec<Value>),
+    /// A `java.util.TreeMap` (fork milestone 14): key/value pairs
+    /// kept sorted by the keys' natural ordering (`natural_cmp`) at
+    /// insertion time, so `keySet`/`entrySet` iteration comes out
+    /// sorted with no extra work. A `TreeMap(Comparator)` constructor
+    /// is accepted but the comparator is not consulted — natural
+    /// ordering is used (documented in MILESTONE.md).
+    TreeMap(Vec<(Value, Value)>),
     /// The live `keySet()` view of the map object behind the value
     /// (fork milestone 11): size/contains/iteration delegate to the
     /// map, exactly like Android's view.
@@ -500,6 +512,8 @@ impl BoxedValue {
 pub enum IterSource {
     /// Over an ArrayList's elements.
     ListOf(Value),
+    /// Over a LinkedList's elements (fork milestone 14).
+    LinkedListOf(Value),
     /// Over a HashSet's elements.
     SetOf(Value),
     /// Over a map's keys (the map object itself).
@@ -515,6 +529,7 @@ impl IterSource {
     pub fn backing(&self) -> Value {
         match *self {
             IterSource::ListOf(v)
+            | IterSource::LinkedListOf(v)
             | IterSource::SetOf(v)
             | IterSource::MapKeysOf(v)
             | IterSource::MapValuesOf(v)
@@ -526,6 +541,7 @@ impl IterSource {
     pub fn class_desc(&self) -> &'static str {
         match self {
             IterSource::ListOf(_) => "Ljava/util/ArrayList$Itr;",
+            IterSource::LinkedListOf(_) => "Ljava/util/LinkedList$ListItr;",
             IterSource::SetOf(_) | IterSource::MapKeysOf(_) => {
                 "Ljava/util/HashMap$KeyIterator;"
             }
@@ -719,6 +735,8 @@ impl HleHost {
             HleObject::ArrayList(_) => Some("Ljava/util/ArrayList;".to_string()),
             HleObject::HashMap(_) => Some("Ljava/util/HashMap;".to_string()),
             HleObject::HashSet(_) => Some("Ljava/util/HashSet;".to_string()),
+            HleObject::LinkedList(_) => Some("Ljava/util/LinkedList;".to_string()),
+            HleObject::TreeMap(_) => Some("Ljava/util/TreeMap;".to_string()),
             HleObject::MapKeys(_) => Some("Ljava/util/HashMap$KeySet;".to_string()),
             HleObject::MapValues(_) => Some("Ljava/util/HashMap$Values;".to_string()),
             HleObject::MapEntries(_) => Some("Ljava/util/HashMap$EntrySet;".to_string()),
@@ -1164,7 +1182,9 @@ impl HleHost {
     /// walk suffices).
     fn collection_elements_snapshot(&self, v: Value) -> Option<Vec<Value>> {
         match &self.objects[self.obj_slot(v)?] {
-            HleObject::ArrayList(elems) | HleObject::HashSet(elems) => Some(elems.clone()),
+            HleObject::ArrayList(elems)
+            | HleObject::HashSet(elems)
+            | HleObject::LinkedList(elems) => Some(elems.clone()),
             HleObject::MapKeys(map) => self.map_keys(*map),
             HleObject::MapValues(map) => self.map_values(*map),
             _ => None,
@@ -1509,9 +1529,9 @@ impl HleHost {
     /// `ArrayList(Collection)` copies and `String.join` walks.
     pub fn collection_elements(&mut self, v: Value) -> Option<Vec<Value>> {
         match &self.objects[self.obj_slot(v)?] {
-            HleObject::ArrayList(elems) | HleObject::HashSet(elems) => {
-                Some(elems.clone())
-            }
+            HleObject::ArrayList(elems)
+            | HleObject::HashSet(elems)
+            | HleObject::LinkedList(elems) => Some(elems.clone()),
             HleObject::MapKeys(map) => self.map_keys(*map),
             HleObject::MapValues(map) => self.map_values(*map),
             HleObject::MapEntries(map) => {
@@ -1527,30 +1547,36 @@ impl HleHost {
         }
     }
 
-    /// The key list of a map object, cloned (insertion order).
+    /// The key list of a map object, cloned (insertion order for
+    /// `HashMap`, sorted order for `TreeMap` — its storage is kept
+    /// sorted, milestone 14).
     pub fn map_keys(&self, v: Value) -> Option<Vec<Value>> {
         match &self.objects[self.obj_slot(v)?] {
-            HleObject::HashMap(pairs) => {
+            HleObject::HashMap(pairs) | HleObject::TreeMap(pairs) => {
                 Some(pairs.iter().map(|(k, _)| *k).collect())
             }
             _ => None,
         }
     }
 
-    /// The value list of a map object, cloned (insertion order).
+    /// The value list of a map object, cloned (insertion order for
+    /// `HashMap`, key-sorted order for `TreeMap`).
     pub fn map_values(&self, v: Value) -> Option<Vec<Value>> {
         match &self.objects[self.obj_slot(v)?] {
-            HleObject::HashMap(pairs) => {
+            HleObject::HashMap(pairs) | HleObject::TreeMap(pairs) => {
                 Some(pairs.iter().map(|(_, val)| *val).collect())
             }
             _ => None,
         }
     }
 
-    /// The pair list of a map object, cloned (insertion order).
+    /// The pair list of a map object, cloned (insertion order for
+    /// `HashMap`, key-sorted order for `TreeMap`).
     pub fn map_pairs(&self, v: Value) -> Option<Vec<(Value, Value)>> {
         match &self.objects[self.obj_slot(v)?] {
-            HleObject::HashMap(pairs) => Some(pairs.clone()),
+            HleObject::HashMap(pairs) | HleObject::TreeMap(pairs) => {
+                Some(pairs.clone())
+            }
             _ => None,
         }
     }
@@ -1587,7 +1613,7 @@ impl HleHost {
             return false;
         };
         match &mut self.objects[slot] {
-            HleObject::ArrayList(e) => {
+            HleObject::ArrayList(e) | HleObject::LinkedList(e) => {
                 *e = elems;
                 true
             }
@@ -1852,7 +1878,8 @@ impl HleHost {
                     HleObject::Boxed(b) => b.java_string(),
                     HleObject::ArrayList(elems) => self.collection_to_string(elems),
                     HleObject::HashSet(elems) => self.collection_to_string(elems),
-                    HleObject::HashMap(pairs) => {
+                    HleObject::LinkedList(elems) => self.collection_to_string(elems),
+                    HleObject::HashMap(pairs) | HleObject::TreeMap(pairs) => {
                         let parts: Vec<String> = pairs
                             .iter()
                             .map(|(k, v)| {
@@ -4217,6 +4244,253 @@ impl HleHost {
                 }
                 Some(Value::Int(utf16_unit(&content, idx)))
             }
+            // The range-editing family (fork milestone 14). All
+            // offsets are UTF-16 unit indices, converted to byte
+            // indices with `utf16_byte_index`; bounds follow
+            // AbstractStringBuilder exactly (delete/replace clamp
+            // the end to the length, the rest throw).
+            "insert" => {
+                self.builder_slot(recv)?;
+                let offset = args.get(1)?.as_int();
+                let content = self.string_content(recv)?;
+                let len = utf16_len(&content);
+                if offset < 0 || offset > len {
+                    self.raise_string_oob(format!(
+                        "String index out of range: {offset}"
+                    ));
+                    return Some(recv);
+                }
+                let text = match method.proto.parameters.get(1).map(|s| s.as_str()) {
+                    Some("Ljava/lang/String;") => args
+                        .get(2)
+                        .and_then(|v| self.get_string(*v))
+                        .map(|s| s.to_string())
+                        .unwrap_or_else(|| "null".to_string()),
+                    Some("Ljava/lang/Object;") => {
+                        self.value_of_string(*args.get(2)?)
+                    }
+                    Some("Ljava/lang/CharSequence;")
+                    | Some("Ljava/lang/StringBuilder;")
+                    | Some("Ljava/lang/StringBuffer;") => {
+                        let a = *args.get(2)?;
+                        self.string_content(a)
+                            .unwrap_or_else(|| self.value_of_string(a))
+                    }
+                    Some("I") | Some("S") | Some("B") => {
+                        args.get(2)?.as_int().to_string()
+                    }
+                    Some("Z") => bool_text(args.get(2)?.as_int()),
+                    Some("C") => char_text(args.get(2)?.as_int()),
+                    Some("J") => wide_pair(args, 2).to_string(),
+                    Some("F") => {
+                        java_float_string(f32::from_bits(args.get(2)?.as_int() as u32))
+                    }
+                    Some("D") => {
+                        java_double_string(f64::from_bits(wide_pair(args, 2) as u64))
+                    }
+                    Some("[C") => self.char_array_string(*args.get(2)?),
+                    _ => return None,
+                };
+                let byte = utf16_byte_index(&content, offset)?;
+                let mut next = content.clone();
+                next.insert_str(byte, &text);
+                if self.builder_set(recv, next) {
+                    Some(recv)
+                } else {
+                    None
+                }
+            }
+            "delete" => {
+                self.builder_slot(recv)?;
+                let start = args.get(1)?.as_int();
+                let end = args.get(2)?.as_int();
+                let content = self.string_content(recv)?;
+                let len = utf16_len(&content);
+                if start < 0 || start > len || start > end {
+                    self.raise_string_oob(format!(
+                        "start {start}, end {end}, length {len}"
+                    ));
+                    return Some(recv);
+                }
+                let end = end.min(len);
+                if start < end {
+                    let sb = utf16_byte_index(&content, start)?;
+                    let eb = utf16_byte_index(&content, end)?;
+                    let mut next = content.clone();
+                    next.replace_range(sb..eb, "");
+                    if !self.builder_set(recv, next) {
+                        return None;
+                    }
+                }
+                Some(recv)
+            }
+            "deleteCharAt" => {
+                self.builder_slot(recv)?;
+                let idx = args.get(1)?.as_int();
+                let content = self.string_content(recv)?;
+                if idx < 0 || idx >= utf16_len(&content) {
+                    self.raise_string_oob(format!(
+                        "String index out of range: {idx}"
+                    ));
+                    return Some(recv);
+                }
+                let sb = utf16_byte_index(&content, idx)?;
+                let ch_len = content[sb..].chars().next()?.len_utf8();
+                let mut next = content.clone();
+                next.replace_range(sb..sb + ch_len, "");
+                if self.builder_set(recv, next) {
+                    Some(recv)
+                } else {
+                    None
+                }
+            }
+            "setCharAt" => {
+                self.builder_slot(recv)?;
+                let idx = args.get(1)?.as_int();
+                let content = self.string_content(recv)?;
+                if idx < 0 || idx >= utf16_len(&content) {
+                    self.raise_string_oob(format!(
+                        "String index out of range: {idx}"
+                    ));
+                    return Some(recv);
+                }
+                let sb = utf16_byte_index(&content, idx)?;
+                let ch_len = content[sb..].chars().next()?.len_utf8();
+                let mut next = content.clone();
+                next.replace_range(sb..sb + ch_len, &char_text(args.get(2)?.as_int()));
+                if self.builder_set(recv, next) {
+                    Some(recv)
+                } else {
+                    None
+                }
+            }
+            "replace" => {
+                self.builder_slot(recv)?;
+                let start = args.get(1)?.as_int();
+                let end = args.get(2)?.as_int();
+                let content = self.string_content(recv)?;
+                let len = utf16_len(&content);
+                if start < 0 || start > len || start > end {
+                    self.raise_string_oob(format!(
+                        "start {start}, end {end}, length {len}"
+                    ));
+                    return Some(recv);
+                }
+                let Some(text) = args
+                    .get(3)
+                    .and_then(|v| self.get_string(*v))
+                    .map(|s| s.to_string())
+                else {
+                    self.raise_exception(
+                        "Ljava/lang/NullPointerException;",
+                        "replace string is null".to_string(),
+                    );
+                    return Some(recv);
+                };
+                let end = end.min(len);
+                let sb = utf16_byte_index(&content, start)?;
+                let eb = utf16_byte_index(&content, end)?;
+                let mut next = content.clone();
+                next.replace_range(sb..eb, &text);
+                if self.builder_set(recv, next) {
+                    Some(recv)
+                } else {
+                    None
+                }
+            }
+            "reverse" => {
+                self.builder_slot(recv)?;
+                let content = self.string_content(recv)?;
+                // Reversing by scalar value keeps surrogate pairs
+                // together, which is what the JDK's pair-aware
+                // reverse produces for well-formed text.
+                let next: String = content.chars().rev().collect();
+                if self.builder_set(recv, next) {
+                    Some(recv)
+                } else {
+                    None
+                }
+            }
+            "substring" => {
+                self.builder_slot(recv)?;
+                let content = self.string_content(recv)?;
+                let begin = args.get(1)?.as_int();
+                let end = if method.proto.parameters.len() > 1 {
+                    args.get(2)?.as_int()
+                } else {
+                    utf16_len(&content)
+                };
+                let len = utf16_len(&content);
+                if begin < 0 || end > len || begin > end {
+                    self.raise_string_oob(format!(
+                        "begin {begin}, end {end}, length {len}"
+                    ));
+                    return Some(Value::Int(0));
+                }
+                Some(self.alloc_string(utf16_substring(&content, begin, end)))
+            }
+            "indexOf" | "lastIndexOf" => {
+                self.builder_slot(recv)?;
+                let content = self.string_content(recv)?;
+                let Some(needle) = args
+                    .get(1)
+                    .and_then(|v| self.get_string(*v))
+                    .map(|s| s.to_string())
+                else {
+                    self.raise_exception(
+                        "Ljava/lang/NullPointerException;",
+                        "indexOf string is null".to_string(),
+                    );
+                    return Some(Value::Int(0));
+                };
+                let found = if name == "indexOf" {
+                    content.find(&needle)
+                } else {
+                    content.rfind(&needle)
+                };
+                let idx = match found {
+                    Some(byte) => utf16_len(&content[..byte]),
+                    None => -1,
+                };
+                Some(Value::Int(idx))
+            }
+            "setLength" => {
+                self.builder_slot(recv)?;
+                let new_len = args.get(1)?.as_int();
+                let content = self.string_content(recv)?;
+                let len = utf16_len(&content);
+                if new_len < 0 {
+                    self.raise_string_oob(format!("Negative length: {new_len}"));
+                    return Some(recv);
+                }
+                let mut next = content.clone();
+                if new_len < len {
+                    let eb = utf16_byte_index(&content, new_len)?;
+                    next.truncate(eb);
+                } else if new_len > len {
+                    for _ in 0..(new_len - len) {
+                        next.push('\0');
+                    }
+                }
+                if self.builder_set(recv, next) {
+                    Some(recv)
+                } else {
+                    None
+                }
+            }
+            // The buffer's capacity is not modelled (the Rust
+            // String grows as needed); `capacity()` answering the
+            // current length satisfies the Java contract that
+            // capacity >= length.
+            "capacity" => {
+                self.builder_slot(recv)?;
+                let content = self.string_content(recv)?;
+                Some(Value::Int(utf16_len(&content)))
+            }
+            "ensureCapacity" | "trimToSize" => {
+                self.builder_slot(recv)?;
+                Some(Value::Int(0))
+            }
             _ => None,
         }
     }
@@ -4400,6 +4674,8 @@ impl HleHost {
             HleObject::ArrayList(_)
                 | HleObject::HashMap(_)
                 | HleObject::HashSet(_)
+                | HleObject::LinkedList(_)
+                | HleObject::TreeMap(_)
                 | HleObject::MapKeys(_)
                 | HleObject::MapValues(_)
                 | HleObject::MapEntries(_)
@@ -4432,6 +4708,18 @@ impl HleHost {
                         },
                         None => false,
                     },
+                    HleObject::LinkedList(e) => match self.obj_slot(other) {
+                        Some(os) => match &self.objects[os] {
+                            HleObject::LinkedList(o) => {
+                                e.len() == o.len()
+                                    && e.iter()
+                                        .zip(o.iter())
+                                        .all(|(a, b)| self.values_equal(*a, *b))
+                            }
+                            _ => false,
+                        },
+                        None => false,
+                    },
                     HleObject::HashSet(e) => match self.obj_slot(other) {
                         Some(os) => match &self.objects[os] {
                             HleObject::HashSet(o) => {
@@ -4444,7 +4732,7 @@ impl HleHost {
                         },
                         None => false,
                     },
-                    HleObject::HashMap(pairs) => match self.map_pairs(other) {
+                    HleObject::HashMap(pairs) | HleObject::TreeMap(pairs) => match self.map_pairs(other) {
                         Some(o) => {
                             pairs.len() == o.len()
                                 && pairs.iter().all(|(k, v)| {
@@ -4485,15 +4773,19 @@ impl HleHost {
             }
             "hashCode" => {
                 let h = match &self.objects[slot] {
-                    HleObject::ArrayList(e) => e.iter().fold(1i32, |acc, v| {
-                        acc.wrapping_mul(31).wrapping_add(self.value_hash(*v))
-                    }),
+                    HleObject::ArrayList(e) | HleObject::LinkedList(e) => {
+                        e.iter().fold(1i32, |acc, v| {
+                            acc.wrapping_mul(31).wrapping_add(self.value_hash(*v))
+                        })
+                    }
                     HleObject::HashSet(e) => e
                         .iter()
                         .fold(0i32, |acc, v| acc.wrapping_add(self.value_hash(*v))),
-                    HleObject::HashMap(pairs) => pairs.iter().fold(0i32, |acc, (k, v)| {
-                        acc.wrapping_add(self.value_hash(*k) ^ self.value_hash(*v))
-                    }),
+                    HleObject::HashMap(pairs) | HleObject::TreeMap(pairs) => pairs
+                        .iter()
+                        .fold(0i32, |acc, (k, v)| {
+                            acc.wrapping_add(self.value_hash(*k) ^ self.value_hash(*v))
+                        }),
                     HleObject::MapEntry { map, key } => {
                         let val = self.map_get(*map, *key).unwrap_or(Value::Obj(0));
                         self.value_hash(*key) ^ self.value_hash(val)
@@ -4513,6 +4805,8 @@ impl HleHost {
             HleObject::ArrayList(_) => self.invoke_array_list(recv, method, args),
             HleObject::HashSet(_) => self.invoke_hash_set(recv, method, args),
             HleObject::HashMap(_) => self.invoke_hash_map(recv, method, args),
+            HleObject::LinkedList(_) => self.invoke_linked_list(recv, method, args),
+            HleObject::TreeMap(_) => self.invoke_tree_map(recv, method, args),
             HleObject::MapKeys(_) | HleObject::MapValues(_) | HleObject::MapEntries(_) => {
                 self.invoke_map_view(recv, method, args)
             }
@@ -4585,6 +4879,42 @@ impl HleHost {
                     None
                 }
             }
+            "Ljava/util/LinkedList;" => {
+                let elems = match p0 {
+                    None => Vec::new(),
+                    Some("Ljava/util/Collection;") => {
+                        self.collection_elements(*args.get(1)?)?
+                    }
+                    _ => return None,
+                };
+                if self.convert_exact_instance(recv, class, HleObject::LinkedList(elems)) {
+                    Some(Value::Int(0))
+                } else {
+                    None
+                }
+            }
+            "Ljava/util/TreeMap;" => {
+                let src: Vec<(Value, Value)> = match p0 {
+                    None => Vec::new(),
+                    // TreeMap(Comparator): the comparator object is
+                    // accepted but not consulted — entries are kept
+                    // in natural key order (documented limit).
+                    Some("Ljava/util/Comparator;") => Vec::new(),
+                    Some("Ljava/util/Map;") | Some("Ljava/util/SortedMap;") => {
+                        self.map_pairs(*args.get(1)?)?
+                    }
+                    _ => return None,
+                };
+                let mut pairs: Vec<(Value, Value)> = Vec::with_capacity(src.len());
+                for (k, v) in src {
+                    tree_map_insert(&mut pairs, |a, b| self.natural_cmp(a, b), k, v);
+                }
+                if self.convert_exact_instance(recv, class, HleObject::TreeMap(pairs)) {
+                    Some(Value::Int(0))
+                } else {
+                    None
+                }
+            }
             _ => None,
         }
     }
@@ -4596,6 +4926,17 @@ impl HleHost {
             "Ljava/lang/IndexOutOfBoundsException;",
             format!("Index {idx} out of bounds for length {len}"),
         );
+    }
+
+    /// The empty-collection failure of the `Deque`/`SortedMap`
+    /// throwing accessors (fork milestone 14). Returns the dummy
+    /// null the caller answers while the throw is pending.
+    fn raise_no_such_element(&mut self) -> Value {
+        self.raise_exception(
+            "Ljava/util/NoSuchElementException;",
+            String::new(),
+        );
+        Value::Obj(0)
     }
 
     fn invoke_array_list(
@@ -4963,6 +5304,393 @@ impl HleHost {
         result
     }
 
+    /// `java.util.LinkedList` (fork milestone 14): the `List`
+    /// surface of `invoke_array_list` plus the `Deque` head/tail
+    /// operations, over the same value-vector storage (head = index
+    /// 0). The empty-deque split follows the JDK exactly: the
+    /// `peek*`/`poll*` forms answer null, the `get*`/`remove*`/
+    /// `element`/`pop` forms throw `NoSuchElementException`.
+    fn invoke_linked_list(
+        &mut self,
+        recv: Value,
+        method: &MethodId,
+        args: &[Value],
+    ) -> Option<Value> {
+        let name = method.name.as_str();
+        let slot = self.obj_slot(recv)?;
+        let mut elems = match &self.objects[slot] {
+            HleObject::LinkedList(e) => e.clone(),
+            _ => return None,
+        };
+        // The empty-deque throwing forms raise through
+        // `raise_no_such_element` below and answer a dummy null;
+        // the VM drains the pending throw before the caller
+        // advances (the same pattern as `raise_index_oob`).
+        let result = match name {
+            "add" => {
+                if method.proto.parameters.len() == 1 {
+                    elems.push(*args.get(1)?);
+                    Some(Value::Int(1))
+                } else {
+                    let idx = args.get(1)?.as_int();
+                    let v = *args.get(2)?;
+                    if idx < 0 || idx as usize > elems.len() {
+                        let len = elems.len();
+                        self.raise_index_oob(idx, len);
+                        return Some(Value::Int(0));
+                    }
+                    elems.insert(idx as usize, v);
+                    Some(Value::Int(0))
+                }
+            }
+            "addAll" => {
+                let src = self.collection_elements(*args.get(1)?)?;
+                if src.is_empty() {
+                    Some(Value::Int(0))
+                } else {
+                    elems.extend(src);
+                    Some(Value::Int(1))
+                }
+            }
+            "addFirst" | "push" => {
+                elems.insert(0, *args.get(1)?);
+                Some(Value::Int(0))
+            }
+            "addLast" => {
+                elems.push(*args.get(1)?);
+                Some(Value::Int(0))
+            }
+            "offer" | "offerLast" => {
+                elems.push(*args.get(1)?);
+                Some(Value::Int(1))
+            }
+            "offerFirst" => {
+                elems.insert(0, *args.get(1)?);
+                Some(Value::Int(1))
+            }
+            "getFirst" | "element" => match elems.first() {
+                Some(v) => Some(*v),
+                None => Some(self.raise_no_such_element()),
+            },
+            "getLast" => match elems.last() {
+                Some(v) => Some(*v),
+                None => Some(self.raise_no_such_element()),
+            },
+            "peek" | "peekFirst" => Some(elems.first().copied().unwrap_or(Value::Obj(0))),
+            "peekLast" => Some(elems.last().copied().unwrap_or(Value::Obj(0))),
+            "poll" | "pollFirst" => {
+                if elems.is_empty() {
+                    Some(Value::Obj(0))
+                } else {
+                    Some(elems.remove(0))
+                }
+            }
+            "pollLast" => Some(elems.pop().unwrap_or(Value::Obj(0))),
+            "removeFirst" | "pop" => {
+                if elems.is_empty() {
+                    Some(self.raise_no_such_element())
+                } else {
+                    Some(elems.remove(0))
+                }
+            }
+            "removeLast" => match elems.pop() {
+                Some(v) => Some(v),
+                None => Some(self.raise_no_such_element()),
+            },
+            "remove" => {
+                let params = &method.proto.parameters;
+                if params.is_empty() {
+                    // Deque.remove(): the head, throwing when empty.
+                    if elems.is_empty() {
+                        Some(self.raise_no_such_element())
+                    } else {
+                        Some(elems.remove(0))
+                    }
+                } else if params.first().map(|s| s.as_str()) == Some("I") {
+                    let idx = args.get(1)?.as_int();
+                    if idx < 0 || idx as usize >= elems.len() {
+                        let len = elems.len();
+                        self.raise_index_oob(idx, len);
+                        return Some(Value::Obj(0));
+                    }
+                    Some(elems.remove(idx as usize))
+                } else {
+                    let target = *args.get(1)?;
+                    match elems.iter().position(|x| self.values_equal(*x, target)) {
+                        Some(i) => {
+                            elems.remove(i);
+                            Some(Value::Int(1))
+                        }
+                        None => Some(Value::Int(0)),
+                    }
+                }
+            }
+            "removeFirstOccurrence" => {
+                let target = *args.get(1)?;
+                match elems.iter().position(|x| self.values_equal(*x, target)) {
+                    Some(i) => {
+                        elems.remove(i);
+                        Some(Value::Int(1))
+                    }
+                    None => Some(Value::Int(0)),
+                }
+            }
+            "removeLastOccurrence" => {
+                let target = *args.get(1)?;
+                match elems.iter().rposition(|x| self.values_equal(*x, target)) {
+                    Some(i) => {
+                        elems.remove(i);
+                        Some(Value::Int(1))
+                    }
+                    None => Some(Value::Int(0)),
+                }
+            }
+            "get" => {
+                let idx = args.get(1)?.as_int();
+                match elems.get(idx as usize) {
+                    Some(v) => Some(*v),
+                    None => {
+                        let len = elems.len();
+                        self.raise_index_oob(idx, len);
+                        Some(Value::Obj(0))
+                    }
+                }
+            }
+            "set" => {
+                let idx = args.get(1)?.as_int();
+                let v = *args.get(2)?;
+                if idx < 0 || idx as usize >= elems.len() {
+                    let len = elems.len();
+                    self.raise_index_oob(idx, len);
+                    return Some(Value::Obj(0));
+                }
+                Some(std::mem::replace(&mut elems[idx as usize], v))
+            }
+            "clear" => {
+                elems.clear();
+                Some(Value::Int(0))
+            }
+            "size" => Some(Value::Int(elems.len() as i32)),
+            "isEmpty" => Some(Value::Int(if elems.is_empty() { 1 } else { 0 })),
+            "contains" => {
+                let target = *args.get(1)?;
+                let found = elems.iter().any(|x| self.values_equal(*x, target));
+                Some(Value::Int(if found { 1 } else { 0 }))
+            }
+            "indexOf" => {
+                let target = *args.get(1)?;
+                let pos = elems.iter().position(|x| self.values_equal(*x, target));
+                Some(Value::Int(pos.map(|i| i as i32).unwrap_or(-1)))
+            }
+            "lastIndexOf" => {
+                let target = *args.get(1)?;
+                let pos = elems.iter().rposition(|x| self.values_equal(*x, target));
+                Some(Value::Int(pos.map(|i| i as i32).unwrap_or(-1)))
+            }
+            "iterator" => Some(self.alloc_iterator(IterSource::LinkedListOf(recv))),
+            "listIterator" => {
+                let it = self.alloc_iterator(IterSource::LinkedListOf(recv));
+                if method.proto.parameters.len() == 1 {
+                    let idx = args.get(1)?.as_int();
+                    if idx < 0 || idx as usize > elems.len() {
+                        let len = elems.len();
+                        self.raise_index_oob(idx, len);
+                        return Some(Value::Obj(0));
+                    }
+                    if let Some(islot) = self.obj_slot(it) {
+                        if let HleObject::CollectionIter { cursor, .. } =
+                            &mut self.objects[islot]
+                        {
+                            *cursor = idx as usize;
+                        }
+                    }
+                }
+                Some(it)
+            }
+            "toArray" => {
+                if method.proto.parameters.is_empty() {
+                    Some(self.alloc_array_elems_typed(
+                        elems.clone(),
+                        Some("Ljava/lang/Object;".to_string()),
+                    ))
+                } else {
+                    let arr = *args.get(1)?;
+                    let alen = self.array_len(arr).unwrap_or(-1);
+                    if alen as usize >= elems.len() {
+                        for (i, v) in elems.iter().enumerate() {
+                            self.array_set(arr, i as i32, *v);
+                        }
+                        if (alen as usize) > elems.len() {
+                            self.array_set(arr, elems.len() as i32, Value::Obj(0));
+                        }
+                        Some(arr)
+                    } else {
+                        let comp = self.array_component(arr);
+                        Some(self.alloc_array_elems_typed(elems.clone(), comp))
+                    }
+                }
+            }
+            "clone" => {
+                self.objects.push(HleObject::LinkedList(elems.clone()));
+                Some(Value::Obj(self.objects.len() as u32))
+            }
+            _ => None,
+        };
+        if let HleObject::LinkedList(e) = &mut self.objects[slot] {
+            *e = elems;
+        }
+        result
+    }
+
+    /// `java.util.TreeMap` (fork milestone 14): the `SortedMap`
+    /// surface over pair storage kept sorted by the keys' natural
+    /// ordering. Lookups compare with `natural_cmp` (the comparator
+    /// contract), *not* `values_equal` — that is the real TreeMap
+    /// distinction from HashMap. The navigable extras (`lowerKey`,
+    /// `headMap`, `descendingMap`, the `poll*Entry` snapshots) are
+    /// not modelled and fall through to the stub.
+    fn invoke_tree_map(
+        &mut self,
+        recv: Value,
+        method: &MethodId,
+        args: &[Value],
+    ) -> Option<Value> {
+        let name = method.name.as_str();
+        let slot = self.obj_slot(recv)?;
+        let mut pairs = match &self.objects[slot] {
+            HleObject::TreeMap(p) => p.clone(),
+            _ => return None,
+        };
+        let result = match name {
+            "put" => {
+                let key = *args.get(1)?;
+                let val = *args.get(2)?;
+                match tree_map_insert(&mut pairs, |a, b| self.natural_cmp(a, b), key, val)
+                {
+                    Some(old) => Some(old),
+                    None => Some(Value::Obj(0)),
+                }
+            }
+            "putAll" => {
+                let src = self.map_pairs(*args.get(1)?)?;
+                for (k, v) in src {
+                    tree_map_insert(&mut pairs, |a, b| self.natural_cmp(a, b), k, v);
+                }
+                Some(Value::Int(0))
+            }
+            "get" => {
+                let key = *args.get(1)?;
+                match tree_map_find(&pairs, |a, b| self.natural_cmp(a, b), key) {
+                    Ok(i) => Some(pairs[i].1),
+                    Err(_) => Some(Value::Obj(0)),
+                }
+            }
+            "getOrDefault" => {
+                let key = *args.get(1)?;
+                match tree_map_find(&pairs, |a, b| self.natural_cmp(a, b), key) {
+                    Ok(i) => Some(pairs[i].1),
+                    Err(_) => Some(*args.get(2)?),
+                }
+            }
+            "putIfAbsent" => {
+                let key = *args.get(1)?;
+                let val = *args.get(2)?;
+                match tree_map_find(&pairs, |a, b| self.natural_cmp(a, b), key) {
+                    Ok(i) if pairs[i].1 != Value::Obj(0) => Some(pairs[i].1),
+                    _ => {
+                        tree_map_insert(
+                            &mut pairs,
+                            |a, b| self.natural_cmp(a, b),
+                            key,
+                            val,
+                        );
+                        Some(Value::Obj(0))
+                    }
+                }
+            }
+            "containsKey" => {
+                let key = *args.get(1)?;
+                let found =
+                    tree_map_find(&pairs, |a, b| self.natural_cmp(a, b), key).is_ok();
+                Some(Value::Int(if found { 1 } else { 0 }))
+            }
+            "containsValue" => {
+                let target = *args.get(1)?;
+                let found = pairs.iter().any(|(_, v)| self.values_equal(*v, target));
+                Some(Value::Int(if found { 1 } else { 0 }))
+            }
+            "remove" => {
+                let key = *args.get(1)?;
+                match tree_map_find(&pairs, |a, b| self.natural_cmp(a, b), key) {
+                    Ok(i) => Some(pairs.remove(i).1),
+                    Err(_) => Some(Value::Obj(0)),
+                }
+            }
+            "clear" => {
+                pairs.clear();
+                Some(Value::Int(0))
+            }
+            "size" => Some(Value::Int(pairs.len() as i32)),
+            "isEmpty" => Some(Value::Int(if pairs.is_empty() { 1 } else { 0 })),
+            "firstKey" => match pairs.first() {
+                Some((k, _)) => Some(*k),
+                None => {
+                    self.raise_exception(
+                        "Ljava/util/NoSuchElementException;",
+                        String::new(),
+                    );
+                    return Some(Value::Obj(0));
+                }
+            },
+            "lastKey" => match pairs.last() {
+                Some((k, _)) => Some(*k),
+                None => {
+                    self.raise_exception(
+                        "Ljava/util/NoSuchElementException;",
+                        String::new(),
+                    );
+                    return Some(Value::Obj(0));
+                }
+            },
+            "firstEntry" => match pairs.first() {
+                Some((k, _)) => {
+                    let key = *k;
+                    Some(self.alloc_map_entry(recv, key))
+                }
+                None => Some(Value::Obj(0)),
+            },
+            "lastEntry" => match pairs.last() {
+                Some((k, _)) => {
+                    let key = *k;
+                    Some(self.alloc_map_entry(recv, key))
+                }
+                None => Some(Value::Obj(0)),
+            },
+            "comparator" => Some(Value::Obj(0)),
+            "keySet" => {
+                self.objects.push(HleObject::MapKeys(recv));
+                Some(Value::Obj(self.objects.len() as u32))
+            }
+            "values" => {
+                self.objects.push(HleObject::MapValues(recv));
+                Some(Value::Obj(self.objects.len() as u32))
+            }
+            "entrySet" => {
+                self.objects.push(HleObject::MapEntries(recv));
+                Some(Value::Obj(self.objects.len() as u32))
+            }
+            "clone" => {
+                self.objects.push(HleObject::TreeMap(pairs.clone()));
+                Some(Value::Obj(self.objects.len() as u32))
+            }
+            _ => None,
+        };
+        if let HleObject::TreeMap(p) = &mut self.objects[slot] {
+            *p = pairs;
+        }
+        result
+    }
+
     /// The map views (`keySet` / `values` / `entrySet` results):
     /// read operations delegate to the backing map; `clear` and the
     /// key view's `remove` write through, as Android's views do.
@@ -5115,8 +5843,10 @@ impl HleHost {
             return 0;
         };
         match &self.objects[slot] {
-            HleObject::ArrayList(e) | HleObject::HashSet(e) => e.len(),
-            HleObject::HashMap(p) => p.len(),
+            HleObject::ArrayList(e) | HleObject::HashSet(e) | HleObject::LinkedList(e) => {
+                e.len()
+            }
+            HleObject::HashMap(p) | HleObject::TreeMap(p) => p.len(),
             _ => 0,
         }
     }
@@ -5126,11 +5856,11 @@ impl HleHost {
     fn iter_elem(&mut self, source: IterSource, idx: usize) -> Option<Value> {
         let backing = source.backing();
         match source {
-            IterSource::ListOf(_) | IterSource::SetOf(_) => {
+            IterSource::ListOf(_) | IterSource::LinkedListOf(_) | IterSource::SetOf(_) => {
                 match &self.objects[self.obj_slot(backing)?] {
-                    HleObject::ArrayList(e) | HleObject::HashSet(e) => {
-                        e.get(idx).copied()
-                    }
+                    HleObject::ArrayList(e)
+                    | HleObject::HashSet(e)
+                    | HleObject::LinkedList(e) => e.get(idx).copied(),
                     _ => None,
                 }
             }
@@ -5154,12 +5884,12 @@ impl HleHost {
             return;
         };
         match &mut self.objects[slot] {
-            HleObject::ArrayList(e) | HleObject::HashSet(e) => {
+            HleObject::ArrayList(e) | HleObject::HashSet(e) | HleObject::LinkedList(e) => {
                 if idx < e.len() {
                     e.remove(idx);
                 }
             }
-            HleObject::HashMap(p) => {
+            HleObject::HashMap(p) | HleObject::TreeMap(p) => {
                 if idx < p.len() {
                     p.remove(idx);
                 }
@@ -5685,6 +6415,224 @@ impl HleHost {
             ("round", Some("D")) => Some(Value::Wide(java_round(dbl1(args)))),
             ("sqrt", Some("D")) => {
                 Some(Value::Wide(dbl1(args).sqrt().to_bits() as i64))
+            }
+            // The transcendental family (fork milestone 14): Rust's
+            // f64 intrinsics are the platform libm, well inside the
+            // 1-ulp freedom the Java contracts allow.
+            ("cbrt", Some("D")) => {
+                Some(Value::Wide(dbl1(args).cbrt().to_bits() as i64))
+            }
+            ("exp", Some("D")) => {
+                Some(Value::Wide(dbl1(args).exp().to_bits() as i64))
+            }
+            ("expm1", Some("D")) => {
+                Some(Value::Wide(dbl1(args).exp_m1().to_bits() as i64))
+            }
+            ("log", Some("D")) => {
+                Some(Value::Wide(dbl1(args).ln().to_bits() as i64))
+            }
+            ("log10", Some("D")) => {
+                Some(Value::Wide(dbl1(args).log10().to_bits() as i64))
+            }
+            ("log1p", Some("D")) => {
+                Some(Value::Wide(dbl1(args).ln_1p().to_bits() as i64))
+            }
+            ("sin", Some("D")) => {
+                Some(Value::Wide(dbl1(args).sin().to_bits() as i64))
+            }
+            ("cos", Some("D")) => {
+                Some(Value::Wide(dbl1(args).cos().to_bits() as i64))
+            }
+            ("tan", Some("D")) => {
+                Some(Value::Wide(dbl1(args).tan().to_bits() as i64))
+            }
+            ("asin", Some("D")) => {
+                Some(Value::Wide(dbl1(args).asin().to_bits() as i64))
+            }
+            ("acos", Some("D")) => {
+                Some(Value::Wide(dbl1(args).acos().to_bits() as i64))
+            }
+            ("atan", Some("D")) => {
+                Some(Value::Wide(dbl1(args).atan().to_bits() as i64))
+            }
+            ("atan2", Some("D")) => {
+                // Java atan2(y, x): the first argument is y.
+                Some(Value::Wide(
+                    dbl1(args).atan2(dbl2(args)).to_bits() as i64,
+                ))
+            }
+            ("sinh", Some("D")) => {
+                Some(Value::Wide(dbl1(args).sinh().to_bits() as i64))
+            }
+            ("cosh", Some("D")) => {
+                Some(Value::Wide(dbl1(args).cosh().to_bits() as i64))
+            }
+            ("tanh", Some("D")) => {
+                Some(Value::Wide(dbl1(args).tanh().to_bits() as i64))
+            }
+            ("hypot", Some("D")) => {
+                Some(Value::Wide(
+                    dbl1(args).hypot(dbl2(args)).to_bits() as i64,
+                ))
+            }
+            ("signum", Some("D")) => {
+                let d = dbl1(args);
+                let r = if d == 0.0 || d.is_nan() {
+                    d
+                } else if d > 0.0 {
+                    1.0
+                } else {
+                    -1.0
+                };
+                Some(Value::Wide(r.to_bits() as i64))
+            }
+            ("signum", Some("F")) => {
+                let f = f32::from_bits(int1(args)? as u32);
+                let r = if f == 0.0 || f.is_nan() {
+                    f
+                } else if f > 0.0 {
+                    1.0
+                } else {
+                    -1.0
+                };
+                Some(Value::Int(r.to_bits() as i32))
+            }
+            ("toRadians", Some("D")) => {
+                Some(Value::Wide(dbl1(args).to_radians().to_bits() as i64))
+            }
+            ("toDegrees", Some("D")) => {
+                Some(Value::Wide(dbl1(args).to_degrees().to_bits() as i64))
+            }
+            ("copySign", Some("D")) => {
+                Some(Value::Wide(
+                    dbl1(args).copysign(dbl2(args)).to_bits() as i64,
+                ))
+            }
+            ("copySign", Some("F")) => {
+                let a = f32::from_bits(int1(args)? as u32);
+                let b = f32::from_bits(args.get(1)?.as_int() as u32);
+                Some(Value::Int(a.copysign(b).to_bits() as i32))
+            }
+            // Exact arithmetic and floor division (fork milestone
+            // 14): overflow and division by zero raise the same
+            // catchable ArithmeticException the VM raises for
+            // div/rem. MIN_VALUE / -1 wraps for floorDiv (the JDK
+            // contract) instead of trapping.
+            ("floorDiv", Some("I")) | ("floorMod", Some("I")) => {
+                let (a, b) = (int1(args)?, args.get(1)?.as_int());
+                if b == 0 {
+                    self.raise_exception(
+                        "Ljava/lang/ArithmeticException;",
+                        "/ by zero".to_string(),
+                    );
+                    return Some(Value::Int(0));
+                }
+                let r = if name == "floorDiv" {
+                    if a == i32::MIN && b == -1 {
+                        i32::MIN
+                    } else {
+                        a.div_euclid(b)
+                    }
+                } else {
+                    a.rem_euclid(b)
+                };
+                Some(Value::Int(r))
+            }
+            ("floorDiv", Some("J")) | ("floorMod", Some("J")) => {
+                let (a, b) = (wide_pair(args, 0), wide_pair(args, 2));
+                if b == 0 {
+                    self.raise_exception(
+                        "Ljava/lang/ArithmeticException;",
+                        "/ by zero".to_string(),
+                    );
+                    return Some(Value::Wide(0));
+                }
+                let r = if name == "floorDiv" {
+                    if a == i64::MIN && b == -1 {
+                        i64::MIN
+                    } else {
+                        a.div_euclid(b)
+                    }
+                } else {
+                    a.rem_euclid(b)
+                };
+                Some(Value::Wide(r))
+            }
+            ("addExact", Some("I"))
+            | ("subtractExact", Some("I"))
+            | ("multiplyExact", Some("I")) => {
+                let (a, b) = (int1(args)?, args.get(1)?.as_int());
+                let r = match name {
+                    "addExact" => a.checked_add(b),
+                    "subtractExact" => a.checked_sub(b),
+                    _ => a.checked_mul(b),
+                };
+                match r {
+                    Some(v) => Some(Value::Int(v)),
+                    None => {
+                        self.raise_exception(
+                            "Ljava/lang/ArithmeticException;",
+                            "integer overflow".to_string(),
+                        );
+                        Some(Value::Int(0))
+                    }
+                }
+            }
+            ("addExact", Some("J"))
+            | ("subtractExact", Some("J"))
+            | ("multiplyExact", Some("J")) => {
+                let (a, b) = (wide_pair(args, 0), wide_pair(args, 2));
+                let r = match name {
+                    "addExact" => a.checked_add(b),
+                    "subtractExact" => a.checked_sub(b),
+                    _ => a.checked_mul(b),
+                };
+                match r {
+                    Some(v) => Some(Value::Wide(v)),
+                    None => {
+                        self.raise_exception(
+                            "Ljava/lang/ArithmeticException;",
+                            "long overflow".to_string(),
+                        );
+                        Some(Value::Wide(0))
+                    }
+                }
+            }
+            ("negateExact", Some("I")) | ("incrementExact", Some("I")) | ("decrementExact", Some("I")) => {
+                let a = int1(args)?;
+                let r = match name {
+                    "negateExact" => a.checked_neg(),
+                    "incrementExact" => a.checked_add(1),
+                    _ => a.checked_sub(1),
+                };
+                match r {
+                    Some(v) => Some(Value::Int(v)),
+                    None => {
+                        self.raise_exception(
+                            "Ljava/lang/ArithmeticException;",
+                            "integer overflow".to_string(),
+                        );
+                        Some(Value::Int(0))
+                    }
+                }
+            }
+            ("negateExact", Some("J")) | ("incrementExact", Some("J")) | ("decrementExact", Some("J")) => {
+                let a = wide_pair(args, 0);
+                let r = match name {
+                    "negateExact" => a.checked_neg(),
+                    "incrementExact" => a.checked_add(1),
+                    _ => a.checked_sub(1),
+                };
+                match r {
+                    Some(v) => Some(Value::Wide(v)),
+                    None => {
+                        self.raise_exception(
+                            "Ljava/lang/ArithmeticException;",
+                            "long overflow".to_string(),
+                        );
+                        Some(Value::Wide(0))
+                    }
+                }
             }
             ("pow", Some("D")) => {
                 Some(Value::Wide(dbl1(args).powf(dbl2(args)).to_bits() as i64))
@@ -6263,6 +7211,33 @@ fn utf16_substring(s: &str, begin: i32, end: i32) -> String {
     String::from_utf16_lossy(&units[b..e])
 }
 
+/// Byte index of the char that starts at UTF-16 unit offset
+/// `unit_idx` in `s`; `s.len()` when `unit_idx` is the end offset;
+/// `None` when the offset is negative, past the end, or splits a
+/// surrogate pair. The `StringBuilder` range editors (insert /
+/// delete / replace / setCharAt, fork milestone 14) address the
+/// buffer in UTF-16 units like Java but mutate the UTF-8 `String`.
+fn utf16_byte_index(s: &str, unit_idx: i32) -> Option<usize> {
+    if unit_idx < 0 {
+        return None;
+    }
+    let mut units = 0i32;
+    for (byte, ch) in s.char_indices() {
+        if units == unit_idx {
+            return Some(byte);
+        }
+        units += ch.len_utf16() as i32;
+        if units > unit_idx {
+            return None;
+        }
+    }
+    if units == unit_idx {
+        Some(s.len())
+    } else {
+        None
+    }
+}
+
 /// First index of `needle` in `hay` at or after `start`.
 fn find_units(hay: &[u16], needle: &[u16], start: usize) -> Option<usize> {
     if needle.is_empty() || start > hay.len() {
@@ -6329,16 +7304,53 @@ pub fn dotted_name(desc: &str) -> String {
 /// answers for: the concrete classes plus the interfaces javac
 /// emits references through (`List<String> l = new ArrayList<>()`
 /// invokes on `Ljava/util/List;`).
+/// Insert `(key, val)` into a sorted pair vector (the `TreeMap`
+/// storage shape), replacing the value of an equal key. Returns the
+/// previous value, as `Map.put` does. The comparator is
+/// `HleHost::natural_cmp` at every call site.
+fn tree_map_insert(
+    pairs: &mut Vec<(Value, Value)>,
+    cmp: impl Fn(Value, Value) -> std::cmp::Ordering,
+    key: Value,
+    val: Value,
+) -> Option<Value> {
+    match pairs.binary_search_by(|(k, _)| cmp(*k, key)) {
+        Ok(i) => Some(std::mem::replace(&mut pairs[i].1, val)),
+        Err(i) => {
+            pairs.insert(i, (key, val));
+            None
+        }
+    }
+}
+
+/// Find `key` in a sorted pair vector; `Ok(i)` is the pair index,
+/// `Err(i)` the sorted insertion point.
+fn tree_map_find(
+    pairs: &[(Value, Value)],
+    cmp: impl Fn(Value, Value) -> std::cmp::Ordering,
+    key: Value,
+) -> Result<usize, usize> {
+    pairs.binary_search_by(|(k, _)| cmp(*k, key))
+}
+
 fn is_collection_ref_class(class: &str) -> bool {
     matches!(
         class,
         "Ljava/util/ArrayList;"
             | "Ljava/util/HashMap;"
             | "Ljava/util/HashSet;"
+            | "Ljava/util/LinkedList;"
+            | "Ljava/util/TreeMap;"
             | "Ljava/util/List;"
+            | "Ljava/util/Deque;"
+            | "Ljava/util/Queue;"
             | "Ljava/util/Collection;"
             | "Ljava/util/Map;"
+            | "Ljava/util/SortedMap;"
+            | "Ljava/util/NavigableMap;"
             | "Ljava/util/Set;"
+            | "Ljava/util/SortedSet;"
+            | "Ljava/util/NavigableSet;"
             | "Ljava/util/Iterator;"
             | "Ljava/util/Iterable;"
             | "Ljava/util/Map$Entry;"
@@ -8166,6 +9178,284 @@ mod tests {
             }
             other => panic!("random returns wide: {other:?}"),
         }
+    }
+
+    #[test]
+    fn linked_list_deque_operations() {
+        const LL: &str = "Ljava/util/LinkedList;";
+        let mut host = HleHost::default();
+        let l = host.alloc_instance(LL.to_string());
+        let r = host.try_invoke(&mid(LL, "<init>", "V", &[]), &[l]);
+        assert_eq!(r, Some(Value::Int(0)));
+        let obj = "Ljava/lang/Object;";
+        let add = mid(LL, "add", "Z", &[obj]);
+        for w in ["bee", "cat"] {
+            let s = host.alloc_string(w.to_string());
+            assert_eq!(host.try_invoke(&add, &[l, s]), Some(Value::Int(1)));
+        }
+        let a = host.alloc_string("ant".to_string());
+        let r = host.try_invoke(&mid(LL, "addFirst", "V", &[obj]), &[l, a]);
+        assert_eq!(r, Some(Value::Int(0)));
+        let d = host.alloc_string("dog".to_string());
+        host.try_invoke(&mid(LL, "addLast", "V", &[obj]), &[l, d]);
+        // [ant, bee, cat, dog]
+        let size = host.try_invoke(&mid(LL, "size", "I", &[]), &[l]);
+        assert_eq!(size, Some(Value::Int(4)));
+        let first = host
+            .try_invoke(&mid(LL, "getFirst", obj, &[]), &[l])
+            .expect("getFirst");
+        assert_eq!(host.get_string(first), Some("ant"));
+        let last = host
+            .try_invoke(&mid(LL, "getLast", obj, &[]), &[l])
+            .expect("getLast");
+        assert_eq!(host.get_string(last), Some("dog"));
+        let polled = host
+            .try_invoke(&mid(LL, "poll", obj, &[]), &[l])
+            .expect("poll");
+        assert_eq!(host.get_string(polled), Some("ant"));
+        let popped = host
+            .try_invoke(&mid(LL, "removeLast", obj, &[]), &[l])
+            .expect("removeLast");
+        assert_eq!(host.get_string(popped), Some("dog"));
+
+        // Iterator over the remaining [bee, cat], in order.
+        let it = host
+            .try_invoke(&mid(LL, "iterator", "Ljava/util/Iterator;", &[]), &[l])
+            .expect("iterator");
+        let next = mid("Ljava/util/Iterator;", "next", obj, &[]);
+        let e1 = host.try_invoke(&next, &[it]).expect("next");
+        let e2 = host.try_invoke(&next, &[it]).expect("next");
+        assert_eq!(host.get_string(e1), Some("bee"));
+        assert_eq!(host.get_string(e2), Some("cat"));
+
+        // Drain, then the split: poll answers null, getFirst throws.
+        host.try_invoke(&mid(LL, "clear", "V", &[]), &[l]);
+        let p = host.try_invoke(&mid(LL, "poll", obj, &[]), &[l]);
+        assert_eq!(p, Some(Value::Obj(0)));
+        assert!(host.pending_throw.is_none());
+        let g = host.try_invoke(&mid(LL, "getFirst", obj, &[]), &[l]);
+        assert_eq!(g, Some(Value::Obj(0)));
+        let exc = host.pending_throw.take().expect("pending throw");
+        assert_eq!(
+            host.exception_class(exc).as_deref(),
+            Some("Ljava/util/NoSuchElementException;")
+        );
+    }
+
+    #[test]
+    fn tree_map_keeps_keys_sorted() {
+        const TM: &str = "Ljava/util/TreeMap;";
+        let mut host = HleHost::default();
+        let m = host.alloc_instance(TM.to_string());
+        let r = host.try_invoke(&mid(TM, "<init>", "V", &[]), &[m]);
+        assert_eq!(r, Some(Value::Int(0)));
+        let obj = "Ljava/lang/Object;";
+        let put = mid(
+            "Ljava/util/Map;",
+            "put",
+            obj,
+            &[obj, obj],
+        );
+        // Insert out of order; raw ints stand in for boxed values.
+        for (k, v) in [("banana", 2), ("apple", 1), ("cherry", 3)] {
+            let ks = host.alloc_string(k.to_string());
+            let r = host.try_invoke(&put, &[m, ks, Value::Int(v)]);
+            assert_eq!(r, Some(Value::Obj(0)), "put {k}");
+        }
+        // Overwriting an existing key returns the old value and
+        // does not grow the map.
+        let kb = host.alloc_string("banana".to_string());
+        let r = host.try_invoke(&put, &[m, kb, Value::Int(22)]);
+        assert_eq!(r, Some(Value::Int(2)));
+        let size = host.try_invoke(&mid(TM, "size", "I", &[]), &[m]);
+        assert_eq!(size, Some(Value::Int(3)));
+
+        let get = mid("Ljava/util/Map;", "get", obj, &[obj]);
+        let ka = host.alloc_string("apple".to_string());
+        assert_eq!(host.try_invoke(&get, &[m, ka]), Some(Value::Int(1)));
+
+        // keySet iteration is sorted, not insertion order.
+        let keys = host
+            .try_invoke(&mid(TM, "keySet", "Ljava/util/Set;", &[]), &[m])
+            .expect("keySet");
+        let kit = host
+            .try_invoke(&mid("Ljava/util/Set;", "iterator", "Ljava/util/Iterator;", &[]), &[keys])
+            .expect("keySet iterator");
+        let next = mid("Ljava/util/Iterator;", "next", obj, &[]);
+        let mut seen = Vec::new();
+        for _ in 0..3 {
+            let k = host.try_invoke(&next, &[kit]).expect("next key");
+            seen.push(host.get_string(k).unwrap().to_string());
+        }
+        assert_eq!(seen, vec!["apple", "banana", "cherry"]);
+
+        let fk = host
+            .try_invoke(&mid(TM, "firstKey", obj, &[]), &[m])
+            .expect("firstKey");
+        assert_eq!(host.get_string(fk), Some("apple"));
+        let lk = host
+            .try_invoke(&mid(TM, "lastKey", obj, &[]), &[m])
+            .expect("lastKey");
+        assert_eq!(host.get_string(lk), Some("cherry"));
+
+        // remove returns the value and shrinks the map.
+        let kc = host.alloc_string("cherry".to_string());
+        let rm = host.try_invoke(
+            &mid("Ljava/util/Map;", "remove", obj, &[obj]),
+            &[m, kc],
+        );
+        assert_eq!(rm, Some(Value::Int(3)));
+        let size = host.try_invoke(&mid(TM, "size", "I", &[]), &[m]);
+        assert_eq!(size, Some(Value::Int(2)));
+    }
+
+    #[test]
+    fn string_builder_range_edits() {
+        let mut host = HleHost::default();
+        let sb = new_builder(&mut host);
+        let text = host.alloc_string("Hello world".to_string());
+        let app = mid(SB, "append", "Ljava/lang/StringBuilder;", &["Ljava/lang/String;"]);
+        host.try_invoke(&app, &[sb, text]);
+        let content = |host: &mut HleHost| -> String {
+            let r = host
+                .try_invoke(&mid(SB, "toString", "Ljava/lang/String;", &[]), &[sb])
+                .expect("toString");
+            host.get_string(r).unwrap().to_string()
+        };
+        assert_eq!(content(&mut host), "Hello world");
+
+        let comma = host.alloc_string(",".to_string());
+        let ins = mid(SB, "insert", "Ljava/lang/StringBuilder;", &["I", "Ljava/lang/String;"]);
+        host.try_invoke(&ins, &[sb, Value::Int(5), comma]);
+        assert_eq!(content(&mut host), "Hello, world");
+
+        let set_ch = mid(SB, "setCharAt", "V", &["I", "C"]);
+        host.try_invoke(&set_ch, &[sb, Value::Int(0), Value::Int('J' as i32)]);
+        assert_eq!(content(&mut host), "Jello, world");
+
+        let del = mid(SB, "delete", "Ljava/lang/StringBuilder;", &["I", "I"]);
+        host.try_invoke(&del, &[sb, Value::Int(5), Value::Int(6)]);
+        assert_eq!(content(&mut host), "Jello world");
+
+        let there = host.alloc_string("there".to_string());
+        let rep = mid(
+            SB,
+            "replace",
+            "Ljava/lang/StringBuilder;",
+            &["I", "I", "Ljava/lang/String;"],
+        );
+        host.try_invoke(&rep, &[sb, Value::Int(6), Value::Int(11), there]);
+        assert_eq!(content(&mut host), "Jello there");
+
+        let sub = host
+            .try_invoke(&mid(SB, "substring", "Ljava/lang/String;", &["I", "I"]), &[sb, Value::Int(6), Value::Int(11)])
+            .expect("substring");
+        assert_eq!(host.get_string(sub), Some("there"));
+
+        let idx = host
+            .try_invoke(&mid(SB, "indexOf", "I", &["Ljava/lang/String;"]), &[sb, there])
+            .expect("indexOf");
+        assert_eq!(idx, Value::Int(6));
+
+        host.try_invoke(&mid(SB, "reverse", "Ljava/lang/StringBuilder;", &[]), &[sb]);
+        assert_eq!(content(&mut host), "ereht olleJ");
+
+        host.try_invoke(&mid(SB, "deleteCharAt", "Ljava/lang/StringBuilder;", &["I"]), &[sb, Value::Int(0)]);
+        assert_eq!(content(&mut host), "reht olleJ");
+
+        // An out-of-range insert raises StringIndexOutOfBounds and
+        // leaves the buffer unchanged.
+        let bang = host.alloc_string("!".to_string());
+        host.try_invoke(&ins, &[sb, Value::Int(99), bang]);
+        let exc = host.pending_throw.take().expect("pending throw");
+        assert_eq!(
+            host.exception_class(exc).as_deref(),
+            Some("Ljava/lang/StringIndexOutOfBoundsException;")
+        );
+        assert_eq!(content(&mut host), "reht olleJ");
+
+        // StringBuffer goes through the same dispatch (parity).
+        const SBUF: &str = "Ljava/lang/StringBuffer;";
+        let buf = host.alloc_instance(SBUF.to_string());
+        let init = mid(SBUF, "<init>", "V", &["Ljava/lang/String;"]);
+        let hello = host.alloc_string("abc".to_string());
+        assert_eq!(host.try_invoke(&init, &[buf, hello]), Some(Value::Int(0)));
+        let ins_b = mid(SBUF, "insert", "Ljava/lang/StringBuffer;", &["I", "C"]);
+        host.try_invoke(&ins_b, &[buf, Value::Int(1), Value::Int('X' as i32)]);
+        let out = host
+            .try_invoke(&mid(SBUF, "toString", "Ljava/lang/String;", &[]), &[buf])
+            .expect("buffer toString");
+        assert_eq!(host.get_string(out), Some("aXbc"));
+    }
+
+    #[test]
+    fn math_transcendentals_and_exact_ops() {
+        let mut host = HleHost::default();
+        let math = "Ljava/lang/Math;";
+        // Doubles cross the HLE boundary as (lo, hi) Int pairs.
+        let darg = |d: f64| -> [Value; 2] {
+            let bits = d.to_bits();
+            [
+                Value::Int(bits as u32 as i32),
+                Value::Int((bits >> 32) as u32 as i32),
+            ]
+        };
+        let dun = |host: &mut HleHost, name: &str, d: f64| -> f64 {
+            let r = host
+                .try_invoke(&mid(math, name, "D", &["D"]), &darg(d))
+                .unwrap_or_else(|| panic!("{name}"));
+            match r {
+                Value::Wide(bits) => f64::from_bits(bits as u64),
+                other => panic!("{name} returns wide: {other:?}"),
+            }
+        };
+        assert_eq!(dun(&mut host, "exp", 0.0), 1.0);
+        assert_eq!(dun(&mut host, "log", std::f64::consts::E), 1.0);
+        assert_eq!(dun(&mut host, "log10", 1000.0), 3.0);
+        assert_eq!(dun(&mut host, "cbrt", 27.0), 3.0);
+        assert_eq!(dun(&mut host, "sin", 0.0), 0.0);
+        assert_eq!(dun(&mut host, "cos", 0.0), 1.0);
+        assert_eq!(dun(&mut host, "signum", -2.5), -1.0);
+        assert_eq!(dun(&mut host, "signum", 0.0), 0.0);
+        let r = host
+            .try_invoke(
+                &mid(math, "hypot", "D", &["D", "D"]),
+                &[Value::Int(0), Value::Int(0x4008_0000), Value::Int(0), Value::Int(0x4010_0000)],
+            )
+            .expect("hypot(3,4)");
+        assert_eq!(r, Value::Wide(5.0f64.to_bits() as i64));
+
+        // floorDiv/floorMod round toward negative infinity, unlike
+        // the truncating / and %.
+        let fd = host
+            .try_invoke(&mid(math, "floorDiv", "I", &["I", "I"]), &[Value::Int(-7), Value::Int(2)])
+            .expect("floorDiv");
+        assert_eq!(fd, Value::Int(-4));
+        let fm = host
+            .try_invoke(&mid(math, "floorMod", "I", &["I", "I"]), &[Value::Int(-7), Value::Int(2)])
+            .expect("floorMod");
+        assert_eq!(fm, Value::Int(1));
+
+        // addExact overflow raises a catchable ArithmeticException.
+        let r = host
+            .try_invoke(
+                &mid(math, "addExact", "I", &["I", "I"]),
+                &[Value::Int(i32::MAX), Value::Int(1)],
+            )
+            .expect("addExact");
+        assert_eq!(r, Value::Int(0));
+        let exc = host.pending_throw.take().expect("pending throw");
+        assert_eq!(
+            host.exception_class(exc).as_deref(),
+            Some("Ljava/lang/ArithmeticException;")
+        );
+        let ok = host
+            .try_invoke(
+                &mid(math, "addExact", "I", &["I", "I"]),
+                &[Value::Int(40), Value::Int(2)],
+            )
+            .expect("addExact ok");
+        assert_eq!(ok, Value::Int(42));
     }
 
     #[test]

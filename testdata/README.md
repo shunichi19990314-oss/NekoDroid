@@ -14,3 +14,12 @@ Added in milestone 6:
   the Android SDK toolchain (javac → d8 → aapt2 → zipalign →
   apksigner). Sources and build script: `examples/real-hello/`.
   Rebuild with `examples/real-hello/build.sh`; do not hand-edit.
+
+Added in milestone 14:
+
+- `real-binop.apk` — a **real** APK (same toolchain) whose DEX is
+  verifiably full of genuine three-register (format 23x) binops,
+  the decoder form milestone 14's format audit fixed, plus
+  `cmp-long` and a `const-wide/high16`. Sources and build script:
+  `examples/real-binop/`. Rebuild with
+  `examples/real-binop/build.sh`; do not hand-edit.

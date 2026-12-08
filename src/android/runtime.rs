@@ -1207,11 +1207,40 @@ mod tests {
         assert_eq!((insn.a, insn.b, insn.c as i32), (3, 3, 1));
         assert_eq!(insn.size, 2);
 
-        // mul-int/lit16 v6, v6, #-3
-        let insn = decode::decode(&[0x06d2, 6, 0xfffd], 0).unwrap();
+        // mul-int/lit16 v6, v6, #-3 (22s): two code units — the
+        // first packs dest (low nibble) and source (high nibble),
+        // the second is the signed literal. (Milestone 14 corrected
+        // this test; it previously asserted a three-unit layout with
+        // an 8-bit dest that no real DEX uses, which the one
+        // hand-built lit16 fixture also matched.)
+        let insn = decode::decode(&[0x66d2, 0xfffd], 0).unwrap();
         assert_eq!(insn.op, opcodes::MUL_INT_LIT16);
         assert_eq!((insn.a, insn.b, insn.c as i32), (6, 6, -3));
-        assert_eq!(insn.size, 3);
+        assert_eq!(insn.size, 2);
+
+        // add-int v0, v2, v3 (23x): two code units, the second
+        // packing the two source registers (low/high byte) — the
+        // form real d8 emits (milestone 14; previously decoded as
+        // three units, matching the hand-built fixtures).
+        let insn = decode::decode(&[0x0090, 0x0302], 0).unwrap();
+        assert_eq!(insn.op, opcodes::ADD_INT);
+        assert_eq!((insn.a, insn.b, insn.c), (0, 2, 3));
+        assert_eq!(insn.size, 2);
+
+        // cmp-long v6, v8, v10 (23x, the 0x2d–0x31 compare family
+        // shares the packed layout)
+        let insn = decode::decode(&[0x0631, 0x0a08], 0).unwrap();
+        assert_eq!(insn.op, opcodes::CMP_LONG);
+        assert_eq!((insn.a, insn.b, insn.c), (6, 8, 10));
+        assert_eq!(insn.size, 2);
+
+        // const-wide/high16 v1, #0x3ff0... (21h): the literal forms
+        // the top 16 bits — here the bit pattern of the double 1.0.
+        let insn = decode::decode(&[0x0119, 0x3ff0], 0).unwrap();
+        assert_eq!(insn.op, opcodes::CONST_WIDE_HIGH16);
+        assert_eq!(insn.a, 1);
+        assert_eq!(insn.wide, 0x3ff0_0000_0000_0000u64 as i64);
+        assert_eq!(insn.size, 2);
 
         // iget v3, v1, field@9
         let insn = decode::decode(&[0x1352, 9], 0).unwrap();
@@ -2174,5 +2203,58 @@ mod tests {
         assert!(vm.halted);
         let logs = vm.host.logs.join("\n");
         assert!(logs.contains('5'), "logs were: {logs}");
+    }
+
+    #[test]
+    fn real_binop_apk_runs_true_23x_binops() {
+        // Milestone 14: a ninth real-toolchain APK
+        // (examples/real-binop/) whose DEX verifiably contains
+        // genuine three-register (format 23x) binops — the decoder
+        // form this milestone fixed. dexdump of the shipped APK's
+        // MainActivity.compute shows (addresses advance 2 units per
+        // binop; the second unit packs both source registers):
+        //   9000 1314  add-int v0, v19, v20
+        //   9d07 1517  mul-long v7, v21, v23
+        //   a60b 191a  add-float v11, v25, v26
+        //   ab0d 1b1d  add-double v13, v27, v29
+        //   310f 1517  cmp-long v15, v21, v23
+        //   1911 f03f  const-wide/high16 v17, #3ff0 (the double 1.0)
+        // Under the pre-fix decoder each of these read a bogus
+        // register out of the packed unit and a third unit as the
+        // second operand, so the computed string could not match.
+        // Expected values, computed independently of the VM:
+        //   ints   37,5 -> total 42+32+185+7+2 = 268
+        //   longs  5000000007 + 123456789 = 5123456796,
+        //          5000000007 * 123456789 = 617283945864197523,
+        //          5000000007 - 123456789 = 4876543218
+        //   floats 1.5f,2.25f -> 3.75 / 3.375
+        //   doubles 1.5,2.25 -> 3.75, and 3.375 * 1.0 = 3.375
+        //   cmp-long: 5000000007 > 123456789 -> 1
+        let bytes = std::fs::read("testdata/real-binop.apk")
+            .expect("testdata/real-binop.apk (rebuild: examples/real-binop/build.sh)");
+        let mut rt = AppRuntime::load(&bytes).expect("load real binop apk");
+        assert_eq!(rt.apk.package_name, "com.nekodroid.realbinop");
+        assert_eq!(
+            rt.apk.launcher_activity.as_deref(),
+            Some("Lcom/nekodroid/realbinop/MainActivity;")
+        );
+
+        rt.launch().expect("launch");
+        let _ = rt.run_batch(100_000).expect("run");
+        assert_eq!(
+            rt.vm.halt_reason,
+            None,
+            "onCreate returns normally; logs: {}",
+            rt.logs_text()
+        );
+        assert_eq!(
+            rt.vm.host.content_view_text().as_deref(),
+            Some(
+                "i=268 l=5123456796/617283945864197523/4876543218 \
+                 f=3.75/3.375 d=3.75/3.375 cmp=1"
+            ),
+            "logs were: {}",
+            rt.logs_text()
+        );
     }
 }

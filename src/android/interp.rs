@@ -455,7 +455,10 @@ impl Vm {
                 self.result = Value::Wide(w);
                 self.pop_frame();
             }
-            opcodes::CONST_WIDE_16 | opcodes::CONST_WIDE_32 | opcodes::CONST_WIDE => {
+            opcodes::CONST_WIDE_16
+            | opcodes::CONST_WIDE_32
+            | opcodes::CONST_WIDE
+            | opcodes::CONST_WIDE_HIGH16 => {
                 self.set_reg_wide(frame_idx, insn.a, insn.wide)?;
                 self.stack[frame_idx].pc += insn.size;
             }

@@ -2,12 +2,27 @@
 
 NekoDroid's browser APK path is a constrained HLE Dalvik runner. It is not full Android.
 
-## Supported now (Milestone 13)
+## Supported now (Milestone 14)
 
 | APK | Notes |
 |-----|-------|
+| `testdata/real-binop.apk` | **A ninth real APK built with the Android SDK toolchain** (sources in `examples/real-binop/`; javac at `-source 8`, stated in its README). A calculator built for one purpose: making d8 emit genuine three-register (format 23x) binops — the decoder form milestone 14's format audit fixed — plus `cmp-long` and a `const-wide/high16`. All inputs are method parameters (no constant folding) and every intermediate stays live (no /2addr collapse); dexdump of the shipped DEX shows `add-int v0, v19, v20`, `mul-long v7, v21, v23`, `add-float`, `add-double`, `cmp-long`, and `const-wide/high16` for the double `1.0`. Launch renders `i=268 l=5123456796/617283945864197523/4876543218 f=3.75/3.375 d=3.75/3.375 cmp=1`, every number computed independently of the VM. Verified by the Rust test `real_binop_apk_runs_true_23x_binops` |
 | `testdata/real-custom.apk` | **An eighth real APK built with the Android SDK toolchain** (sources in `examples/real-custom/`; javac at `-source 8`, stated in its README). A task list whose adapter is the app's own `BaseAdapter` subclass over a `Task[]` — not the framework `ArrayAdapter`. The runtime resolves the rows by invoking the adapter's real `getCount()` / `getItem(int)` / `getItemId(int)` in the VM between render passes; row text comes from `Task.toString()`, composed in DEX. `onCreate` also runs array type checks (array component types are tracked since this milestone): launch renders the status `checks: true,true,false,true,cast-caught` above the rows `[x] Buy milk` / `[ ] Call mom` / `[ ] Read book`. Tapping row 1 delivers the adapter's real item id and the status reads `tapped id=102`. Verified by the Rust test `real_custom_apk_uses_dex_adapter_and_array_types` |
 | `testdata/real-list.apk` | **A seventh real APK built with the Android SDK toolchain** (sources in `examples/real-list/`; javac at `-source 8`, stated in its README). A notes list: the XML layout's `ListView` is bound to an `ArrayAdapter` constructed over the activity's own `ArrayList` (the adapter writes through to that list). Launch renders `Notes` / `Deleted: 0` / one line per note. Tapping row 1 delivers `onItemClick` and opens an `AlertDialog` built with the fluent `Builder` — rendered as appended text lines (`[dialog] Delete note` / `Delete this note?` / `[Delete] [Cancel]`). Cancel (listener-less negative button) leaves everything unchanged; Delete removes the note from the backing list, the rows re-render and the counter reads `Deleted: 1`. Verified by the Rust test `real_list_apk_lists_notes_and_deletes_via_dialog` |
+
+Milestone 14 adds **decoder correctness and library depth**: a
+full instruction-format audit of the Dalvik decoder found and
+fixed the 23x binop family (three-unit misread of a two-unit
+packed form) and the 22s `*/lit16` family (same class of bug),
+and implemented `const-wide/high16`, which d8 emits for
+constants like the double `1.0`; every other audited format
+verified correct (the full table is in `docs/OPCODE_MVP.md`).
+The hand-built fixtures were re-encoded to the true formats
+with no change to any expected output. On the library side,
+`java.util.LinkedList` and `java.util.TreeMap` are real,
+`StringBuilder`/`StringBuffer` gained the range-editing family
+(insert/delete/replace/reverse/…), and `java.lang.Math` gained
+the transcendental and overflow-checked families.
 
 Milestone 13 adds **type correctness and app-implemented
 adapters**: array objects record their component type, so

@@ -1037,3 +1037,143 @@ build` passes.
 - Implicit-intent resolution, launch modes, `onStart`/`onStop`/
   `onDestroy`, disk-persisted SharedPreferences, layout
   geometry — unchanged from the milestone-12 list.
+
+## Milestone 14 — instruction-format audit (23x/22s fixed), library depth
+
+The milestone-13 report flagged the top correctness risk in the
+fork: the 23x binop decoder read its two register operands as
+separate code units (a three-unit form), while real Dalvik 23x
+packs both source registers into ONE code unit (two units total).
+Hand-built fixtures encoded the wrong form, so the bug survived;
+real d8 output in the tested apps only reached binops via the
+lit8//2addr forms. This milestone audited **every** format the
+decoder handles against the Dalvik format table, verified the
+contested packings against `dexdump` output from real d8 code,
+and fixed what was wrong.
+
+### Format audit (full table in docs/OPCODE_MVP.md)
+
+Three defects found — all the same class (upstream decode shapes
+that no real DEX uses, mirrored by the hand-built fixtures):
+
+1. **23x binops + compare family (0x90–0xaf, 0x2d–0x31)**:
+   decoded as 3 units; real form is 2 units with BB/CC packed
+   into one unit. Fixed in `decode.rs`.
+2. **22s lit16 family (0xd0–0xd7)**: decoded with an 8-bit dest,
+   the source register in unit 2 and the literal in a third unit;
+   real form is 2 units — B|A nibbles in unit 1, the signed
+   literal in unit 2. Fixed.
+3. **`const-wide/high16` (0x19, format 21h)**: not decoded at
+   all — it fell into the unknown arm and halted the VM. d8 emits
+   it for long/double constants whose low 48 bits are zero
+   (`Long.MIN_VALUE`, the double `1.0`). Added end to end
+   (opcode constant, decode arm producing the `<< 48` literal,
+   interpreter arm alongside the other const-wide forms).
+
+Everything else verified correct, including the two families the
+audit was told to double-check (22x `move-wide/from16` — 8-bit
+dest + 16-bit source; 32x `move/16` family — 3 units) and both
+45cc shapes, whose sizes and opcode numbering were re-verified
+empirically: dexdump shows `invoke-custom` at
+`fc10 0000 0100` (3 units, next instruction at +3) in
+real-modern, and a compiled `MethodHandle.invoke` sample shows
+`invoke-polymorphic` at `fa20 0400 1000 0000` (4 units, HHHH =
+proto). 22cs (`iget-quick` et al.) is odex-only — d8 never emits
+it into a `.dex` — and remains an ordinary unknown-opcode halt.
+
+### Fixtures re-encoded; no expected output changed
+
+All wrong-form fixture sites were re-encoded to the true packed
+forms (five `add-int` and two `div-int` in the exceptions
+fixture; `add-long`/`mul-long`/`sub-long`/`add-int`/`add-double`
+in the wide fixture; the one `mul-int/lit16` in the ops fixture),
+and the `dalvik_lit_and_field_decode` decode test was corrected
+and extended (true 23x, `cmp-long`, `const-wide/high16`). In
+every case the fixture had been wrong in exactly the way the
+decoder was wrong, so the two agreed — after fixing both, every
+asserted output is byte-identical to before (the wide fixture
+still prints `14999999921, 150, 7, 5000000007, beta, 2`).
+
+### Proof: a ninth real APK built around true 23x binops
+
+`examples/real-binop/` → `testdata/real-binop.apk`, same real
+pipeline (javac `-source 8`). Its `compute` takes all inputs as
+parameters (nothing constant-folds) and keeps every intermediate
+live until the result string is composed (nothing collapses to
+/2addr). dexdump evidence from the shipped DEX:
+
+```
+9000 1314  add-int v0, v19, v20
+9101 1314  sub-int v1, v19, v20
+9202 1314  mul-int v2, v19, v20
+9303 1314  div-int v3, v19, v20
+9404 1314  rem-int v4, v19, v20
+9b05 1517  add-long v5, v21, v23
+9d07 1517  mul-long v7, v21, v23
+9c09 1517  sub-long v9, v21, v23
+a60b 191a  add-float v11, v25, v26
+a80c 191a  mul-float v12, v25, v26
+ab0d 1b1d  add-double v13, v27, v29
+ad0f 1b1d  mul-double v15, v27, v29
+1911 f03f  const-wide/high16 v17, #3ff0   (the double 1.0)
+310f 1517  cmp-long v15, v21, v23
+```
+
+The test `real_binop_apk_runs_true_23x_binops` asserts the
+rendered text
+`i=268 l=5123456796/617283945864197523/4876543218 f=3.75/3.375 d=3.75/3.375 cmp=1`,
+with each number computed independently of the VM. Under the
+pre-fix decoder the first `add-int` alone read register 0x1413
+and a third unit as its operands — this string was unreachable.
+
+### Library depth
+
+- **`java.util.LinkedList`** — real HLE object on the M11
+  collection machinery: the full list surface plus the `Deque`
+  head/tail family, with the JDK's empty-deque split (peek/poll
+  → null; get/remove/element/pop → `NoSuchElementException`),
+  iterators (incl. `listIterator(int)` start index), `toArray`,
+  list `equals`/`hashCode`/`toString` contracts.
+- **`java.util.TreeMap`** — pair storage kept sorted by
+  `natural_cmp`; lookups use comparator equality (the real
+  TreeMap distinction from HashMap); `keySet`/`values`/
+  `entrySet` views iterate sorted; `firstKey`/`lastKey`/
+  `firstEntry`/`lastEntry`, `getOrDefault`, `putIfAbsent`.
+  Honest limits: a `TreeMap(Comparator)` is accepted but the
+  comparator is never consulted (natural ordering is used);
+  navigable extras (`lowerKey`, `floorKey`, `headMap`,
+  `tailMap`, `descendingMap`, `pollFirstEntry`/
+  `pollLastEntry`) are not modelled.
+- **`StringBuilder`/`StringBuffer`** — `insert` (all
+  overloads), `delete`, `deleteCharAt`, `setCharAt`, `replace`,
+  `reverse`, `substring`, `indexOf`/`lastIndexOf`, `setLength`,
+  `capacity`/`ensureCapacity`/`trimToSize`. Offsets are UTF-16
+  units converted through a new `utf16_byte_index` helper;
+  bounds follow `AbstractStringBuilder` (delete/replace clamp
+  the end; the rest throw `StringIndexOutOfBoundsException`).
+- **`java.lang.Math`** — the transcendental family (`cbrt`,
+  `exp`, `expm1`, `log`, `log10`, `log1p`, `sin`, `cos`, `tan`,
+  `asin`, `acos`, `atan`, `atan2`, `sinh`, `cosh`, `tanh`,
+  `hypot`) via Rust's f64 intrinsics, plus `signum`,
+  `toRadians`/`toDegrees`, `copySign`, `floorDiv`/`floorMod`
+  (int + long), and the overflow-checked `*Exact` family
+  raising catchable `ArithmeticException`. Still stubbed:
+  `ulp`, `nextUp`/`nextDown`/`nextAfter`, `getExponent`,
+  `scalb`, `IEEEremainder`.
+
+Four new HLE unit tests cover the LinkedList deque split, the
+TreeMap's sorted iteration and overwrite semantics, the builder
+range editors (incl. StringBuffer parity and the out-of-range
+insert throw), and the Math additions. Tests: 239 → 244.
+
+### Next (milestone 15 candidates)
+
+- `java.util.TreeSet` on the TreeMap machinery (a sorted set is
+  a thin wrapper), if a real APK demands it.
+- `MethodHandles.Lookup` (`findStatic`/`findVirtual`/
+  `unreflect`) and method-handle type adaptation — unchanged
+  from the milestone-13 list.
+- Menus, `getSystemService`, dialog `getButton`; implicit
+  intents, launch modes, remaining lifecycle callbacks,
+  disk-persisted SharedPreferences, layout geometry —
+  unchanged from before.

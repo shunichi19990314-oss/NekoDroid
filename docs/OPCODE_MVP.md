@@ -534,18 +534,112 @@ adapters, method handles):
   constructor invoke, method-type load, and the named halt on a
   signature mismatch) against a hand-built DEX.
 
-Still missing (milestone 14 candidates):
-`java.util.LinkedList` / `TreeMap` / `TreeSet`, `StringBuilder`
-insert/delete/reverse, layout geometry (the inflater is
+Still missing (milestone 15 candidates):
+`java.util.TreeSet`, layout geometry (the inflater is
 text-only), implicit-intent resolution, launch modes
 (`singleTop`, `CLEAR_TOP`), `onStart`/`onStop`/`onDestroy`,
 persistent (disk-backed) SharedPreferences, dialog `getButton`,
 menus and `getSystemService`, `MethodHandles.Lookup` /
-`VarHandle` / method-handle type adaptation, and the 23x binop
-decoder's three-unit fixture encoding (a pre-existing upstream
-quirk: real DEX packs the two register operands into one code
-unit; the hand-built fixtures encode the three-unit form, and
-real d8 output reaches the same operations through the
-lit8/2addr forms in every app tested so far).
+`VarHandle` / method-handle type adaptation.
 
 Unimplemented opcodes log op+pc and halt the VM cleanly.
+
+## Milestone 14 — instruction-format audit, 23x/22s decoder fixes, library depth
+
+- [x] **Full instruction-format audit of the decoder** against
+  the Dalvik format table, with the two register-operand packings
+  verified against `dexdump` output from real d8 code (the
+  `invoke-custom` line `fc10 0000 0100` in real-modern and the
+  `invoke-polymorphic` line `fa20 0400 1000 0000` from a compiled
+  `MethodHandle.invoke` sample settle the 45cc sizes and the
+  fa/fc opcode numbering empirically). Per-format verdicts:
+
+  | Format | Used by | Verdict |
+  |---|---|---|
+  | 10x | `nop`, `return-void` | correct |
+  | 12x | `move`/`move-wide`/`move-object`, `array-length`, unary ops + conversions (0x7b–0x8f), binop/2addr (0xb0–0xcf) | correct (B\|A nibbles) |
+  | 11n | `const/4` | correct (4-bit literal sign-extended) |
+  | 11x | `move-result*`, `move-exception`, `return*`, `monitor-*`, `throw` | correct |
+  | 10t | `goto` | correct (i8 offset) |
+  | 20t | `goto/16` | correct (interpreter sign-extends via i16) |
+  | 22x | `move/from16`, `move-wide/from16`, `move-object/from16` | correct (8-bit dest, 16-bit source, 2 units) |
+  | 21t | `if-*z` | correct |
+  | 21s | `const/16`, `const-wide/16` | correct (interpreter sign-extends) |
+  | 21h | `const/high16` | correct (interpreter shifts << 16) |
+  | 21h | `const-wide/high16` (0x19) | **was missing entirely** — fell into the unknown arm and halted; now decoded (literal << 48) and executed. d8 emits it for e.g. the double literal `1.0` (proven in the APK below) |
+  | 21c | `const-string`, `const-class`, `check-cast`, `new-instance`, `sget`/`sput` family, `const-method-handle`/`const-method-type` | correct |
+  | 23x | binops 0x90–0xaf + compare family 0x2d–0x31 | **was wrong** — read as three code units with the sources in separate units; real form is two units, second unit packing BB (low byte) and CC (high byte). Fixed |
+  | 23x | `aget`/`aput` family | correct (fixed in milestone 11) |
+  | 22b | `*/lit8` family | correct |
+  | 22t | `if-eq`…`if-le` | correct |
+  | 22s | `*/lit16` family | **was wrong** — read an 8-bit dest, the source register from unit 2 and the literal from a third unit; real form is two units: B\|A nibbles in unit 1, the signed literal in unit 2. Fixed |
+  | 22c | `instance-of`, `new-array`, `iget`/`iput` family | correct |
+  | 22cs | `iget-quick`/`iput-quick` (odex-only) | not applicable — never emitted by d8 into a `.dex`; the decoder halts on them like any unknown opcode |
+  | 30t | `goto/32` | correct |
+  | 32x | `move/16`, `move-wide/16`, `move-object/16` | correct (3 units) |
+  | 31i | `const`, `const-wide/32` | correct |
+  | 31t | `fill-array-data`, `packed-switch`, `sparse-switch` | correct |
+  | 31c | `const-string/jumbo` | correct |
+  | 35c | `invoke-*` (0x6e–0x72), `filled-new-array` | correct |
+  | 3rc | `invoke-*/range`, `filled-new-array/range` | correct |
+  | 45cc | `invoke-polymorphic` (0xfa, 4 units incl. HHHH proto) | correct (milestone 13; numbering + size re-verified this milestone) |
+  | 45cc-shaped | `invoke-custom` (0xfc, **3 units** — no HHHH; the proto comes from the call site) | correct (milestone 8; re-verified against dexdump address deltas this milestone) |
+  | 4rcc | `invoke-polymorphic/range` (0xfb, 4 units), `invoke-custom/range` (0xfd, 3 units) | correct |
+  | 51l | `const-wide` | correct |
+
+- [x] **Fixtures re-encoded to the true formats.** Every
+  hand-built fixture that used the wrong forms was rewritten:
+  the 23x sites in `build_ops_dex`'s neighbours — five `add-int`
+  + two `div-int` in `build_exceptions_dex`, `add-long`/
+  `mul-long`/`sub-long`/`add-int`/`add-double` in
+  `build_wide_dex` — and the one 22s site (`mul-int/lit16` in
+  `build_ops_dex`), plus the `dalvik_lit_and_field_decode` unit
+  test (extended with true 23x, `cmp-long`, and
+  `const-wide/high16` assertions). **No fixture's expected output
+  changed**: in every case the fixture and the decoder had the
+  same wrong encoding, so they agreed; fixing both preserves the
+  asserted results exactly (wide fixture still prints
+  `14999999921, 150, 7, 5000000007, beta, 2`; exceptions fixture
+  still prints `/ by zero, 200, 700, 3.75, 21, 55`).
+- [x] **Ninth real-toolchain proof**: `testdata/real-binop.apk`
+  (sources in `examples/real-binop/`, javac at `-source 8`). A
+  calculator whose inputs are method parameters (no constant
+  folding) with every intermediate live to the end (no /2addr
+  collapse). `dexdump` of its `compute` method shows genuine 23x
+  forms — `9000 1314` `add-int v0, v19, v20`,
+  `9d07 1517` `mul-long v7, v21, v23`,
+  `a60b 191a` `add-float v11, v25, v26`,
+  `ab0d 1b1d` `add-double v13, v27, v29`,
+  `310f 1517` `cmp-long v15, v21, v23` — plus
+  `1911 f03f` `const-wide/high16 v17` for the double `1.0`. The
+  Rust test `real_binop_apk_runs_true_23x_binops` asserts the
+  rendered text
+  `i=268 l=5123456796/617283945864197523/4876543218 f=3.75/3.375 d=3.75/3.375 cmp=1`,
+  with every number computed independently of the VM.
+- [x] **Library depth**: `java.util.LinkedList` (the `List`
+  surface plus the `Deque` head/tail family — `addFirst`/
+  `addLast`/`getFirst`/`getLast`/`peek*`/`poll*`/`removeFirst`/
+  `removeLast`/`push`/`pop`/`element`, with the JDK's empty-deque
+  split: peek/poll answer null, the rest throw
+  `NoSuchElementException`) and `java.util.TreeMap` (pair storage
+  kept sorted by `natural_cmp`; lookups compare by the comparator
+  contract, not `equals`; `keySet`/`values`/`entrySet` views,
+  `firstKey`/`lastKey`/`firstEntry`/`lastEntry`; a
+  `TreeMap(Comparator)` constructor is accepted but the
+  comparator is not consulted — natural ordering is used, and
+  the navigable extras `lowerKey`/`headMap`/`poll*Entry` are
+  not modelled). `StringBuilder`/`StringBuffer` gained
+  `insert` (all overloads), `delete`, `deleteCharAt`,
+  `setCharAt`, `replace`, `reverse`, `substring`, `indexOf`/
+  `lastIndexOf`, `setLength`, and the capacity no-ops — all
+  addressed in UTF-16 units with `AbstractStringBuilder` bounds
+  semantics. `java.lang.Math` gained the transcendental family
+  (`cbrt`, `exp`, `expm1`, `log`, `log10`, `log1p`, `sin`,
+  `cos`, `tan`, `asin`, `acos`, `atan`, `atan2`, `sinh`,
+  `cosh`, `tanh`, `hypot`), `signum`, `toRadians`/`toDegrees`,
+  `copySign`, `floorDiv`/`floorMod` (int + long), and the
+  `*Exact` overflow-checked family (`addExact`, `subtractExact`,
+  `multiplyExact`, `negateExact`, `incrementExact`,
+  `decrementExact` — raising catchable `ArithmeticException` on
+  overflow). Still stubbed in `Math`: `ulp`, `nextUp`/
+  `nextDown`/`nextAfter`, `getExponent`, `scalb`, `IEEEremainder`.

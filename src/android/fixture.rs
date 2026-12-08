@@ -203,7 +203,7 @@ pub fn build_ops_dex() -> Result<Vec<u8>> {
         0x5512, // const/4 v5, #5
         0x0567, f_counter as u16, // sput v5, counter
         0x0660, f_counter as u16, // sget v6, counter
-        0x06d2, 6, 3, // mul-int/lit16 v6, v6, #3     -> 15
+        0x66d2, 3, // mul-int/lit16 v6, v6, #3     -> 15 (22s: B|A|op CCCC)
         0x1071, m_print_int as u16, 0x0006, // printInt(v6)
         0x0012, // const/4 v0, #0  (sum)
         0x1112, // const/4 v1, #1  (i)
@@ -445,7 +445,7 @@ pub fn build_wide_dex() -> Result<Vec<u8>> {
     insns.extend([0x0018, 0xf200, 0x2a05, 0x0001, 0x0000]); // const-wide v0, #5000000000
     insns.extend([0x0213, 7]); // const/16 v2, #7
     insns.push(0x2281); // int-to-long v2, v2
-    insns.extend([0x009b, 0, 2]); // add-long v0, v0, v2 -> 5000000007
+    insns.extend([0x009b, 0x0200]); // add-long v0, v0, v2 -> 5000000007 (23x packed)
     insns.extend([0x2071, m_bump as u16, 0x0010]); // invoke-static {v0, v1}, bump
     insns.push(0x000b); // move-result-wide v0
     insns.extend([0x2071, m_print_long as u16, 0x0010]); // printLong {v0, v1}
@@ -473,7 +473,7 @@ pub fn build_wide_dex() -> Result<Vec<u8>> {
     insns.extend([0x0644, 0x0504]); // aget v6, v4, v5 (23x)
     insns.push(0x1512); // const/4 v5, #1
     insns.extend([0x0744, 0x0504]); // aget v7, v4, v5 (23x: BB|CC packed)
-    insns.extend([0x0690, 6, 7]); // add-int v6, v6, v7
+    insns.extend([0x0690, 0x0706]); // add-int v6, v6, v7 (23x packed)
     insns.extend([0x1071, m_print_int as u16, 0x0006]); // printInt {v6} -> 7
     // long[] la = {5000000000, 100} via wide fill-array-data; la[1] = 7
     insns.push(0x2512); // const/4 v5, #2
@@ -487,7 +487,7 @@ pub fn build_wide_dex() -> Result<Vec<u8>> {
     insns.extend([0x0845, 0x050a]); // aget-wide v8, v10, v5 (23x)
     insns.push(0x1512); // const/4 v5, #1
     insns.extend([0x0245, 0x050a]); // aget-wide v2, v10, v5 (23x)
-    insns.extend([0x089b, 8, 2]); // add-long v8, v8, v2
+    insns.extend([0x089b, 0x0208]); // add-long v8, v8, v2 (23x packed)
     insns.extend([0x2071, m_print_long as u16, 0x0098]); // printLong {v8, v9}
     // String[] sa = filled-new-array {"alpha", "beta"}
     insns.extend([0x0b1a, s_alpha as u16]); // const-string v11, "alpha"
@@ -528,9 +528,9 @@ pub fn build_wide_dex() -> Result<Vec<u8>> {
         outs_size: 0,
         insns: vec![
             0x0018, 3, 0, 0, 0, // const-wide v0, #3
-            0x009d, 4, 0, // mul-long v0, v4, v0
+            0x009d, 0x0004, // mul-long v0, v4, v0 (23x packed)
             0x0218, 100, 0, 0, 0, // const-wide v2, #100
-            0x009c, 0, 2, // sub-long v0, v0, v2
+            0x009c, 0x0200, // sub-long v0, v0, v2 (23x packed)
             0x0010, // return-wide v0
         ],
     };
@@ -641,7 +641,7 @@ pub fn build_exceptions_dex() -> Result<Vec<u8>> {
     insns.extend([0x0013, 10]); // const/16 v0, #10
     insns.extend([0x0113, 0]); // const/16 v1, #0
     let try1_start = insns.len();
-    insns.extend([0x0293, 0, 1]); // div-int v2, v0, v1  -> throws
+    insns.extend([0x0293, 0x0100]); // div-int v2, v0, v1  -> throws (23x packed)
     insns.extend([0x1071, m_print_int as u16, 0x0002]); // printInt {v2} (skipped)
     let try1_end = insns.len();
     let goto1 = insns.len();
@@ -700,7 +700,7 @@ pub fn build_exceptions_dex() -> Result<Vec<u8>> {
     // (4) double math: 1.5 + 2.25 = 3.75, printed via println(D)V
     insns.extend([0x0618, 0x0000, 0x0000, 0x0000, 0x3ff8]); // const-wide v6, 1.5
     insns.extend([0x0818, 0x0000, 0x0000, 0x0000, 0x4002]); // const-wide v8, 2.25
-    insns.extend([0x06ab, 6, 8]); // add-double v6, v6, v8
+    insns.extend([0x06ab, 0x0806]); // add-double v6, v6, v8 (23x packed)
     insns.extend([0x2071, m_println_d as u16, 0x0076]); // println {v6, v7} -> "3.75"
 
     // (5) invoke-static/range: sum6(1, 2, 3, 4, 5, 6) = 21
@@ -794,7 +794,7 @@ pub fn build_exceptions_dex() -> Result<Vec<u8>> {
         insns: vec![
             0x0013, 1, // const/16 v0, #1
             0x0113, 0, // const/16 v1, #0
-            0x0293, 0, 1, // div-int v2, v0, v1 -> throws
+            0x0293, 0x0100, // div-int v2, v0, v1 -> throws (23x packed)
             0x020f, // return v2
         ],
     };
@@ -805,11 +805,11 @@ pub fn build_exceptions_dex() -> Result<Vec<u8>> {
         ins_size: 6,
         outs_size: 0,
         insns: vec![
-            0x0090, 2, 3, // add-int v0, v2, v3
-            0x0090, 0, 4, // add-int v0, v0, v4
-            0x0090, 0, 5, // add-int v0, v0, v5
-            0x0090, 0, 6, // add-int v0, v0, v6
-            0x0090, 0, 7, // add-int v0, v0, v7
+            0x0090, 0x0302, // add-int v0, v2, v3 (23x packed)
+            0x0090, 0x0400, // add-int v0, v0, v4
+            0x0090, 0x0500, // add-int v0, v0, v5
+            0x0090, 0x0600, // add-int v0, v0, v6
+            0x0090, 0x0700, // add-int v0, v0, v7
             0x000f, // return v0
         ],
     };
@@ -822,7 +822,7 @@ pub fn build_exceptions_dex() -> Result<Vec<u8>> {
         insns: vec![
             0x0013, 7, // const/16 v0, #7
             0x0113, 0, // const/16 v1, #0
-            0x0093, 0, 1, // div-int v0, v0, v1 -> throws, escapes
+            0x0093, 0x0100, // div-int v0, v0, v1 -> throws, escapes (23x packed)
             0x000e, // return-void
         ],
     };

@@ -25,6 +25,7 @@ pub const CONST_HIGH16: u8 = 0x15;
 pub const CONST_WIDE_16: u8 = 0x16;
 pub const CONST_WIDE_32: u8 = 0x17;
 pub const CONST_WIDE: u8 = 0x18;
+pub const CONST_WIDE_HIGH16: u8 = 0x19;
 pub const CONST_STRING: u8 = 0x1a;
 pub const CONST_STRING_JUMBO: u8 = 0x1b;
 pub const CONST_CLASS: u8 = 0x1c;
