@@ -2,13 +2,27 @@
 
 NekoDroid's browser APK path is a constrained HLE Dalvik runner. It is not full Android.
 
-## Supported now (Milestone 16)
+## Supported now (Milestone 17)
 
 | APK | Notes |
 |-----|-------|
 | `testdata/editor.apk` | Editor 1.98 (milestone 15) gains its **options menu** in milestone 16: the runner now drives `onCreateOptionsMenu` + `onPrepareOptionsMenu` (37 XML-inflated entries; prepare populates the charset/typeface submenus to 85 entries and checks the current settings), and menu selection dispatches `onOptionsItemSelected` — Highlight toggles its checked state across two selections, About opens its dialog. With `Build.VERSION.SDK_INT` now honestly 35, the first run also shows Editor's "Access all files" rationale dialog (dismissed with Cancel in the test). Still unreachable: file open/save flows (implicit intents / Storage Access Framework). Verified by the extended Rust test `thirdparty_editor_apk_launches_and_counts_words` |
-| `testdata/coffee.apk` | **The first third-party Kotlin APK** (milestone 16): **Coffee 2.27** by Mueller Matthias (`com.github.muellerma.coffee`, GPL-3.0, 2,798,019 bytes from F-Droid; single `classes.dex`, no native libraries, no Play Services; Kotlin stdlib + AndroidX AppCompat in the DEX). The Kotlin stdlib initialises end-to-end, the manifest's `CoffeeApplication` is created, and `MainActivity.onCreate` runs through ComponentActivity/FragmentActivity/AppCompatActivity construction, the AppCompat delegate, FragmentManager `dispatchCreate` and ViewBinding inflation — stopping at AppCompat's Theme.AppCompat check in `createSubDecor`, the documented theme-resolution wall. Verified by the Rust test `thirdparty_coffee_kotlin_apk_reaches_appcompat_theme_wall` |
-| `testdata/diary.apk` | **A third third-party APK** (milestone 16): **Diary 1.105** by Bill Farmer (`org.billthefarmer.diary`, GPL-3.0, 238,619 bytes from F-Droid; single `classes.dex`, no native libraries). `onCreate` inflates the full first screen (ViewSwitchers, entry EditText, MarkdownView), initialises its date through the real Calendar/DateFormat model, and stops inside the bundled flexmark MarkdownView on an unmodelled ServiceLoader-discovered option (`linkTypes must not be null`). Verified by the Rust test `thirdparty_diary_apk_launches_to_markdown_wall` |
+| `testdata/coffee.apk` | **The first third-party Kotlin APK**: **Coffee 2.27** by Mueller Matthias (`com.github.muellerma.coffee`, GPL-3.0, 2,798,019 bytes from F-Droid; single `classes.dex`, no native libraries, no Play Services; Kotlin stdlib + AndroidX AppCompat in the DEX). Milestone 16 stopped at AppCompat's Theme.AppCompat check; milestone 17 models theme resolution for real (arsc style bags, parent chains, `?attr` resolution, value-backed TypedArrays, platform drawable classes), and the launch now **completes with no uncaught exception**: the AppCompat sub-decor inflates (Toolbar included), ViewBinding binds `activity_main`, and the first screen renders ("Turned off", "Toggle Coffee", "Add tile", "Settings", …). The toggle button's listener accepts clicks; the state flip itself is driven by `CoffeeService`, which is not executed yet. One contained fault remains in `CoffeeApplication.onCreate`'s `PreferenceManager.setDefaultValues` (preference inflation, undiagnosed). Verified by the Rust test `thirdparty_coffee_kotlin_apk_renders_first_screen` |
+| `testdata/diary.apk` | **A third third-party APK**: **Diary 1.105** by Bill Farmer (`org.billthefarmer.diary`, GPL-3.0, 238,619 bytes from F-Droid; single `classes.dex`, no native libraries). Milestone 17 corrects the milestone-16 diagnosis: the markdown engine is **commonmark-java + autolink** (not flexmark), the APK has no `META-INF/services`/ServiceLoader usage at all, and the wall was an unmodelled `java.util.EnumSet`. With EnumSet, LinkedHashSet, ServiceLoader, the in-memory `java.io` layer and AssetManager in place, the launch **completes with no uncaught exception**: onCreate/onResume run, the options menu is created (18 items), the missing-entry `FileNotFoundException` is caught by the app itself, and the first screen renders the bundled `assets/help.md` parsed by the real commonmark engine. Verified by the Rust test `thirdparty_diary_apk_launches_and_renders_help` |
+
+Milestone 17 adds **AppCompat theme resolution and the
+`java.io`/ServiceLoader layer**: arsc style bags + parent
+chains behind value-backed `obtainStyledAttributes`;
+PhoneWindow's decor model; DEX widget inflation
+constructors; `EnumSet`/`LinkedHashSet`; `ServiceLoader`
+over `META-INF/services` with synchronous provider
+construction; an in-memory file store behind the
+`java.io` stream/reader/writer family; and `AssetManager`
+over the APK's assets. Coffee and Diary both launch to
+rendered first screens (see their rows above). The ranked
+remaining blockers (services, preference screens, native
+libraries, implicit intents/SAF, SQLite, canvas/WebView
+engines) are in MILESTONE.md.
 
 Milestone 16 adds **options menus and the Kotlin launch
 path**: a real HLE Menu/MenuItem model (XML inflation +

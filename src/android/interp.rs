@@ -58,6 +58,13 @@ pub struct Vm {
     /// thread. A recursive initialization request for one of these
     /// returns immediately, which is ART's same-thread rule.
     initializing: std::collections::HashSet<String>,
+    /// Re-entrancy guard for `drain_view_inits` (fork milestone
+    /// 17): a widget constructor that itself inflates a layout
+    /// queues more inits; the outer drain loop picks them up.
+    draining_view_inits: bool,
+    /// Re-entrancy guard for `drain_sync_inits` (fork milestone
+    /// 17), the ServiceLoader provider-constructor drain.
+    draining_sync_inits: bool,
 }
 
 impl Vm {
@@ -81,6 +88,8 @@ impl Vm {
             steps: 0,
             initialized: std::collections::HashSet::new(),
             initializing: std::collections::HashSet::new(),
+            draining_view_inits: false,
+            draining_sync_inits: false,
         }
     }
 
@@ -209,6 +218,215 @@ impl Vm {
         self.initializing.remove(class);
         self.initialized.insert(class.to_string());
         Ok(())
+    }
+
+    /// Run the queued inflation constructors (fork milestone 17).
+    ///
+    /// When the host inflates a compiled layout, views whose
+    /// class the app's DEX defines are queued in
+    /// `host.pending_view_inits` — on a real device,
+    /// `LayoutInflater` runs each widget's
+    /// `(Context, AttributeSet)` constructor reflectively during
+    /// inflation, and the class's own methods rely on the fields
+    /// it initialises. The drain runs synchronously at the invoke
+    /// boundary where inflation happened (the caller continues on
+    /// the same stack right after), executing each constructor
+    /// re-entrantly the way `ensure_initialized` runs `<clinit>`.
+    /// A constructor that faults halts the VM with the fault —
+    /// the same outcome as a crashing widget constructor on a
+    /// device, unless the app's own code catches it on the way
+    /// out (the handler search sees the real stack).
+    fn drain_view_inits(&mut self) {
+        if self.draining_view_inits || self.host.pending_view_inits.is_empty() {
+            return;
+        }
+        self.draining_view_inits = true;
+        while !self.host.pending_view_inits.is_empty() && !self.halted {
+            let batch = std::mem::take(&mut self.host.pending_view_inits);
+            for (view, set) in batch {
+                if self.halted {
+                    break;
+                }
+                self.run_view_init(view, set);
+            }
+        }
+        self.draining_view_inits = false;
+    }
+
+    /// Execute one inflated view's constructor (see
+    /// `drain_view_inits`). Constructor selection mirrors
+    /// `LayoutInflater`: `(Context, AttributeSet)` first, then
+    /// the three-argument form with a zero default style, then
+    /// `(Context)`. Views whose class has no such constructor
+    /// (or is not in the DEX at all) are skipped — the host's
+    /// model of the widget stands.
+    fn run_view_init(&mut self, view: Value, set: Value) {
+        let Some(class) = self.host.class_of(view) else {
+            return;
+        };
+        if self.dex.class_def(&class).is_none() {
+            return;
+        }
+        const FORMS: [&[&str]; 3] = [
+            &["Landroid/content/Context;", "Landroid/util/AttributeSet;"],
+            &[
+                "Landroid/content/Context;",
+                "Landroid/util/AttributeSet;",
+                "I",
+            ],
+            &["Landroid/content/Context;"],
+        ];
+        let mut found: Option<(u32, usize)> = None;
+        for (form, params) in FORMS.iter().enumerate() {
+            for (i, m) in self.dex.methods.iter().enumerate() {
+                if m.class == class
+                    && m.name == "<init>"
+                    && m.proto.parameters.iter().map(|s| s.as_str()).collect::<Vec<_>>()
+                        == *params
+                {
+                    found = Some((i as u32, form));
+                    break;
+                }
+            }
+            if found.is_some() {
+                break;
+            }
+        }
+        let Some((midx, form)) = found else { return };
+        let Some(code) = find_encoded(&self.dex, midx).and_then(|em| em.code.clone())
+        else {
+            return;
+        };
+        let _ = self.ensure_initialized(&class);
+        if self.halted {
+            return;
+        }
+        let ctx = self
+            .host
+            .activity_stack
+            .last()
+            .map(|s| s.activity)
+            .or(self.host.application)
+            .unwrap_or(Value::Obj(0));
+        if ctx == Value::Obj(0) {
+            return;
+        }
+        let mut args = vec![view, ctx];
+        if form != 2 {
+            args.push(set);
+        }
+        if form == 1 {
+            args.push(Value::Int(0));
+        }
+        let depth = self.stack.len();
+        if self.push_frame(midx, code, &args, 0).is_err() {
+            return;
+        }
+        let mut budget: u64 = 0;
+        while self.stack.len() > depth && !self.halted {
+            match self.step() {
+                Ok(_) => {}
+                Err(e) => {
+                    self.halted = true;
+                    if self.halt_reason.is_none() {
+                        self.halt_reason = Some(format!(
+                            "inflation constructor of {} failed: {e}",
+                            crate::android::hle::dotted_name(&class)
+                        ));
+                    }
+                    break;
+                }
+            }
+            budget += 1;
+            if budget > 1_000_000 {
+                self.halted = true;
+                self.halt_reason = Some(format!(
+                    "inflation constructor of {} did not terminate",
+                    crate::android::hle::dotted_name(&class)
+                ));
+                break;
+            }
+        }
+        // The benign empty-stack stop (see `ensure_initialized`):
+        // a constructor that ran to completion is not a failure.
+        if self.halt_reason.is_none() && self.stack.len() == depth {
+            self.halted = false;
+        }
+    }
+
+    /// Run the constructors queued by `ServiceLoader` iteration
+    /// (fork milestone 17): the host allocates each provider
+    /// instance at `next()` and queues `(class, instance)` in
+    /// `pending_sync_inits`; the provider's no-arg constructor
+    /// must have run before the caller uses the instance, which
+    /// is `ServiceLoader`'s contract. Same re-entrant pattern as
+    /// `drain_view_inits`. A provider class with no DEX no-arg
+    /// constructor is skipped (its instance stands as allocated).
+    fn drain_sync_inits(&mut self) {
+        if self.draining_sync_inits || self.host.pending_sync_inits.is_empty() {
+            return;
+        }
+        self.draining_sync_inits = true;
+        while let Some((class, instance)) = self.host.pending_sync_inits.pop_front() {
+            if self.halted {
+                break;
+            }
+            self.run_sync_init(&class, instance);
+        }
+        self.draining_sync_inits = false;
+    }
+
+    /// Execute one provider's no-arg `<init>` (see
+    /// `drain_sync_inits`).
+    fn run_sync_init(&mut self, class: &str, instance: Value) {
+        let mut found: Option<u32> = None;
+        for (i, m) in self.dex.methods.iter().enumerate() {
+            if m.class == class && m.name == "<init>" && m.proto.parameters.is_empty() {
+                found = Some(i as u32);
+                break;
+            }
+        }
+        let Some(midx) = found else { return };
+        let Some(code) = find_encoded(&self.dex, midx).and_then(|em| em.code.clone())
+        else {
+            return;
+        };
+        let _ = self.ensure_initialized(class);
+        if self.halted {
+            return;
+        }
+        let depth = self.stack.len();
+        if self.push_frame(midx, code, &[instance], 0).is_err() {
+            return;
+        }
+        let mut budget: u64 = 0;
+        while self.stack.len() > depth && !self.halted {
+            match self.step() {
+                Ok(_) => {}
+                Err(e) => {
+                    self.halted = true;
+                    if self.halt_reason.is_none() {
+                        self.halt_reason = Some(format!(
+                            "ServiceLoader provider constructor of {} failed: {e}",
+                            crate::android::hle::dotted_name(class)
+                        ));
+                    }
+                    break;
+                }
+            }
+            budget += 1;
+            if budget > 1_000_000 {
+                self.halted = true;
+                self.halt_reason = Some(format!(
+                    "ServiceLoader provider constructor of {} did not terminate",
+                    crate::android::hle::dotted_name(class)
+                ));
+                break;
+            }
+        }
+        if self.halt_reason.is_none() && self.stack.len() == depth {
+            self.halted = false;
+        }
     }
 
     /// Convert a `static_values` entry into a runtime value. Only
@@ -1138,9 +1356,21 @@ impl Vm {
             | opcodes::SGET_BYTE
             | opcodes::SGET_CHAR
             | opcodes::SGET_SHORT => {
+                let static_obj = if op == opcodes::SGET_OBJECT {
+                    self.dex.fields.get(insn.b as usize).and_then(|f| {
+                        let (c, n) = (f.class.clone(), f.name.clone());
+                        self.host.framework_static_object(&c, &n)
+                    })
+                } else {
+                    None
+                };
                 let v = if op == opcodes::SGET_OBJECT && self.is_system_out(insn.b) {
                     // System.out has no <clinit> here; hand out a PrintStream.
                     self.host.alloc_instance("Ljava/io/PrintStream;".into())
+                } else if let Some(o) = static_obj {
+                    // A framework singleton served by the host
+                    // (WindowInsets.CONSUMED, fork milestone 17).
+                    o
                 } else if let Some(c) = self.framework_static_int(insn.b) {
                     // A framework class's compile-time constant
                     // (Activity.RESULT_OK, Toast.LENGTH_SHORT, …):
@@ -2041,6 +2271,44 @@ impl Vm {
             }
         }
 
+        // Activity entry points that library activities override
+        // in DEX code (fork milestone 17): `AppCompatActivity`
+        // implements `setContentView` / `findViewById` by
+        // delegating to its AppCompat delegate — the sub-decor is
+        // only built, and the view only lands in the sub-decor's
+        // content parent, if that DEX code runs. The host's
+        // generic Activity handling would claim the call first
+        // and the delegate would never see it (Coffee's content
+        // view never reached its ContentFrameLayout). So for
+        // these two names, a concrete DEX implementation on the
+        // receiver's own hierarchy wins over the HLE; plain
+        // framework activities have none and keep the HLE path.
+        // (invoke-super is excluded: it must start resolution at
+        // the caller's superclass, which is the normal path's
+        // business.)
+        if matches!(
+            insn.op,
+            opcodes::INVOKE_VIRTUAL
+                | opcodes::INVOKE_VIRTUAL_RANGE
+                | opcodes::INVOKE_INTERFACE
+                | opcodes::INVOKE_INTERFACE_RANGE
+        ) && (method.name == "setContentView" || method.name == "findViewById")
+        {
+            let recv = args.first().copied().unwrap_or(Value::Obj(0));
+            if !is_null(recv) {
+                if let Some(rc) = self.host.class_of(recv) {
+                    if let Some(em) = self.resolve_dispatch(&rc, &method) {
+                        if let Some(code) = em.code.clone() {
+                            let invoke_pc = self.stack[frame_idx].pc;
+                            self.stack[frame_idx].pc += insn.size;
+                            self.push_frame(em.method_idx, code, &args, invoke_pc)?;
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+        }
+
         if let Some(ret) = self.host.try_invoke(&method, &hle_args) {
             // An HLE method may have raised (e.g. String.charAt out of
             // range): dispatch before the caller advances, with the
@@ -2052,6 +2320,22 @@ impl Vm {
             }
             self.result = ret;
             self.stack[frame_idx].pc += insn.size;
+            // Inflation constructors (fork milestone 17): if the
+            // HLE call just inflated views of DEX-defined widget
+            // classes, their constructors run now, before the
+            // caller continues — LayoutInflater runs them during
+            // inflation on a real device. The constructors' own
+            // execution overwrites `self.result`, so the invoke's
+            // result is restored afterwards for the caller's
+            // move-result.
+            let saved_result = self.result;
+            self.drain_view_inits();
+            // ServiceLoader provider constructors (fork milestone
+            // 17): an HLE `next()` may have queued provider
+            // instances whose constructors must run before the
+            // caller uses them.
+            self.drain_sync_inits();
+            self.result = saved_result;
             return Ok(());
         }
 
@@ -3358,6 +3642,32 @@ fn fcmp(x: f64, y: f64, nan_is_greater: bool) -> i32 {
 /// own `super_class_idx` instead (see `Vm::parent_of`).
 fn builtin_parent(class: &str) -> Option<&'static str> {
     Some(match class {
+        // Platform drawable classes (fork milestone 17): the
+        // host's Drawable handles report these as their class —
+        // the class AOSP's `Resources.getDrawable` inflation
+        // would have produced for the resource — so the whole
+        // family must resolve to `Drawable` for instanceof and
+        // dispatch. (AnimatedVectorDrawable extends VectorDrawable
+        // on the platform.)
+        "Landroid/graphics/drawable/VectorDrawable;" => {
+            "Landroid/graphics/drawable/Drawable;"
+        }
+        "Landroid/graphics/drawable/AnimatedVectorDrawable;" => {
+            "Landroid/graphics/drawable/VectorDrawable;"
+        }
+        "Landroid/graphics/drawable/GradientDrawable;"
+        | "Landroid/graphics/drawable/StateListDrawable;"
+        | "Landroid/graphics/drawable/LayerDrawable;"
+        | "Landroid/graphics/drawable/BitmapDrawable;"
+        | "Landroid/graphics/drawable/RippleDrawable;"
+        | "Landroid/graphics/drawable/InsetDrawable;"
+        | "Landroid/graphics/drawable/ClipDrawable;"
+        | "Landroid/graphics/drawable/RotateDrawable;"
+        | "Landroid/graphics/drawable/ScaleDrawable;"
+        | "Landroid/graphics/drawable/TransitionDrawable;"
+        | "Landroid/graphics/drawable/ColorDrawable;" => {
+            "Landroid/graphics/drawable/Drawable;"
+        }
         "Ljava/lang/Throwable;" => "Ljava/lang/Object;",
         "Ljava/lang/Error;" => "Ljava/lang/Throwable;",
         "Ljava/lang/Exception;" => "Ljava/lang/Throwable;",
@@ -3384,6 +3694,23 @@ fn builtin_parent(class: &str) -> Option<&'static str> {
         }
         "Ljava/lang/ClassNotFoundException;" => "Ljava/lang/Exception;",
         "Ljava/io/IOException;" => "Ljava/lang/Exception;",
+        // The io exception family (fork milestone 17): without
+        // FileNotFoundException's link, `catch (Exception)` in
+        // app code could not match the exception a missing diary
+        // entry file raises — it escaped as uncaught.
+        "Ljava/io/FileNotFoundException;" => "Ljava/io/IOException;",
+        "Ljava/io/EOFException;" => "Ljava/io/IOException;",
+        "Ljava/io/InterruptedIOException;" => "Ljava/io/IOException;",
+        "Ljava/io/UnsupportedEncodingException;" => "Ljava/io/IOException;",
+        "Ljava/lang/SecurityException;" => "Ljava/lang/RuntimeException;",
+        "Ljava/lang/NegativeArraySizeException;" => {
+            "Ljava/lang/RuntimeException;"
+        }
+        "Ljava/lang/LinkageError;" => "Ljava/lang/Error;",
+        "Ljava/lang/NoClassDefFoundError;" => "Ljava/lang/LinkageError;",
+        "Ljava/lang/ExceptionInInitializerError;" => {
+            "Ljava/lang/LinkageError;"
+        }
         // Core library chain (milestone 11): wrappers, collections.
         "Ljava/lang/Number;" => "Ljava/lang/Object;",
         "Ljava/lang/Integer;" => "Ljava/lang/Number;",
@@ -3409,6 +3736,7 @@ fn builtin_parent(class: &str) -> Option<&'static str> {
         "Ljava/util/regex/Pattern;" => "Ljava/lang/Object;",
         "Ljava/util/regex/Matcher;" => "Ljava/lang/Object;",
         "Ljava/util/HashSet;" => "Ljava/util/AbstractSet;",
+        "Ljava/util/LinkedHashSet;" => "Ljava/util/HashSet;",
         "Ljava/util/AbstractMap;" => "Ljava/lang/Object;",
         "Ljava/util/HashMap;" => "Ljava/util/AbstractMap;",
         "Ljava/util/LinkedHashMap;" => "Ljava/util/HashMap;",
@@ -3445,6 +3773,64 @@ fn builtin_parent(class: &str) -> Option<&'static str> {
         "Landroid/widget/EditText;" => "Landroid/widget/TextView;",
         "Landroid/widget/LinearLayout;" => "Landroid/view/ViewGroup;",
         "Landroid/widget/FrameLayout;" => "Landroid/view/ViewGroup;",
+        // The rest of the framework view family (fork milestone
+        // 17): `instanceof ViewGroup` / `instanceof TextView`
+        // checks by library code (ViewBinding's
+        // findChildViewById above all) need the real chains —
+        // without ScrollView's, a ScrollView root read as a leaf
+        // and every child lookup missed.
+        "Landroid/widget/ScrollView;" => "Landroid/widget/FrameLayout;",
+        "Landroid/widget/HorizontalScrollView;" => {
+            "Landroid/widget/FrameLayout;"
+        }
+        "Landroid/widget/RelativeLayout;" => "Landroid/view/ViewGroup;",
+        "Landroid/widget/GridLayout;" => "Landroid/view/ViewGroup;",
+        "Landroid/widget/TableLayout;" => "Landroid/widget/LinearLayout;",
+        "Landroid/widget/TableRow;" => "Landroid/widget/LinearLayout;",
+        "Landroid/widget/RadioGroup;" => "Landroid/widget/LinearLayout;",
+        "Landroid/widget/NumberPicker;" => "Landroid/widget/LinearLayout;",
+        "Landroid/widget/SearchView;" => "Landroid/widget/LinearLayout;",
+        "Landroid/widget/DatePicker;" => "Landroid/widget/FrameLayout;",
+        "Landroid/widget/TimePicker;" => "Landroid/widget/FrameLayout;",
+        "Landroid/widget/CalendarView;" => "Landroid/widget/FrameLayout;",
+        "Landroid/widget/MediaController;" => "Landroid/widget/FrameLayout;",
+        "Landroid/widget/ViewAnimator;" => "Landroid/widget/FrameLayout;",
+        "Landroid/widget/ViewSwitcher;" => "Landroid/widget/ViewAnimator;",
+        "Landroid/widget/ViewFlipper;" => "Landroid/widget/ViewAnimator;",
+        "Landroid/widget/ImageSwitcher;" => "Landroid/widget/ViewSwitcher;",
+        "Landroid/widget/TextSwitcher;" => "Landroid/widget/ViewSwitcher;",
+        "Landroid/widget/AbsoluteLayout;" => "Landroid/view/ViewGroup;",
+        "Landroid/webkit/WebView;" => "Landroid/widget/AbsoluteLayout;",
+        "Landroid/widget/Toolbar;" => "Landroid/view/ViewGroup;",
+        "Landroid/widget/ImageView;" => "Landroid/view/View;",
+        "Landroid/widget/ImageButton;" => "Landroid/widget/ImageView;",
+        "Landroid/widget/CompoundButton;" => "Landroid/widget/Button;",
+        "Landroid/widget/CheckBox;" => "Landroid/widget/CompoundButton;",
+        "Landroid/widget/RadioButton;" => "Landroid/widget/CompoundButton;",
+        "Landroid/widget/Switch;" => "Landroid/widget/CompoundButton;",
+        "Landroid/widget/ToggleButton;" => "Landroid/widget/CompoundButton;",
+        "Landroid/widget/AutoCompleteTextView;" => "Landroid/widget/EditText;",
+        "Landroid/widget/MultiAutoCompleteTextView;" => {
+            "Landroid/widget/AutoCompleteTextView;"
+        }
+        "Landroid/widget/CheckedTextView;" => "Landroid/widget/TextView;",
+        "Landroid/widget/Chronometer;" => "Landroid/widget/TextView;",
+        "Landroid/widget/TextClock;" => "Landroid/widget/TextView;",
+        "Landroid/widget/ProgressBar;" => "Landroid/view/View;",
+        "Landroid/widget/AbsSeekBar;" => "Landroid/widget/ProgressBar;",
+        "Landroid/widget/SeekBar;" => "Landroid/widget/AbsSeekBar;",
+        "Landroid/widget/RatingBar;" => "Landroid/widget/AbsSeekBar;",
+        "Landroid/widget/AbsSpinner;" => "Landroid/widget/AdapterView;",
+        "Landroid/widget/Spinner;" => "Landroid/widget/AbsSpinner;",
+        "Landroid/widget/GridView;" => "Landroid/widget/AbsListView;",
+        "Landroid/widget/ExpandableListView;" => "Landroid/widget/ListView;",
+        "Landroid/widget/Space;" => "Landroid/view/View;",
+        "Landroid/view/ViewStub;" => "Landroid/view/View;",
+        "Landroid/view/SurfaceView;" => "Landroid/view/View;",
+        "Landroid/widget/VideoView;" => "Landroid/view/SurfaceView;",
+        "Landroid/content/res/AssetManager$AssetInputStream;" => {
+            "Ljava/io/InputStream;"
+        }
         // List widget chain (milestone 12): setAdapter lives on
         // AbsListView, so hierarchy walks from a ListView receiver
         // must pass through it and AdapterView to ViewGroup.
@@ -3466,6 +3852,14 @@ fn builtin_parent(class: &str) -> Option<&'static str> {
 /// `instance-of` / `check-cast` / catch matching are tabulated.
 fn builtin_interfaces(class: &str) -> &'static [&'static str] {
     match class {
+        // The host's parser objects ARE XmlResourceParsers, and
+        // XmlResourceParser extends XmlPullParser (fork
+        // milestone 17) — AppCompat checks `instanceof
+        // XmlPullParser` on the objects `Resources.getXml` hands
+        // out.
+        "Landroid/content/res/XmlResourceParser;" => {
+            &["Lorg/xmlpull/v1/XmlPullParser;"]
+        }
         "Ljava/lang/String;" => &[
             "Ljava/lang/CharSequence;",
             "Ljava/io/Serializable;",
@@ -3519,7 +3913,7 @@ fn builtin_interfaces(class: &str) -> &'static [&'static str] {
             "Ljava/lang/Cloneable;",
             "Ljava/io/Serializable;",
         ],
-        "Ljava/util/HashSet;" => &[
+        "Ljava/util/HashSet;" | "Ljava/util/LinkedHashSet;" => &[
             "Ljava/util/Set;",
             "Ljava/lang/Cloneable;",
             "Ljava/io/Serializable;",

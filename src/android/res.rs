@@ -17,8 +17,19 @@
 
 use std::collections::HashMap;
 
-use crate::apkrt::arsc::ResTable;
-use crate::apkrt::binxml::{self, XmlElement};
+use crate::apkrt::arsc::{EntryValue, ResTable};
+use crate::apkrt::binxml::{self, ResValue, XmlElement};
+
+/// A parsed style bag (fork milestone 17): the entries of a
+/// `Complex` resource — a style's attribute → value map plus its
+/// declared parent style ID (0 when the bag declares none, in
+/// which case the dotted-name rule supplies the parent; see
+/// [`Resources::style_parent`]).
+#[derive(Debug, Clone)]
+pub struct StyleBag {
+    pub parent: u32,
+    pub entries: Vec<(u32, ResValue)>,
+}
 
 #[derive(Debug)]
 pub struct Resources {
@@ -64,9 +75,104 @@ impl Resources {
         self.table.id_of(type_name, key)
     }
 
+    /// The style bag a style resource ID holds (fork milestone
+    /// 17), from the best-matching configuration. `None` when the
+    /// ID is not a bag entry (a simple value, or unknown).
+    /// The raw table entry for an ID, cloned (fork milestone
+    /// 17: `Resources.getValue` needs the uninterpreted value).
+    pub fn entry_value(&self, id: u32) -> Option<EntryValue> {
+        self.table.entry(id).cloned()
+    }
+
+    pub fn style_bag(&self, id: u32) -> Option<StyleBag> {
+        match self.table.entry(id)? {
+            EntryValue::Complex { parent, map } => Some(StyleBag {
+                parent: *parent,
+                entries: map.clone(),
+            }),
+            EntryValue::Simple(_) => None,
+        }
+    }
+
+    /// A style's parent style ID (fork milestone 17): the bag's
+    /// declared parent when it has one; otherwise the implicit
+    /// parent the Android build tools imply from the dotted style
+    /// name (`Theme.AppCompat.Light` → `Theme.AppCompat`), looked
+    /// up in the same table. 0 when there is no parent.
+    pub fn style_parent(&self, id: u32) -> u32 {
+        if let Some(bag) = self.style_bag(id) {
+            if bag.parent != 0 {
+                return bag.parent;
+            }
+        }
+        let Some((ty, name)) = self.name_of(id) else {
+            return 0;
+        };
+        if ty != "style" {
+            return 0;
+        }
+        let Some(dot) = name.rfind('.') else {
+            return 0;
+        };
+        self.id_of("style", &name[..dot]).unwrap_or(0)
+    }
+
+    /// The style IDs of a style's full ancestry (fork milestone
+    /// 17), the style itself first, then its parent, grandparent,
+    /// … following declared and implicit parents. Cycle-safe: a
+    /// style that (transitively) parents itself stops the walk.
+    pub fn style_chain(&self, id: u32) -> Vec<u32> {
+        let mut chain = Vec::new();
+        let mut cur = id;
+        while cur != 0 && !chain.contains(&cur) {
+            chain.push(cur);
+            cur = self.style_parent(cur);
+        }
+        chain
+    }
+
+    /// Follow a value's reference chain (`@color/…` pointing at
+    /// another entry) to the concrete value it names.
+    pub fn resolve_value(&self, v: ResValue) -> ResValue {
+        self.table.resolve(v)
+    }
+
+    /// The string-pool string at `idx` — the payload of a
+    /// `TYPE_STRING` value.
+    pub fn pool_string(&self, idx: u32) -> Option<String> {
+        self.table.values.get(idx as usize).cloned()
+    }
+
+    /// Format any resource value the way `Resources.getString`
+    /// would surface it (strings from the pool, other types via
+    /// the table's formatter).
+    pub fn value_string(&self, v: ResValue) -> Option<String> {
+        let v = self.resolve_value(v);
+        if v.ty == binxml::TYPE_STRING {
+            self.pool_string(v.data)
+        } else {
+            Some(crate::apkrt::arsc::format_value(v))
+        }
+    }
+
     /// Parse the compiled layout XML a layout resource ID points to.
     pub fn layout(&self, id: u32) -> Option<XmlElement> {
         self.xml_file(id)
+    }
+
+    /// The compiled XML tree any file-backed resource ID points
+    /// to (fork milestone 17): layouts for inflation, but also
+    /// the documents `Resources.getLayout` / `getXml` hand to an
+    /// `XmlResourceParser`.
+    pub fn xml(&self, id: u32) -> Option<XmlElement> {
+        self.xml_file(id)
+    }
+
+    /// The APK-relative file path a file-backed resource ID
+    /// points to, if any (fork milestone 17: drawable inflation
+    /// decides BitmapDrawable-vs-XML from this).
+    pub fn file_path(&self, id: u32) -> Option<String> {
+        self.table.file_path(id, false)
     }
 
     /// Parse the compiled menu XML a menu resource ID points to

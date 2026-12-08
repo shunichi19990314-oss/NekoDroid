@@ -1617,3 +1617,259 @@ runtime does not model. Pinned by
   `java.io` streams, and re-run Diary.
 - `java.util.TreeSet`; `MethodHandles.Lookup` — unchanged
   from before.
+
+## Milestone 17 — AppCompat theme resolution; Coffee renders, Diary renders
+
+Both milestone-16 walls fell. **Coffee** (Kotlin/AppCompat)
+now launches to completion and renders its real first screen;
+**Diary** (Java) launches to completion and renders its
+bundled help through its real markdown engine. Tests: 258 →
+**258 passing** (the two third-party regression tests were
+renamed and re-pinned at the new furthest points; the suite
+grew no net count because both replaced their predecessors),
+`npm run build` passes.
+
+### Theme resolution — what's modelled
+
+- **arsc style bags**: the resource table's complex entries
+  are read as style bags (parent reference + attribute →
+  typed value map). Style ancestry resolves the declared
+  parent first, then the dotted-name implicit parent
+  (`Theme.AppCompat.Light` → `Theme.AppCompat`), cycle-safe.
+- **Manifest themes**: the binary manifest's
+  `application@android:theme`, per-activity themes and
+  `uses-sdk@targetSdkVersion` are extracted at load and seed
+  the host.
+- **`Resources.Theme` objects** with an applied-style list;
+  `Context.getTheme()` returns the context's theme (the
+  application/activity theme applied), `setTheme` and
+  `ContextThemeWrapper` (both constructor forms, `getTheme`,
+  `setTheme`, `getBaseContext`) follow the platform contract:
+  a wrapper's theme is its base context's theme plus its own
+  style.
+- **`obtainStyledAttributes`** returns a `TypedArray` backed
+  by real resolution, in Android's precedence order: the
+  attribute set's own values → the set's `style` reference →
+  the `defStyleAttr` theme style → the `defStyleRes` style →
+  the theme. `?attr/…` references chase through the theme
+  (last-applied style wins); references keep their resource
+  ID; strings materialise from the pool. All `TypedArray`
+  getters (boolean/int/float/color/dimension — dp scaled by
+  the emulated 2.0 density — resource ID, string, drawable,
+  fraction, value-into-`TypedValue`) read the resolved values.
+- **`TypedValue` field reads** are served from the value a
+  `getValue` call filled; **`ApplicationInfo`** fields
+  (`targetSdkVersion` from the manifest, package/process
+  names, dirs) are served likewise — AppCompat's
+  `ActionBarPolicy` branches on the real targetSdk (34).
+- **`Resources.getDrawable`** returns platform-class drawable
+  handles: the class is chosen from the resource itself
+  (vector XML → `android.graphics.drawable.VectorDrawable`,
+  shape → `GradientDrawable`, selector → `StateListDrawable`,
+  colour → `ColorDrawable`, raster → `BitmapDrawable`, …).
+  On API ≥ 24 (this host reports 35) AppCompat registers no
+  vector delegate and expects exactly this platform
+  inflation; its `checkVectorDrawableSetup` accepts the
+  result.
+
+### Theme resolution — what's NOT modelled
+
+- **Configuration-qualified variants** (night mode, locales,
+  densities): the table's default entry always wins.
+- **Framework `android:` styles** are not in the APK's table,
+  so ancestry chains end at framework IDs (`0x0103…`). This
+  does not affect AppCompat checks: AppCompat's themes are
+  the app's own resources.
+- `Theme.applyStyle`'s force flag is simplified (styles
+  append; later styles win per attribute, which is the
+  observable part for resolution).
+- Attribute *defaults from the framework* (e.g. a platform
+  theme's `colorPrimary`) do not exist here; an attribute no
+  style in the chain defines resolves as absent, as it would
+  for an app theme that never sets it.
+
+### The machinery the theme path turned out to need
+
+Getting `createSubDecor` to *finish* (not just pass the
+theme check) required a slice of the real window/view
+system, all generic:
+
+- **Inflation constructors**: layouts queue every view whose
+  class is not a framework class; the interpreter runs its
+  DEX constructor (LayoutInflater's selection order:
+  `(Context, AttributeSet)`, then the 3-arg form, then
+  `(Context)`) synchronously after the inflating call —
+  AppCompat's widgets initialise their helpers there, and
+  MaterialButton's constructor reads its styled attributes
+  from the queued `AttributeSet` (an XmlParser over the
+  element). A drain bug that clobbered the caller's
+  `move-result` was found and fixed (results are saved and
+  restored around drains).
+- **A side field store** for host-modelled objects: a DEX
+  widget subclass converted by its framework superclass
+  constructor (AppCompatTextView & friends) keeps its fields
+  in `extra_fields` instead of losing them.
+- **PhoneWindow's decor model**: `getDecorView` materialises
+  the decor with its `android.R.id.content` parent, tracked
+  per window (AppCompat retires that ID to −1, so it cannot
+  be found by search later); `Window.setContentView` installs
+  into the tracked parent. `Window.findViewById` searches the
+  decor.
+- **DEX-first dispatch for `Activity.setContentView` /
+  `findViewById`**: AppCompatActivity overrides both; the
+  host's generic Activity shortcut used to claim the call, so
+  the delegate never saw it and the content view never
+  reached the sub-decor's ContentFrameLayout.
+- **`LayoutInflater.inflate` claims only its own class** —
+  it previously answered *any* `inflate` whose first argument
+  was the inflater, including the static
+  `ActivityMainBinding.inflate(inflater, …)`, and returned a
+  bare FrameLayout as the "binding".
+- **View inflation fidelity**: a fully-qualified tag *is* the
+  class (Toolbar inflated as the framework Toolbar before,
+  and AppCompat rightly rejected it); `<include>` splices the
+  referenced layout in place; the framework view hierarchy
+  table was completed (without `ScrollView → FrameLayout`,
+  `instanceof ViewGroup` failed on a ScrollView root and
+  ViewBinding's child search treated it as a leaf).
+- **`WindowInsets`**: the `CONSUMED` static, the `Builder`,
+  and zero-inset getters — AndroidX reads them in class
+  initialisers. **`View.getContext`** (top activity, else the
+  Application), **`View.getResources`**,
+  **`Resources.getResourceName`**, compound-drawable arrays,
+  **`getSystemService(Class)`** through the platform registry
+  names (the returned handle carries the requested class, so
+  check-casts pass), **`Collections`** singleton/empty/
+  unmodifiable factories, **`ShortcutInfo.Builder`**,
+  fluent **`Intent.addFlags`/`setFlags`**, and a small
+  **reflection slice** (`Class.getMethod` for the framework
+  methods libraries probe — currently
+  `View.makeOptionalFitsSystemWindows` — plus `Method.invoke`
+  for it; unknown methods still answer null, and supertypes
+  are not walked).
+
+### Coffee — the first screen renders
+
+Launch completes with **no uncaught exception**. The
+rendered content view text is the app's real main screen:
+
+```
+Turned off
+This app provides a tile in the quick settings (the place
+that holds the toggles for e.g. Wi-Fi and Bluetooth) that
+allows you to keep the display awake without having to
+change the device settings.
+Coffee can be stopped by clicking on the tile or the
+notification or when the screen is turned off manually.
+Toggle Coffee
+Add toggle to home screen
+Add tile
+Settings
+```
+
+The **Toggle Coffee** button's own click listener accepts a
+click without faulting; the state flip itself is driven by
+`CoffeeService`, which this runtime does not execute yet
+(services are a ranked blocker below). One contained fault
+remains from `CoffeeApplication.onCreate`:
+`PreferenceManager.setDefaultValues` faults inside
+`PreferenceInflater.createItem` (an NPE wrapped as an
+InflateException) — the runtime contains it and the launch
+proceeds, but preference-screen inflation is not yet
+diagnosed.
+
+### Diary — a diagnosis correction, then a full launch
+
+Milestone 16 reported Diary's wall as "flexmark on a
+ServiceLoader-discovered option". That was wrong on both
+counts, and milestone 17's evidence corrects it:
+
+- Diary's markdown engine is **commonmark-java + autolink**
+  (`org.commonmark` / `org.nibor.autolink`), not flexmark.
+- The APK contains **no `META-INF/services` entries and no
+  `ServiceLoader` references at all**. The null was
+  `AutolinkPostProcessor`'s constructor argument:
+  `EnumSet.of(LinkType.URL, LinkType.EMAIL)` — and
+  `java.util.EnumSet` was an unmodelled stub returning null.
+
+What Diary actually needed, all generic: **`EnumSet`** (the
+universe of an enum class is discovered by scanning for its
+constant instances; `allOf` before `<clinit>` re-scans
+lazily), **`Class.getEnumConstants`**, **`LinkedHashSet`**,
+the `Collections` factories above, the **exception
+hierarchy** completed (`FileNotFoundException → IOException`
+— without it, Diary's own `catch (Exception)` around a
+missing entry file could not match and the exception escaped
+as uncaught), a **`TextView.getLayout()`** model
+(`android.text.Layout` over hard lines — no measured width
+exists here, so no soft wrapping; Diary's cursor scrolling
+uses `getLineForOffset`/`getLineBaseline`), and the
+**in-memory `java.io` layer** below.
+
+With those, Diary's launch completes with **no uncaught
+exception**: onCreate and onResume run, the options menu is
+created (18 items), the missing-entry `FileNotFoundException`
+is caught by the app itself, and the first screen renders
+the app's bundled **help file** (`assets/help.md`, read
+through `AssetManager` → `InputStreamReader` →
+`BufferedReader.readLine`) parsed by the real commonmark
+engine — the rendered text begins `# Diary` /
+`## Android personal diary.` and runs to the full help
+document.
+
+### ServiceLoader + the in-memory file layer
+
+- **`java.util.ServiceLoader`**: providers come from the
+  APK's `META-INF/services/<interface>` entries (extracted at
+  load, comments/blank lines stripped). Iteration allocates
+  each provider instance and queues its no-arg constructor;
+  the interpreter runs queued constructors synchronously
+  before the caller continues (ServiceLoader's contract).
+  Diary's launch does not exercise it (see the correction
+  above); it is implemented for the apps that do.
+- **`java.io`**: `FileInputStream`/`FileOutputStream`
+  (truncate-on-open, append seeds the buffer),
+  `ByteArrayInputStream`/`ByteArrayOutputStream`,
+  `BufferedInputStream` (snapshots the wrapped stream's
+  remaining bytes), `BufferedOutputStream` (forwards on
+  flush/close), `InputStreamReader`/`OutputStreamWriter`,
+  `FileReader`/`FileWriter`, `BufferedReader` (with
+  `readLine`), `BufferedWriter`, `StringReader`/
+  `StringWriter` — over a host **file store**
+  (`path → bytes`) that `File.exists/isFile/length/
+  createNewFile/delete` also consult. Charsets are always
+  UTF-8. **`Context.getAssets()`** returns the shared
+  `AssetManager`; `open` serves the APK's `assets/` bytes
+  (missing names raise a catchable `FileNotFoundException`),
+  `list` names an asset directory's children.
+
+### Updated ranked blockers
+
+1. **Services** — `startService`/`startForegroundService`
+   targets are not executed (Coffee's toggle state is
+   service-driven; many apps' cores are services).
+2. **Preference screens** — `PreferenceInflater` item
+   creation faults (Coffee's contained InflateException);
+   the preference framework is only partially modelled.
+3. **Native `.so` libraries** — excluded by architecture
+   (no JNI); unchanged.
+4. **Implicit intents / Storage Access Framework** — file
+   pickers and share flows (Editor's open/save).
+5. **SQLite / Room** — no database engine slice yet.
+6. **Canvas/custom-view drawing and the WebView engine** —
+   whole subsystems, deliberately untouched (Diary's
+   MarkdownView renders text here because the app falls back
+   to its text path; its HTML/WebView path is not modelled).
+7. Layout geometry (measured sizes are 0; no soft text
+   wrapping), disk-persisted SharedPreferences, wider
+   lifecycle — fidelity items.
+
+### Next (milestone 18 candidates)
+
+- A service execution slice: instantiate the service class,
+  run `onCreate`/`onStartCommand` on `startService`, so
+  Coffee's toggle flips its state end-to-end.
+- Diagnose the `PreferenceInflater.createItem` fault and
+  drive Coffee's Settings screen.
+- `java.util.TreeSet`; `MethodHandles.Lookup` — unchanged
+  from before.

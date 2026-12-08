@@ -22,6 +22,15 @@ impl AppRuntime {
         // The package name backs Context.getPackageName() and
         // ComponentName construction (milestone 9).
         vm.host.package_name = apk.package_name.clone();
+        // Manifest themes (milestone 17): the application theme
+        // and per-activity overrides theme resolution starts from.
+        vm.host.app_theme = apk.app_theme;
+        vm.host.manifest_activity_themes = apk.activity_themes.clone();
+        vm.host.target_sdk = apk.target_sdk;
+        // ServiceLoader discovery data and bundled assets
+        // (milestone 17).
+        vm.host.service_providers = apk.service_providers.clone();
+        vm.host.assets = apk.assets.clone();
         Ok(Self { apk, vm })
     }
 
@@ -2858,24 +2867,26 @@ mod tests {
     }
 
     #[test]
-    fn thirdparty_coffee_kotlin_apk_reaches_appcompat_theme_wall() {
-        // Milestone 16: the first THIRD-PARTY KOTLIN app —
+    fn thirdparty_coffee_kotlin_apk_renders_first_screen() {
+        // Milestone 17: the first THIRD-PARTY KOTLIN app —
         // Coffee 2.27 (com.github.muellerma.coffee, GPL-3.0,
         // 2,798,019 bytes, single classes.dex, no native
         // libraries, no Play Services), from F-Droid (see
-        // testdata/README.md). The run is the milestone's Kotlin
-        // evidence: the Kotlin stdlib's <clinit> chain completes
-        // (honest Class.forName, LinkedHashMap-backed MapsKt,
-        // ThreadLocalRandom), the manifest-declared
-        // CoffeeApplication is instantiated and created, and
-        // MainActivity.onCreate runs through ComponentActivity /
-        // FragmentActivity / AppCompatActivity construction,
-        // LifecycleRegistry + ViewModelStore, the AppCompat
-        // delegate, FragmentManager dispatchCreate and
-        // ViewBinding inflation of activity_main — stopping at
-        // AppCompatDelegateImpl.createSubDecor's theme check,
-        // which needs theme/style resolution the HLE does not
-        // model (the documented wall; see MILESTONE.md).
+        // testdata/README.md). Milestone 16 stopped at
+        // AppCompatDelegateImpl.createSubDecor's theme check;
+        // milestone 17 models theme resolution for real (arsc
+        // style bags, parent chains, `?attr` resolution,
+        // TypedArray backed by resolved values), so the whole
+        // launch now completes: Kotlin stdlib initialisation,
+        // CoffeeApplication, MainActivity.onCreate through the
+        // AppCompat delegate (sub-decor with its Toolbar),
+        // ViewBinding inflation of activity_main (MaterialButton
+        // constructors included), dynamic-shortcut publishing,
+        // onResume through FragmentManager — and the first
+        // screen renders with the app's real strings. The run
+        // ends with no uncaught exception. (The toggle button's
+        // state flip itself runs through CoffeeService, which
+        // the runtime does not execute yet.)
         let bytes = std::fs::read("testdata/coffee.apk")
             .expect("testdata/coffee.apk (Coffee 2.27 from F-Droid, GPL-3.0)");
         let mut rt = AppRuntime::load(&bytes).expect("load coffee apk");
@@ -2889,7 +2900,12 @@ mod tests {
             Some("Lcom/github/muellerma/coffee/CoffeeApplication;")
         );
         rt.launch().expect("launch");
-        let _ = rt.run_batch(100_000).expect("run");
+        for _ in 0..50 {
+            let _ = rt.run_batch(20_000).expect("run");
+            if rt.vm.halted {
+                break;
+            }
+        }
         assert!(
             rt.logs_text().contains(
                 "application com.github.muellerma.coffee.CoffeeApplication created"
@@ -2897,33 +2913,58 @@ mod tests {
             "the manifest Application subclass is created; logs: {}",
             rt.logs_text()
         );
-        let reason = rt
-            .vm
-            .halt_reason
-            .clone()
-            .expect("the run stops at the AppCompat theme check");
         assert!(
-            reason.contains("Theme.AppCompat"),
-            "expected the Theme.AppCompat wall, got: {reason}"
+            rt.vm.halt_reason.is_none(),
+            "the launch completes without an uncaught exception, got: {:?}",
+            rt.vm.halt_reason
+        );
+        let text = rt
+            .vm
+            .host
+            .content_view_text()
+            .expect("the first screen renders text");
+        for needle in [
+            "Turned off",
+            "Toggle Coffee",
+            "Add toggle to home screen",
+            "Add tile",
+            "Settings",
+        ] {
+            assert!(
+                text.contains(needle),
+                "first screen contains {needle:?}; text: {text}"
+            );
+        }
+        // The toggle button's click listener (registered by the
+        // app's own onCreate) accepts a click without faulting.
+        assert!(rt.click(0x7f09_0215), "toggle_coffee is clickable");
+        let _ = rt.run_batch(100_000).expect("run after click");
+        assert!(
+            rt.vm.halt_reason.is_none(),
+            "clicking toggle_coffee does not fault, got: {:?}",
+            rt.vm.halt_reason
         );
     }
 
     #[test]
-    fn thirdparty_diary_apk_launches_to_markdown_wall() {
-        // Milestone 16: Diary 1.105 (org.billthefarmer.diary,
+    fn thirdparty_diary_apk_launches_and_renders_help() {
+        // Milestone 17: Diary 1.105 (org.billthefarmer.diary,
         // GPL-3.0, 238,619 bytes, single classes.dex, no native
-        // libraries), the milestone-15-verified Java fallback
-        // candidate, from F-Droid (see testdata/README.md). Its
-        // onCreate exercises much of what milestone 16 added
-        // generically: the null saved-state Bundle contract (its
-        // whole date initialisation is gated on it), the
-        // Calendar/GregorianCalendar/Date model, DateFormat
-        // styles, the java.io.File path model, Uri.fromFile and
-        // WebView settings — the first screen (ViewSwitchers,
-        // the entry EditText, the MarkdownView) inflates fully
-        // before the run stops inside the bundled flexmark-based
-        // MarkdownView on a ServiceLoader-discovered option the
-        // runtime does not model (`linkTypes must not be null`).
+        // libraries), from F-Droid (see testdata/README.md).
+        // Milestone 16 stopped inside the bundled markdown
+        // stack with `linkTypes must not be null` — diagnosed
+        // then as flexmark/ServiceLoader, in fact (milestone 17
+        // correction) the engine is commonmark-java + autolink
+        // and the null was `java.util.EnumSet`, then unmodelled.
+        // With EnumSet, LinkedHashSet, the Collections
+        // factories, ServiceLoader, the in-memory java.io layer
+        // and AssetManager in place, the launch now completes:
+        // onCreate and onResume run, the options menu is created
+        // (18 items), today's (missing) entry file raises a
+        // FileNotFoundException that Diary's own catch handles,
+        // and the first screen renders the app's bundled help
+        // (assets/help.md) parsed by the real commonmark engine.
+        // The run ends with no uncaught exception.
         let bytes = std::fs::read("testdata/diary.apk")
             .expect("testdata/diary.apk (Diary 1.105 from F-Droid, GPL-3.0)");
         let mut rt = AppRuntime::load(&bytes).expect("load diary apk");
@@ -2933,20 +2974,33 @@ mod tests {
             Some("Lorg/billthefarmer/diary/Diary;")
         );
         rt.launch().expect("launch");
-        let _ = rt.run_batch(100_000).expect("run");
+        for _ in 0..50 {
+            let _ = rt.run_batch(20_000).expect("run");
+            if rt.vm.halted {
+                break;
+            }
+        }
         assert!(
             rt.vm.host.content_view.is_some(),
             "Diary's first screen inflated; logs: {}",
             rt.logs_text()
         );
-        let reason = rt
-            .vm
-            .halt_reason
-            .clone()
-            .expect("the run stops inside the markdown engine");
         assert!(
-            reason.contains("linkTypes must not be null"),
-            "expected the flexmark linkTypes wall, got: {reason}"
+            rt.vm.halt_reason.is_none(),
+            "the launch completes without an uncaught exception, got: {:?}",
+            rt.vm.halt_reason
         );
+        let text = rt
+            .vm
+            .host
+            .content_view_text()
+            .expect("the first screen renders text");
+        for needle in ["# Diary", "Android personal diary", "## Toolbar"] {
+            assert!(
+                text.contains(needle),
+                "rendered help contains {needle:?}; text starts: {}",
+                &text[..text.len().min(200)]
+            );
+        }
     }
 }

@@ -793,3 +793,61 @@ generic HLE expansion, driven by two new third-party APKs (see
   ServiceLoader discovery (Diary's MarkdownView:
   `linkTypes must not be null`); file **byte streams**;
   WebView's engine. Ranked list in MILESTONE.md.
+
+## Milestone 17 — AppCompat theme resolution, EnumSet/ServiceLoader, java.io
+
+No opcode changes; a large generic HLE expansion that takes
+both milestone-16 third-party apps to rendered first screens
+(see MILESTONE.md for the full attempt log).
+
+- [x] **Theme resolution**: arsc style bags with parent
+  chains (declared + dotted-name implicit parents);
+  manifest `android:theme` (application + per-activity) and
+  `targetSdkVersion` extraction; `Resources.Theme` objects,
+  `Context.getTheme`/`setTheme`, `ContextThemeWrapper`;
+  `obtainStyledAttributes` with Android's precedence order
+  and `?attr` chasing, returning value-backed `TypedArray`s;
+  `TypedValue` and `ApplicationInfo` field serving;
+  `Resources.getDrawable` returning platform-class drawables
+  (VectorDrawable/GradientDrawable/StateListDrawable/…)
+  as API ≥ 24 expects.
+- [x] **Window/view machinery the AppCompat path needs**:
+  PhoneWindow decor + tracked content parent;
+  `Window.findViewById`; DEX-first dispatch for
+  `Activity.setContentView`/`findViewById` (AppCompatActivity
+  overrides must run); `LayoutInflater.inflate` restricted
+  to its own class; inflation constructors for DEX widget
+  classes (queued at inflation, run synchronously);
+  `extra_fields` side store so host-converted widget
+  subclasses keep their fields; `<include>` splicing;
+  fully-qualified layout tags are the class; the framework
+  view hierarchy table completed; `WindowInsets`
+  (`CONSUMED`, `Builder`, zero insets); `View.getContext`,
+  `View.getResources`, `View.getLayout` (hard-line
+  `android.text.Layout`); compound-drawable arrays;
+  `getSystemService(Class)` registry names;
+  `Collections` singleton/empty/unmodifiable factories;
+  `ShortcutInfo.Builder`; fluent `Intent` flag setters;
+  a `Class.getMethod` reflection slice.
+- [x] **`java.util.EnumSet`** (universe scanned from the
+  enum classes' constant instances; lazy `allOf`),
+  **`Class.getEnumConstants`**, **`LinkedHashSet`**, and
+  the exception hierarchy completed
+  (`FileNotFoundException → IOException`, so app
+  `catch (Exception)` blocks match).
+- [x] **`java.util.ServiceLoader`** over the APK's
+  `META-INF/services` entries, with provider constructors
+  run synchronously by the interpreter at iteration time.
+- [x] **`java.io` byte/char streams** over an in-memory
+  file store: FileInputStream/FileOutputStream,
+  ByteArray streams, buffered streams/readers/writers,
+  InputStreamReader/OutputStreamWriter, FileReader/
+  FileWriter, StringReader/StringWriter; `File` queries
+  consult the store; `Context.getAssets()` +
+  `AssetManager.open/list` over the APK's `assets/`.
+- [ ] **Walls hit, honestly**: **services** are not executed
+  (Coffee's toggle state is service-driven);
+  **PreferenceInflater** item creation faults inside
+  Coffee's `setDefaultValues` (contained); native `.so`,
+  implicit intents/SAF, SQLite/Room, canvas/WebView engines
+  remain. Ranked list in MILESTONE.md.

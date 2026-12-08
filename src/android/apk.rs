@@ -18,6 +18,25 @@ pub struct LoadedApk {
     /// The manifest's `<application android:name>` class (fork
     /// milestone 16), when declared.
     pub application_class: Option<String>,
+    /// The manifest's `<application android:theme>` style
+    /// resource ID (fork milestone 17); 0 when undeclared.
+    pub app_theme: u32,
+    /// Per-activity `android:theme` style resource IDs (fork
+    /// milestone 17), keyed by activity class descriptor.
+    pub activity_themes: HashMap<String, u32>,
+    /// The manifest's `<uses-sdk android:targetSdkVersion>`
+    /// (fork milestone 17); 0 when undeclared.
+    pub target_sdk: u32,
+    /// `META-INF/services/<interface>` provider lists (fork
+    /// milestone 17): the interface's binary name mapped to the
+    /// provider class binary names the file declares, in file
+    /// order — the discovery data `java.util.ServiceLoader`
+    /// reads.
+    pub service_providers: HashMap<String, Vec<String>>,
+    /// The APK's `assets/` entries (fork milestone 17), keyed by
+    /// their path *inside* `assets/` (`help.md`, not
+    /// `assets/help.md`) — what `AssetManager.open` reads.
+    pub assets: HashMap<String, Vec<u8>>,
     pub dex: DexFile,
     pub apk_size: usize,
     /// Parsed `resources.arsc` + compiled resource files (fork
@@ -42,6 +61,8 @@ pub fn load_apk_bytes(apk_bytes: &[u8]) -> Result<LoadedApk> {
     let mut manifest_bytes: Option<Vec<u8>> = None;
     let mut arsc_bytes: Option<Vec<u8>> = None;
     let mut res_files: HashMap<String, Vec<u8>> = HashMap::new();
+    let mut service_providers: HashMap<String, Vec<String>> = HashMap::new();
+    let mut assets: HashMap<String, Vec<u8>> = HashMap::new();
 
     for i in 0..archive.len() {
         let mut file = archive
@@ -71,6 +92,30 @@ pub fn load_apk_bytes(apk_bytes: &[u8]) -> Result<LoadedApk> {
             file.read_to_end(&mut buf)
                 .map_err(|e| AndroidError::NotZip(e.to_string()))?;
             res_files.insert(name, buf);
+        } else if let Some(iface) = name.strip_prefix("META-INF/services/") {
+            // ServiceLoader provider-configuration files (fork
+            // milestone 17): one provider class name per line,
+            // `#` comments and blank lines ignored — the
+            // `java.util.ServiceLoader` file format.
+            let mut buf = Vec::new();
+            file.read_to_end(&mut buf)
+                .map_err(|e| AndroidError::NotZip(e.to_string()))?;
+            let text = String::from_utf8_lossy(&buf);
+            let providers: Vec<String> = text
+                .lines()
+                .map(|l| l.split('#').next().unwrap_or("").trim().to_string())
+                .filter(|l| !l.is_empty())
+                .collect();
+            if !providers.is_empty() {
+                service_providers.insert(iface.to_string(), providers);
+            }
+        } else if let Some(rel) = name.strip_prefix("assets/") {
+            if !rel.is_empty() && !name.ends_with('/') {
+                let mut buf = Vec::new();
+                file.read_to_end(&mut buf)
+                    .map_err(|e| AndroidError::NotZip(e.to_string()))?;
+                assets.insert(rel.to_string(), buf);
+            }
         }
     }
 
@@ -86,14 +131,31 @@ pub fn load_apk_bytes(apk_bytes: &[u8]) -> Result<LoadedApk> {
         dex.merge(extra);
     }
 
-    let (package_name, launcher_activity, application_class) =
+    let (
+        package_name,
+        launcher_activity,
+        application_class,
+        app_theme,
+        activity_themes,
+        target_sdk,
+    ) =
         if let Some(m) = manifest_bytes.as_deref() {
             match axml::parse_manifest(m) {
-                Ok(info) => (info.package, info.launcher_activity, info.application_class),
+                Ok(info) => (
+                    info.package,
+                    info.launcher_activity,
+                    info.application_class,
+                    info.app_theme,
+                    info.activity_themes.into_iter().collect(),
+                    info.target_sdk,
+                ),
                 Err(_) => (
                     guess_package_from_dex(&dex),
                     guess_activity_from_dex(&dex),
                     None,
+                    0,
+                    HashMap::new(),
+                    0,
                 ),
             }
         } else {
@@ -101,6 +163,9 @@ pub fn load_apk_bytes(apk_bytes: &[u8]) -> Result<LoadedApk> {
                 guess_package_from_dex(&dex),
                 guess_activity_from_dex(&dex),
                 None,
+                0,
+                HashMap::new(),
+                0,
             )
         };
 
@@ -110,6 +175,11 @@ pub fn load_apk_bytes(apk_bytes: &[u8]) -> Result<LoadedApk> {
         package_name,
         launcher_activity,
         application_class,
+        app_theme,
+        activity_themes,
+        target_sdk,
+        service_providers,
+        assets,
         dex,
         apk_size: apk_bytes.len(),
         resources,

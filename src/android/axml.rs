@@ -26,6 +26,19 @@ pub struct ManifestInfo {
     /// apps cast `getApplication()` to it, so the runtime
     /// instantiates the real subclass.
     pub application_class: Option<String>,
+    /// The `<application android:theme>` style resource ID (fork
+    /// milestone 17): the theme every activity in the app starts
+    /// with unless it declares its own. 0 when undeclared.
+    pub app_theme: u32,
+    /// Per-activity `android:theme` style resource IDs (fork
+    /// milestone 17), keyed by activity class descriptor: an
+    /// activity's own theme replaces the application theme for
+    /// that activity (ART semantics).
+    pub activity_themes: Vec<(String, u32)>,
+    /// The `<uses-sdk android:targetSdkVersion>` (fork milestone
+    /// 17): what `ApplicationInfo.targetSdkVersion` reports and
+    /// what version-gated library code reads. 0 when undeclared.
+    pub target_sdk: u32,
 }
 
 /// Returns (package_name, launcher activity descriptor).
@@ -47,6 +60,9 @@ pub fn parse_manifest(data: &[u8]) -> Result<ManifestInfo> {
             package,
             launcher_activity,
             application_class,
+            app_theme: 0,
+            activity_themes: Vec::new(),
+            target_sdk: 0,
         });
     }
 
@@ -63,6 +79,9 @@ pub fn parse_manifest(data: &[u8]) -> Result<ManifestInfo> {
                         package: pkg,
                         launcher_activity: None,
                         application_class: None,
+                        app_theme: 0,
+                        activity_themes: Vec::new(),
+                        target_sdk: 0,
                     });
                 }
                 return Err(e);
@@ -81,6 +100,7 @@ const CHUNK_STRING_POOL: u16 = 0x0001;
 const CHUNK_START_ELEMENT: u16 = 0x0102;
 const CHUNK_END_ELEMENT: u16 = 0x0103;
 
+const TYPE_REFERENCE: u8 = 0x01;
 const TYPE_STRING: u8 = 0x03;
 const TYPE_INT_DEC: u8 = 0x10;
 const TYPE_INT_BOOLEAN: u8 = 0x12;
@@ -106,9 +126,13 @@ fn parse_binary_axml(data: &[u8]) -> Result<ManifestInfo> {
     let mut package: Option<String> = None;
     let mut launcher: Option<String> = None;
     let mut application: Option<String> = None;
+    let mut app_theme: u32 = 0;
+    let mut activity_themes: Vec<(String, u32)> = Vec::new();
+    let mut target_sdk: u32 = 0;
 
-    // Activity currently being read: (name attr, saw MAIN, saw LAUNCHER).
-    let mut activity: Option<(Option<String>, bool, bool)> = None;
+    // Activity currently being read: (name attr, saw MAIN, saw
+    // LAUNCHER, theme style resource ID or 0).
+    let mut activity: Option<(Option<String>, bool, bool, u32)> = None;
     let mut in_intent_filter = false;
 
     let mut off = header_size.max(8);
@@ -132,9 +156,13 @@ fn parse_binary_axml(data: &[u8]) -> Result<ManifestInfo> {
                                 package = Some(pkg);
                             }
                         }
+                        "uses-sdk" => {
+                            target_sdk = el.attr_int("targetSdkVersion").unwrap_or(0);
+                        }
                         "application" => {
                             if application.is_none() {
                                 application = el.attr("name");
+                                app_theme = el.attr_ref("theme").unwrap_or(0);
                             }
                         }
                         "activity" | "activity-alias" => {
@@ -142,7 +170,8 @@ fn parse_binary_axml(data: &[u8]) -> Result<ManifestInfo> {
                             let name = el
                                 .attr("name")
                                 .or_else(|| el.attr("targetActivity"));
-                            activity = Some((name, false, false));
+                            let theme = el.attr_ref("theme").unwrap_or(0);
+                            activity = Some((name, false, false, theme));
                             in_intent_filter = false;
                         }
                         "intent-filter" => {
@@ -177,11 +206,14 @@ fn parse_binary_axml(data: &[u8]) -> Result<ManifestInfo> {
                 match name.as_deref() {
                     Some("intent-filter") => in_intent_filter = false,
                     Some("activity") | Some("activity-alias") => {
-                        if let Some((act_name, main, launch)) = activity.take() {
-                            if main && launch && launcher.is_none() {
-                                if let (Some(pkg), Some(act)) = (&package, &act_name) {
-                                    launcher =
-                                        Some(activity_descriptor(pkg, act));
+                        if let Some((act_name, main, launch, theme)) = activity.take() {
+                            if let (Some(pkg), Some(act)) = (&package, &act_name) {
+                                let desc = activity_descriptor(pkg, act);
+                                if theme != 0 {
+                                    activity_themes.push((desc.clone(), theme));
+                                }
+                                if main && launch && launcher.is_none() {
+                                    launcher = Some(desc);
                                 }
                             }
                         }
@@ -201,6 +233,9 @@ fn parse_binary_axml(data: &[u8]) -> Result<ManifestInfo> {
             .map(|name| activity_descriptor(&package, &name)),
         package,
         launcher_activity: launcher,
+        app_theme,
+        activity_themes,
+        target_sdk,
     })
 }
 
@@ -220,6 +255,12 @@ fn activity_descriptor(package: &str, name: &str) -> String {
 struct Element {
     name: String,
     attrs: Vec<(String, Option<String>)>,
+    /// The same attributes with their typed values preserved
+    /// (fork milestone 17): `(name, dataType, data)`. String
+    /// rendering loses resource references — an `android:theme`
+    /// attribute is a `TYPE_REFERENCE` whose data *is* the style
+    /// resource ID theme resolution needs.
+    typed: Vec<(String, u8, u32)>,
 }
 
 impl Element {
@@ -228,6 +269,24 @@ impl Element {
             .iter()
             .find(|(n, _)| n == name)
             .and_then(|(_, v)| v.clone())
+    }
+
+    /// The resource ID an attribute references (`@0x7f…`), when
+    /// its typed value is a reference.
+    fn attr_ref(&self, name: &str) -> Option<u32> {
+        self.typed
+            .iter()
+            .find(|(n, ty, _)| n == name && *ty == TYPE_REFERENCE)
+            .map(|(_, _, data)| *data)
+    }
+
+    /// The integer an attribute carries (`android:targetSdkVersion`
+    /// and friends are plain typed ints in the compiled manifest).
+    fn attr_int(&self, name: &str) -> Option<u32> {
+        self.typed
+            .iter()
+            .find(|(n, ty, _)| n == name && (0x10..=0x11).contains(ty))
+            .map(|(_, _, data)| *data)
     }
 }
 
@@ -244,6 +303,7 @@ fn parse_start_element(chunk: &[u8], strings: &[String]) -> Option<Element> {
     let attr_size = u16_at(chunk, 26)? as usize;
     let attr_count = u16_at(chunk, 28)? as usize;
     let mut attrs = Vec::new();
+    let mut typed = Vec::new();
     for i in 0..attr_count {
         // Attributes are addressed from the start of the attrExt
         // struct (offset 16 in the chunk).
@@ -254,9 +314,10 @@ fn parse_start_element(chunk: &[u8], strings: &[String]) -> Option<Element> {
         let dtype = chunk.get(aoff + 15).copied()?;
         let avalue = u32_at(chunk, aoff + 16)?;
         let value = attr_value(strings, raw, dtype, avalue);
+        typed.push((aname.clone(), dtype, avalue));
         attrs.push((aname, value));
     }
-    Some(Element { name, attrs })
+    Some(Element { name, attrs, typed })
 }
 
 fn end_element_name(chunk: &[u8], strings: &[String]) -> Option<String> {

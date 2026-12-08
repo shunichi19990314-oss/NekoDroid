@@ -1,6 +1,7 @@
 //! Framework HLE stubs.
 
 use crate::android::dex::{HandleKind, MethodId};
+use crate::apkrt::binxml::ResValue;
 
 #[derive(Debug, Clone, Default)]
 pub struct HleHost {
@@ -41,6 +42,19 @@ pub struct HleHost {
     /// (`AppRuntime::drain_runnables`) — the same pattern as
     /// `pending_start` navigation.
     pub pending_runnables: Vec<Value>,
+    /// Views inflated from compiled layouts whose class is
+    /// defined by the app's own DEX (fork milestone 17), paired
+    /// with an `AttributeSet` object positioned on their element.
+    /// On a real device `LayoutInflater` runs the widget's
+    /// `(Context, AttributeSet)` constructor reflectively as it
+    /// inflates; the host cannot execute DEX, so it queues the
+    /// pair here and the interpreter runs the constructor
+    /// synchronously at the next invoke boundary (see
+    /// `VirtualMachine::drain_view_inits`). Without this, DEX
+    /// widget fields the constructor initialises (Toolbar's
+    /// hidden-view list, …) stay null for the class's own
+    /// methods.
+    pub pending_view_inits: Vec<(Value, Value)>,
     /// The shared `android.view.ViewTreeObserver` (fork milestone
     /// 15): one per host rather than one per view root; listener
     /// registration on it is inert (no layout pass ever fires).
@@ -217,6 +231,92 @@ pub struct HleHost {
     /// run the DEX callback synchronously, so — like navigation
     /// and runnables — it is drained by `AppRuntime`.
     pub pending_menu_refresh: Option<Value>,
+    /// The manifest's `<application android:theme>` style
+    /// resource ID (fork milestone 17), seeded by
+    /// `AppRuntime::load`; 0 when the app declares none. The base
+    /// style of every context's theme.
+    pub app_theme: u32,
+    /// Per-activity manifest `android:theme` style IDs (fork
+    /// milestone 17), keyed by activity class descriptor: an
+    /// activity with an entry starts with that theme instead of
+    /// the application theme.
+    pub manifest_activity_themes: std::collections::HashMap<String, u32>,
+    /// Themes set imperatively with `Context.setTheme(int)`
+    /// (fork milestone 17), keyed by the context object's key:
+    /// they replace the manifest-derived theme for that context.
+    pub theme_overrides: std::collections::HashMap<u32, u32>,
+    /// `ContextThemeWrapper` state (fork milestone 17), keyed by
+    /// the wrapper object's key: `(base context, theme style)`.
+    /// A wrapper's theme is its base context's theme with its
+    /// own style applied on top.
+    pub wrapper_themes: std::collections::HashMap<u32, (Value, Vec<u32>)>,
+    /// The `Resources$Theme` object handed out per context by
+    /// `getTheme()` (fork milestone 17), keyed by the context
+    /// object's key — Android returns the same Theme object for
+    /// the same context every time.
+    pub context_themes: std::collections::HashMap<u32, Value>,
+    /// The shared `AssetManager` object (fork milestone 17).
+    pub asset_manager: Option<Value>,
+    /// Contents written into `android.util.TypedValue`
+    /// out-parameters (fork milestone 17), keyed by the
+    /// TypedValue object's key: `TypedArray.getValue` and
+    /// `Theme.resolveAttribute` store here, and the interpreter's
+    /// field hook (`framework_field_value`) serves the object's
+    /// `type` / `data` / `string` / `resourceId` fields from it —
+    /// TypedValue's fields are framework-owned, so they cannot
+    /// ride the DEX field table.
+    pub typed_values: std::collections::HashMap<u32, TypedVal>,
+    /// Instance fields of host-modelled objects (fork milestone
+    /// 17): objects whose state the host keeps in a dedicated
+    /// variant (a `View` above all) have no room for the DEX
+    /// instance fields their class declares — an
+    /// AppCompatTextView converted to a host View by its
+    /// `TextView.<init>` still stores its helper objects in real
+    /// fields. Keyed by object key (see `obj_key`), then by DEX
+    /// field index, exactly like `Instance`'s own field list.
+    pub extra_fields: std::collections::HashMap<u32, Vec<(u32, Value)>>,
+    /// The shared `WindowInsets.CONSUMED` instance (fork
+    /// milestone 17), served for the framework static field —
+    /// AndroidX reads it in class initialisers.
+    pub window_insets_consumed: Option<Value>,
+    /// The loaded APK's `targetSdkVersion` (fork milestone 17),
+    /// seeded from the manifest by the runtime: what
+    /// `ApplicationInfo.targetSdkVersion` reports.
+    pub target_sdk: u32,
+    /// The shared `ApplicationInfo` object (fork milestone 17)
+    /// handed out by `Context.getApplicationInfo` and the
+    /// package manager; its public fields are served by
+    /// `framework_field_value`.
+    pub app_info: Option<Value>,
+    /// Each window's content parent view (fork milestone 17),
+    /// keyed by the window's object key. PhoneWindow keeps this
+    /// as a field (`mContentParent`); it cannot be recovered by
+    /// an ID search at `setContentView` time because AppCompat
+    /// retires the group's `android.R.id.content` ID to -1
+    /// before installing its sub-decor.
+    pub window_content_parents: std::collections::HashMap<u32, Value>,
+    /// `META-INF/services` discovery data (fork milestone 17),
+    /// seeded by `AppRuntime::load`: interface binary name →
+    /// provider class binary names, in file order.
+    pub service_providers: std::collections::HashMap<String, Vec<String>>,
+    /// The APK's bundled assets (fork milestone 17), seeded by
+    /// `AppRuntime::load`: path inside `assets/` → bytes.
+    pub assets: std::collections::HashMap<String, Vec<u8>>,
+    /// The in-memory file store (fork milestone 17): file path →
+    /// contents, behind the `java.io` stream surface. A fresh
+    /// store is a fresh install — nothing persists across
+    /// sessions. `file_files` / `file_dirs` remain the existence
+    /// index; every store entry is also in `file_files`.
+    pub file_store: std::collections::HashMap<String, Vec<u8>>,
+    /// Provider instantiations a `ServiceLoader` iterator asked
+    /// for (fork milestone 17): `(provider class descriptor,
+    /// instance)`. HLE methods cannot run DEX code, so the
+    /// iterator allocates the instance and queues its no-arg
+    /// `<init>` here; the interpreter drains the queue
+    /// synchronously right after the HLE invoke returns — before
+    /// the calling DEX code can observe the object — which is
+    /// the same re-entrant pattern `<clinit>` execution uses.
+    pub pending_sync_inits: std::collections::VecDeque<(String, Value)>,
 }
 
 /// One entry of the activity stack (fork milestone 9).
@@ -265,6 +365,45 @@ pub enum StoredValue {
     /// A `SharedPreferences` string set (milestone 15): insertion
     /// order, duplicates removed on write, like the real store.
     StrSet(Vec<String>),
+}
+
+/// A resolved resource value (fork milestone 17): the payload
+/// of one `TypedArray` slot or one `TypedValue` out-parameter.
+/// `ty`/`data` are the raw `ResValue` type and data *after*
+/// theme-attribute references (`?attr/…`) have been chased —
+/// references (`@…`) are deliberately kept as references, since
+/// `getResourceId` and friends must report them. `string` is the
+/// materialised string for `TYPE_STRING` values; `string_obj` is
+/// that string as an allocated object, filled when the value is
+/// written into a `TypedValue` (whose `string` field the DEX
+/// reads directly).
+#[derive(Debug, Clone)]
+pub struct TypedVal {
+    pub ty: u8,
+    pub data: u32,
+    pub string: Option<String>,
+    pub string_obj: Option<Value>,
+    /// The resource ID this value was referenced by, when it
+    /// came from a reference (`@…`) or an attribute chase that
+    /// ended at one — what `TypedValue.resourceId` reports.
+    /// 0 for values that were written literally.
+    pub res_id: u32,
+}
+
+/// One event of a flattened compiled-XML document (fork
+/// milestone 17), the stream an `XmlParser` walks. Attributes
+/// keep their resource IDs and typed values, which is what both
+/// `XmlResourceParser` getters and the `AttributeSet` form of
+/// `obtainStyledAttributes` read.
+#[derive(Debug, Clone)]
+pub enum XmlEvent {
+    Start {
+        name: String,
+        attrs: Vec<crate::apkrt::binxml::XmlAttr>,
+    },
+    End {
+        name: String,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -461,6 +600,12 @@ pub enum HleObject {
     /// A `java.util.HashSet` (fork milestone 11): a value vector
     /// with set semantics enforced by `values_equal`.
     HashSet(Vec<Value>),
+    /// A `java.util.LinkedHashSet` (fork milestone 17): the
+    /// same insertion-ordered storage as `HashSet` (which is
+    /// what this host's sets keep anyway), with its own class
+    /// identity — commonmark's static factory tables are built
+    /// in LinkedHashSets.
+    LinkedHashSet(Vec<Value>),
     /// A `java.util.LinkedList` (fork milestone 14): a value vector
     /// used with deque discipline — the head is index 0, so
     /// `addFirst`/`pollLast` and friends are vector operations.
@@ -543,6 +688,18 @@ pub enum HleObject {
     MethodHandle {
         kind: HandleKind,
         target_idx: u32,
+    },
+    /// A `java.lang.reflect.Method` handle (fork milestone 17),
+    /// produced by `Class.getMethod` / `getDeclaredMethod` for
+    /// the framework methods the host actually models (see
+    /// `framework_reflect_method`). Carries the declaring class,
+    /// name and parameter descriptors so `Method.invoke` can
+    /// dispatch, plus the accessible flag `setAccessible` flips.
+    ReflectMethod {
+        class: String,
+        name: String,
+        params: Vec<String>,
+        accessible: bool,
     },
     /// A `java.lang.invoke.MethodType` produced by
     /// `const-method-type` (fork milestone 13): the proto it names,
@@ -643,15 +800,135 @@ pub enum HleObject {
         callback: Option<Value>,
         decor: Option<Value>,
     },
-    /// An `android.content.res.TypedArray` (fork milestone 16):
-    /// the result of `obtainStyledAttributes` with **no values**
-    /// — theme attribute resolution against the app theme is not
-    /// modelled, so every query answers "absent" (defaults /
-    /// null), which is what an unstyled attribute means to
-    /// callers. Only the array length (the styleable's size) is
-    /// real.
+    /// An `android.content.res.TypedArray` (fork milestones 16,
+    /// 17): the result of `obtainStyledAttributes`, one slot per
+    /// requested attribute. Since milestone 17 the slots carry
+    /// **real resolved values** from theme/style resolution
+    /// (style bags + parent chains in `resources.arsc`); `None`
+    /// is a genuinely unstyled attribute, which reads as
+    /// "absent" (defaults / null) to callers, as in Android.
     TypedArray {
-        len: i32,
+        values: Vec<Option<TypedVal>>,
+    },
+    /// An `android.content.res.Resources$Theme` (fork milestone
+    /// 17): a theme is an ordered list of styles whose bags are
+    /// consulted for attribute values. A theme handed out by
+    /// `Context.getTheme()` is *bound* to its context — its base
+    /// styles are read live from the host's per-context theme
+    /// state, so a later `setTheme()` is visible through it, as
+    /// in Android. `applied` holds the styles `applyStyle` added
+    /// on top, in application order (later = higher priority).
+    Theme {
+        context: Option<Value>,
+        applied: Vec<u32>,
+    },
+    /// An `android.graphics.drawable.Drawable` handle (fork
+    /// milestone 17): only the resource it was loaded from is
+    /// kept. There is no rasteriser behind it — the handle
+    /// exists so `TypedArray.getDrawable` and
+    /// `Resources.getDrawable` return a non-null object whose
+    /// class and identity behave, instead of the null that made
+    /// AppCompat's drawable plumbing NPE.
+    Drawable(u32),
+    /// An `android.content.res.XmlResourceParser` (fork milestone
+    /// 17): a pull parser over one compiled XML document from the
+    /// APK (a layout, a menu, an `xml/` resource). The document
+    /// is flattened to a start/end event stream at creation;
+    /// `pos` is the current event index (-1 = before the first
+    /// event, the START_DOCUMENT state). Text nodes are not
+    /// modelled (compiled layouts carry none that apps read).
+    XmlParser {
+        events: Vec<XmlEvent>,
+        pos: i32,
+    },
+    /// An `android.text.Layout` snapshot (fork milestone 17):
+    /// the text a `TextView.getLayout()` was asked about. Lines
+    /// are the text's hard lines (`\n`-separated) — the emulated
+    /// view has no measured width, so no soft wrapping is
+    /// modelled; line geometry uses a fixed 20px line height.
+    /// Diary's cursor-position scrolling (`getLineForOffset` /
+    /// `getLineBaseline`) is the consumer.
+    TextLayout {
+        text: String,
+    },
+    /// A `java.util.EnumSet` (fork milestone 17): the real enum
+    /// constant objects of `enum_class`, deduplicated and kept in
+    /// ordinal order. `universe_pending` marks an `allOf` set
+    /// created before its enum class was initialised — the
+    /// constant objects did not exist yet, so the universe is
+    /// re-scanned lazily on first use (see `enum_universe`).
+    EnumSet {
+        enum_class: String,
+        elems: Vec<Value>,
+        universe_pending: bool,
+    },
+    /// A `java.util.ServiceLoader` (fork milestone 17): the
+    /// service interface's descriptor and the provider class
+    /// descriptors discovered in the APK's
+    /// `META-INF/services/<interface>` file, in file order.
+    /// Iterators over it live in `CollectionIter` like the other
+    /// collections; provider instantiation is queued for the
+    /// interpreter (see `pending_sync_inits`).
+    ServiceLoader {
+        service: String,
+        providers: Vec<String>,
+    },
+    /// The `android.content.res.AssetManager` singleton (fork
+    /// milestone 17): a stateless handle — the asset bytes live
+    /// in the host's `assets` map.
+    AssetManager,
+    /// A `java.io.InputStream` over an in-memory byte source
+    /// (fork milestone 17): a file-store snapshot or an asset's
+    /// bytes. `mark` is the `mark()` position for
+    /// `BufferedInputStream` / `ByteArrayInputStream` resets.
+    /// `class` is the concrete stream class (`FileInputStream`,
+    /// `BufferedInputStream`, …) `class_of` reports — wrappers
+    /// delegate to the stream they wrap, which is not modelled
+    /// as a separate object.
+    InputStream {
+        class: String,
+        data: Vec<u8>,
+        pos: usize,
+        mark: Option<usize>,
+    },
+    /// A `java.io.OutputStream` accumulating bytes in memory
+    /// (fork milestone 17): on `close()` (or `flush()` for file
+    /// streams) the buffer lands in the host's file store under
+    /// `path`; a `None` path is a pure `ByteArrayOutputStream`,
+    /// whose contents `toByteArray()` reads back.
+    OutputStream {
+        class: String,
+        path: Option<String>,
+        buf: Vec<u8>,
+        closed: bool,
+        /// The stream a `BufferedOutputStream` wraps (fork
+        /// milestone 17): `flush`/`close` push the buffer into
+        /// it, so a `ByteArrayOutputStream` behind a buffered
+        /// wrapper still fills. `None` for leaf streams.
+        wrapped: Option<Value>,
+    },
+    /// A `java.io.Reader` over decoded text (fork milestone 17):
+    /// the source bytes decoded as UTF-8 up front (the charset
+    /// every stream in this runtime speaks), read by UTF-16 code
+    /// unit index — Java's `char` granularity.
+    Reader {
+        class: String,
+        text: Vec<u16>,
+        pos: usize,
+    },
+    /// A `java.io.Writer` accumulating text (fork milestone 17):
+    /// on close, a file-backed writer's text lands in the file
+    /// store under `path` (UTF-8); a `None` path is a
+    /// `StringWriter`, read back with `toString()`.
+    Writer {
+        class: String,
+        path: Option<String>,
+        buf: String,
+        closed: bool,
+        /// The writer/stream an `OutputStreamWriter` or
+        /// `BufferedWriter` wraps (fork milestone 17), pushed
+        /// into on `flush`/`close` like `OutputStream`'s.
+        wrapped: Option<Value>,
     },
     /// The `android.content.pm.PackageManager` (fork milestone
     /// 16): a stateless handle; info queries answer with plain
@@ -1001,6 +1278,10 @@ pub enum IterSource {
     MapValuesOf(Value),
     /// Over a map's entries; `next()` allocates a `MapEntry`.
     MapEntriesOf(Value),
+    /// Over a `ServiceLoader`'s provider classes (fork milestone
+    /// 17); `next()` allocates the provider instance and queues
+    /// its constructor with the host (`pending_sync_inits`).
+    ServiceProvidersOf(Value),
 }
 
 impl IterSource {
@@ -1012,7 +1293,8 @@ impl IterSource {
             | IterSource::SetOf(v)
             | IterSource::MapKeysOf(v)
             | IterSource::MapValuesOf(v)
-            | IterSource::MapEntriesOf(v) => v,
+            | IterSource::MapEntriesOf(v)
+            | IterSource::ServiceProvidersOf(v) => v,
         }
     }
 
@@ -1026,6 +1308,9 @@ impl IterSource {
             }
             IterSource::MapValuesOf(_) => "Ljava/util/HashMap$ValueIterator;",
             IterSource::MapEntriesOf(_) => "Ljava/util/HashMap$EntryIterator;",
+            IterSource::ServiceProvidersOf(_) => {
+                "Ljava/util/ServiceLoader$LazyIterator;"
+            }
         }
     }
 }
@@ -1219,6 +1504,9 @@ impl HleHost {
             HleObject::MethodHandle { .. } => {
                 Some("Ljava/lang/invoke/MethodHandle;".to_string())
             }
+            HleObject::ReflectMethod { .. } => {
+                Some("Ljava/lang/reflect/Method;".to_string())
+            }
             HleObject::MethodType(_) => {
                 Some("Ljava/lang/invoke/MethodType;".to_string())
             }
@@ -1255,6 +1543,29 @@ impl HleHost {
             HleObject::TypedArray { .. } => {
                 Some("Landroid/content/res/TypedArray;".to_string())
             }
+            HleObject::Theme { .. } => {
+                Some("Landroid/content/res/Resources$Theme;".to_string())
+            }
+            HleObject::Drawable(id) => Some(self.drawable_class(*id)),
+            HleObject::XmlParser { .. } => {
+                Some("Landroid/content/res/XmlResourceParser;".to_string())
+            }
+            HleObject::EnumSet { .. } => {
+                Some("Ljava/util/EnumSet;".to_string())
+            }
+            HleObject::TextLayout { .. } => {
+                Some("Landroid/text/Layout;".to_string())
+            }
+            HleObject::ServiceLoader { .. } => {
+                Some("Ljava/util/ServiceLoader;".to_string())
+            }
+            HleObject::AssetManager => {
+                Some("Landroid/content/res/AssetManager;".to_string())
+            }
+            HleObject::InputStream { class, .. }
+            | HleObject::OutputStream { class, .. }
+            | HleObject::Reader { class, .. }
+            | HleObject::Writer { class, .. } => Some(class.clone()),
             HleObject::PackageManager => {
                 Some("Landroid/content/pm/PackageManager;".to_string())
             }
@@ -1287,6 +1598,33 @@ impl HleHost {
                 "window" => "Landroid/view/WindowManager;".to_string(),
                 "activity" => "Landroid/app/ActivityManager;".to_string(),
                 "search" => "Landroid/app/SearchManager;".to_string(),
+                // Service names reachable through
+                // `getSystemService(Class)` (fork milestone 17).
+                "shortcut" => "Landroid/content/pm/ShortcutManager;".to_string(),
+                "power" => "Landroid/os/PowerManager;".to_string(),
+                "notification" => "Landroid/app/NotificationManager;".to_string(),
+                "vibrator" => "Landroid/os/Vibrator;".to_string(),
+                "connectivity" => "Landroid/net/ConnectivityManager;".to_string(),
+                "location" => "Landroid/location/LocationManager;".to_string(),
+                "alarm" => "Landroid/app/AlarmManager;".to_string(),
+                "audio" => "Landroid/media/AudioManager;".to_string(),
+                "phone" => "Landroid/telephony/TelephonyManager;".to_string(),
+                "account" => "Landroid/accounts/AccountManager;".to_string(),
+                "keyguard" => "Landroid/app/KeyguardManager;".to_string(),
+                "jobscheduler" => "Landroid/app/job/JobScheduler;".to_string(),
+                "display" => "Landroid/hardware/display/DisplayManager;".to_string(),
+                "user" => "Landroid/os/UserManager;".to_string(),
+                "launcherapps" => "Landroid/content/pm/LauncherApps;".to_string(),
+                "appwidget" => "Landroid/appwidget/AppWidgetManager;".to_string(),
+                "uimode" => "Landroid/app/UiModeManager;".to_string(),
+                "device_policy" => {
+                    "Landroid/app/admin/DevicePolicyManager;".to_string()
+                }
+                "bluetooth" => "Landroid/bluetooth/BluetoothManager;".to_string(),
+                "wifi" => "Landroid/net/wifi/WifiManager;".to_string(),
+                "appops" => "Landroid/app/AppOpsManager;".to_string(),
+                "storage" => "Landroid/os/storage/StorageManager;".to_string(),
+                "batterymanager" => "Landroid/os/BatteryManager;".to_string(),
                 _ => "Ljava/lang/Object;".to_string(),
             }),
             HleObject::SharedPreferences { .. } => {
@@ -1311,6 +1649,9 @@ impl HleHost {
                 Some("Ljava/util/LinkedHashMap;".to_string())
             }
             HleObject::HashSet(_) => Some("Ljava/util/HashSet;".to_string()),
+            HleObject::LinkedHashSet(_) => {
+                Some("Ljava/util/LinkedHashSet;".to_string())
+            }
             HleObject::LinkedList(_) => Some("Ljava/util/LinkedList;".to_string()),
             HleObject::TreeMap(_) => Some("Ljava/util/TreeMap;".to_string()),
             HleObject::MapKeys(_) => Some("Ljava/util/HashMap$KeySet;".to_string()),
@@ -1763,8 +2104,10 @@ impl HleHost {
             HleObject::ArrayList(elems)
             | HleObject::CopyOnWriteArrayList(elems)
             | HleObject::HashSet(elems)
+            | HleObject::LinkedHashSet(elems)
             | HleObject::CopyOnWriteArraySet(elems)
             | HleObject::LinkedList(elems) => Some(elems.clone()),
+            HleObject::EnumSet { elems, .. } => Some(elems.clone()),
             HleObject::ArrayBackedList(arr) => Some(self.array_elems(*arr)),
             HleObject::MapKeys(map) => self.map_keys(*map),
             HleObject::MapValues(map) => self.map_values(*map),
@@ -1989,8 +2332,75 @@ impl HleHost {
         el: &crate::apkrt::binxml::XmlElement,
         res: &crate::android::res::Resources,
     ) -> Value {
+        self.build_view_depth(el, res, 0)
+    }
+
+    fn build_view_depth(
+        &mut self,
+        el: &crate::apkrt::binxml::XmlElement,
+        res: &crate::android::res::Resources,
+        depth: usize,
+    ) -> Value {
         use crate::apkrt::binxml::{TYPE_REFERENCE, TYPE_STRING};
-        let view = self.alloc_view(&view_class_for_tag(&el.name));
+        // `<include layout="@layout/…">` (fork milestone 17):
+        // LayoutInflater splices the referenced layout's tree in
+        // place of the include element (AppCompat's screen
+        // layouts route the content frame through one). An
+        // `android:id` on the include overrides the included
+        // root's ID, as on a real device.
+        if el.name == "include" && depth < 32 {
+            let layout_ref = el
+                .attrs
+                .iter()
+                .find(|a| a.name == "layout" && a.value.ty == TYPE_REFERENCE)
+                .map(|a| a.value.data);
+            if let Some(id) = layout_ref {
+                if let Some(inner) = res.layout(id) {
+                    let view = self.build_view_depth(&inner, res, depth + 1);
+                    let own_id = el
+                        .attrs
+                        .iter()
+                        .find(|a| a.name == "id" && a.value.ty == TYPE_REFERENCE)
+                        .map(|a| a.value.data as i32);
+                    if let (Some(own_id), Some(slot)) = (own_id, self.obj_slot(view)) {
+                        if let HleObject::View { id: vid, .. } = &mut self.objects[slot] {
+                            *vid = own_id;
+                        }
+                    }
+                    return view;
+                }
+            }
+        }
+        // `<view class="…">`: the class comes from the attribute.
+        let tag = if el.name == "view" {
+            el.attrs
+                .iter()
+                .find(|a| a.name == "class")
+                .and_then(|a| a.raw.clone())
+                .unwrap_or_else(|| el.name.clone())
+        } else {
+            el.name.clone()
+        };
+        let view_class = view_class_for_tag(&tag);
+        let view = self.alloc_view(&view_class);
+        // A DEX-defined widget class (androidx or the app's own —
+        // anything not in the framework packages) gets its
+        // inflation constructor run by the interpreter (fork
+        // milestone 17, see `pending_view_inits`). The
+        // AttributeSet is a parser object positioned on this
+        // element, so the constructor reads the element's real
+        // compiled attributes.
+        if !view_class.starts_with("Landroid/") {
+            self.objects.push(HleObject::XmlParser {
+                events: vec![XmlEvent::Start {
+                    name: tag.clone(),
+                    attrs: el.attrs.clone(),
+                }],
+                pos: 0,
+            });
+            let set = Value::Obj(self.objects.len() as u32);
+            self.pending_view_inits.push((view, set));
+        }
         let mut id: i32 = -1;
         let mut text: Option<String> = None;
         for attr in &el.attrs {
@@ -2017,13 +2427,13 @@ impl HleHost {
         // A TextView's text is never null in Android (the widget
         // initialises it to ""), even when the layout sets no
         // android:text — EditText.getText() depends on it.
-        if text.is_none() && is_text_view_class(&view_class_for_tag(&el.name)) {
+        if text.is_none() && is_text_view_class(&view_class_for_tag(&tag)) {
             text = Some(String::new());
         }
         let children: Vec<Value> = el
             .children
             .iter()
-            .map(|child| self.build_view(child, res))
+            .map(|child| self.build_view_depth(child, res, depth + 1))
             .collect();
         if let Some(slot) = self.obj_slot(view) {
             if let HleObject::View {
@@ -2151,8 +2561,10 @@ impl HleHost {
             HleObject::ArrayList(elems)
             | HleObject::CopyOnWriteArrayList(elems)
             | HleObject::HashSet(elems)
+            | HleObject::LinkedHashSet(elems)
             | HleObject::CopyOnWriteArraySet(elems)
             | HleObject::LinkedList(elems) => Some(elems.clone()),
+            HleObject::EnumSet { elems, .. } => Some(elems.clone()),
             HleObject::ArrayBackedList(arr) => Some(self.array_elems(*arr)),
             HleObject::MapKeys(map) => self.map_keys(*map),
             HleObject::MapValues(map) => self.map_values(*map),
@@ -2369,11 +2781,57 @@ impl HleHost {
     /// `fontScale` = 1.0, `orientation` = ORIENTATION_PORTRAIT.
     /// `None` for anything else (the caller uses instance storage).
     pub fn framework_field_value(
-        &self,
+        &mut self,
         obj: Value,
         class: &str,
         name: &str,
     ) -> Option<Value> {
+        // `android.content.pm.ApplicationInfo` (fork milestone
+        // 17): the loaded APK's own info. `targetSdkVersion` is
+        // the manifest value version gates read (AppCompat's
+        // ActionBarPolicy among them); the path fields describe
+        // the emulated install — the APK lives in the host's
+        // memory, so the conventional `/data/app/<pkg>` shape is
+        // reported.
+        if class == "Landroid/content/pm/ApplicationInfo;" {
+            let pkg = self.package_name.clone();
+            return Some(match name {
+                "targetSdkVersion" => Value::Int(self.target_sdk as i32),
+                "minSdkVersion" => Value::Int(0),
+                "uid" => Value::Int(10_000),
+                "flags" => Value::Int(0),
+                "packageName" | "processName" => self.alloc_string(pkg),
+                "sourceDir" | "publicSourceDir" => {
+                    self.alloc_string(format!("/data/app/{pkg}/base.apk"))
+                }
+                "dataDir" => self.alloc_string(format!("/data/data/{pkg}")),
+                "nativeLibraryDir" => {
+                    self.alloc_string(format!("/data/app/{pkg}/lib"))
+                }
+                _ => return None,
+            });
+        }
+        // `android.util.TypedValue` (fork milestone 17): the
+        // out-parameter of `TypedArray.getValue` /
+        // `Theme.resolveAttribute`. Its contents live in the
+        // host's `typed_values` (written when the value was
+        // produced); an object nobody wrote to reads as a fresh
+        // TypedValue (type NULL / data 0), which is the JVM
+        // default state anyway.
+        if class == "Landroid/util/TypedValue;" {
+            let key = self.obj_key(obj)?;
+            let tv = self.typed_values.get(&key)?;
+            return Some(match name {
+                "type" => Value::Int(tv.ty as i32),
+                "data" => Value::Int(tv.data as i32),
+                "string" => tv.string_obj.unwrap_or(Value::Obj(0)),
+                "resourceId" => Value::Int(tv.res_id as i32),
+                "assetCookie" => Value::Int(0),
+                "density" => Value::Int(0),
+                "changingConfigurations" => Value::Int(0),
+                _ => return None,
+            });
+        }
         if class != "Landroid/content/res/Configuration;" {
             return None;
         }
@@ -2413,7 +2871,19 @@ impl HleHost {
                     .find(|(idx, _)| *idx == field_idx)
                     .map(|(_, v)| *v)
                     .unwrap_or(Value::Int(0)),
-                _ => Value::Int(0),
+                // Host-modelled objects (fork milestone 17): a
+                // DEX widget subclass converted to a host View by
+                // its framework superclass constructor still owns
+                // real instance fields (AppCompatTextView's helper
+                // fields); they live in the side store.
+                _ => self
+                    .extra_fields
+                    .get(&i)
+                    .and_then(|fields| {
+                        fields.iter().find(|(idx, _)| *idx == field_idx)
+                    })
+                    .map(|(_, v)| *v)
+                    .unwrap_or(Value::Int(0)),
             },
         }
     }
@@ -2432,7 +2902,19 @@ impl HleHost {
                     }
                     true
                 }
-                _ => false,
+                // Host-modelled objects keep their DEX instance
+                // fields in the side store (see `get_field`).
+                Some(_) => {
+                    let fields = self.extra_fields.entry(i).or_default();
+                    if let Some(slot) = fields.iter_mut().find(|(idx, _)| *idx == field_idx)
+                    {
+                        slot.1 = val;
+                    } else {
+                        fields.push((field_idx, val));
+                    }
+                    true
+                }
+                None => false,
             },
         }
     }
@@ -2583,6 +3065,7 @@ impl HleHost {
                         self.collection_to_string(&elems)
                     }
                     HleObject::HashSet(elems)
+                    | HleObject::LinkedHashSet(elems)
                     | HleObject::CopyOnWriteArraySet(elems) => {
                         self.collection_to_string(elems)
                     }
@@ -2635,6 +3118,9 @@ impl HleHost {
                     }
                     HleObject::MethodHandle { .. } => {
                         format!("MethodHandle@{:x}", slot + 1)
+                    }
+                    HleObject::ReflectMethod { name, .. } => {
+                        format!("Method[{name}]@{:x}", slot + 1)
                     }
                     HleObject::MethodType(p) => {
                         let mut s = String::from("(");
@@ -2716,8 +3202,41 @@ impl HleHost {
                     HleObject::Window { .. } => {
                         format!("Window@{:x}", slot + 1)
                     }
-                    HleObject::TypedArray { len } => {
-                        format!("TypedArray[{len}]@{:x}", slot + 1)
+                    HleObject::TypedArray { values } => {
+                        format!("TypedArray[{}]@{:x}", values.len(), slot + 1)
+                    }
+                    HleObject::Theme { applied, .. } => {
+                        format!("Theme[{} styles]@{:x}", applied.len(), slot + 1)
+                    }
+                    HleObject::Drawable(res) => {
+                        format!("Drawable@{res:x}@{:x}", slot + 1)
+                    }
+                    HleObject::XmlParser { events, pos } => {
+                        format!("XmlParser[{}/{}]@{:x}", pos, events.len(), slot + 1)
+                    }
+                    HleObject::EnumSet { elems, .. } => {
+                        format!("EnumSet[{}]@{:x}", elems.len(), slot + 1)
+                    }
+                    HleObject::ServiceLoader { providers, .. } => {
+                        format!("ServiceLoader[{}]@{:x}", providers.len(), slot + 1)
+                    }
+                    HleObject::TextLayout { text } => {
+                        format!("Layout[{} chars]@{:x}", text.len(), slot + 1)
+                    }
+                    HleObject::AssetManager => {
+                        format!("AssetManager@{:x}", slot + 1)
+                    }
+                    HleObject::InputStream { pos, data, .. } => {
+                        format!("InputStream[{}/{}]@{:x}", pos, data.len(), slot + 1)
+                    }
+                    HleObject::OutputStream { buf, .. } => {
+                        format!("OutputStream[{}]@{:x}", buf.len(), slot + 1)
+                    }
+                    HleObject::Reader { pos, text, .. } => {
+                        format!("Reader[{}/{}]@{:x}", pos, text.len(), slot + 1)
+                    }
+                    HleObject::Writer { buf, .. } => {
+                        format!("Writer[{}]@{:x}", buf.len(), slot + 1)
                     }
                     HleObject::PackageManager => {
                         format!("PackageManager@{:x}", slot + 1)
@@ -2921,6 +3440,53 @@ impl HleHost {
         // java.lang.Throwable family: <init> on the well-known exception
         // classes, getMessage()/toString() on throwable objects.
         if let Some(v) = self.try_invoke_throwable(method, args) {
+            return Some(v);
+        }
+
+        // Theme/style resolution (milestone 17): Theme objects,
+        // ContextThemeWrapper state, and the Context theme trio.
+        // Must run before the framework surface below — its
+        // Context handler used to answer obtainStyledAttributes
+        // with an empty array.
+        if let Some(v) = self.try_invoke_theme(method, args) {
+            return Some(v);
+        }
+
+        // XmlPullParser surface (fork milestone 17): parser
+        // objects from `Resources.getLayout`/`getXml`, driven
+        // directly by app DEX (AppCompat's menu inflater).
+        if let Some(v) = self.try_invoke_xml(method, args) {
+            return Some(v);
+        }
+
+        // Drawable handles (fork milestone 17): platform-class
+        // objects from `Resources.getDrawable`; drawing is a
+        // no-op, state queries answer honestly.
+        if let Some(v) = self.try_invoke_drawable(method, args) {
+            return Some(v);
+        }
+
+        // WindowInsets / Insets (fork milestone 17): real
+        // objects, zero insets — the emulated window has no
+        // system bars.
+        if let Some(v) = self.try_invoke_insets(method, args) {
+            return Some(v);
+        }
+        if let Some(v) = self.try_invoke_shortcut(method, args) {
+            return Some(v);
+        }
+        if let Some(v) = self.try_invoke_service_loader(method, args) {
+            return Some(v);
+        }
+        if let Some(v) = self.try_invoke_io(method, args) {
+            return Some(v);
+        }
+        if let Some(v) = self.try_invoke_text_layout(method, args) {
+            return Some(v);
+        }
+
+        // Reflective Method handles (fork milestone 17).
+        if let Some(v) = self.try_invoke_reflect(method, args) {
             return Some(v);
         }
 
@@ -3219,6 +3785,9 @@ impl HleHost {
                 return self.try_invoke_handler(method, args)
             }
             "Ljava/lang/Enum;" => return self.try_invoke_enum(method, args),
+            "Ljava/util/EnumSet;" => {
+                return self.try_invoke_enum_set(method, args)
+            }
             "Ljava/lang/Throwable;" => match method.name.as_str() {
                 // ART never returns a null stack trace; code
                 // that post-processes traces (Kotlin's
@@ -5248,6 +5817,21 @@ impl HleHost {
         }
     }
 
+    /// The shared `ApplicationInfo` for the loaded APK (fork
+    /// milestone 17): one instance, handed out by both
+    /// `Context.getApplicationInfo` and the package manager;
+    /// its fields are served by `framework_field_value`.
+    pub fn application_info(&mut self) -> Value {
+        if let Some(v) = self.app_info {
+            return v;
+        }
+        let v = self.alloc_instance(
+            "Landroid/content/pm/ApplicationInfo;".to_string(),
+        );
+        self.app_info = Some(v);
+        v
+    }
+
     /// The session's `Application` object (fork milestone 16),
     /// allocated on first request.
     pub fn application(&mut self) -> Value {
@@ -5290,6 +5874,14 @@ impl HleHost {
         method: &MethodId,
         args: &[Value],
     ) -> Option<Value> {
+        // Only `LayoutInflater`'s own methods: static binding
+        // helpers (`ActivityMainBinding.inflate(inflater, …)`)
+        // also carry the inflater as their first argument, and
+        // claiming those returned a bare fallback view as the
+        // "binding" (fork milestone 17, found on Coffee).
+        if method.class != "Landroid/view/LayoutInflater;" {
+            return None;
+        }
         let recv = *args.first()?;
         let is_inflater = matches!(
             &self.objects[self.obj_slot(recv)?],
@@ -5366,6 +5958,1441 @@ impl HleHost {
                 let (_, a) = self.enum_info.get(&self.obj_key(recv)?)?;
                 let (_, b) = self.enum_info.get(&self.obj_key(other)?)?;
                 Some(Value::Int(a - b))
+            }
+            _ => None,
+        }
+    }
+
+    /// All constants of an enum class known to the host, in
+    /// ordinal order (fork milestone 17): the class's constants
+    /// are the `Instance`s whose `Enum.<init>` captured an
+    /// `enum_info` entry. Empty until the class initialises.
+    fn enum_universe(&self, class: &str) -> Vec<Value> {
+        let mut found: Vec<(i32, Value)> = Vec::new();
+        for (i, obj) in self.objects.iter().enumerate() {
+            if let HleObject::Instance { class: c, .. } = obj {
+                if c == class {
+                    let v = Value::Obj((i + 1) as u32);
+                    if let Some((_, ord)) = self.enum_info.get(&((i + 1) as u32)) {
+                        found.push((*ord, v));
+                    }
+                }
+            }
+        }
+        found.sort_by_key(|(o, _)| *o);
+        found.into_iter().map(|(_, v)| v).collect()
+    }
+
+    /// `java.util.EnumSet` (fork milestone 17): a real element
+    /// store over the enum constants the host knows. The
+    /// universe of an enum class is discovered by scanning for
+    /// its constant instances (see `enum_universe`); `allOf` on
+    /// a class whose `<clinit>` has not run yet records
+    /// `universe_pending` and re-scans lazily on first read, so
+    /// a set created early still fills in once the constants
+    /// exist. Diary's markdown stack (commonmark/autolink)
+    /// builds its link-type set with `EnumSet.of(...)` in a
+    /// constructor — the milestone-16 wall was this class being
+    /// a null stub.
+    fn try_invoke_enum_set(
+        &mut self,
+        method: &MethodId,
+        args: &[Value],
+    ) -> Option<Value> {
+        let name = method.name.as_str();
+        if method.class == "Ljava/util/EnumSet;" {
+            // ---- statics ----
+            let class_arg = args
+                .first()
+                .and_then(|v| self.class_descriptor(*v));
+            match name {
+                "allOf" => {
+                    let class = class_arg?;
+                    let elems = self.enum_universe(&class);
+                    let pending = elems.is_empty();
+                    self.objects.push(HleObject::EnumSet {
+                        enum_class: class,
+                        elems,
+                        universe_pending: pending,
+                    });
+                    return Some(Value::Obj(self.objects.len() as u32));
+                }
+                "noneOf" => {
+                    let class = class_arg?;
+                    self.objects.push(HleObject::EnumSet {
+                        enum_class: class,
+                        elems: Vec::new(),
+                        universe_pending: false,
+                    });
+                    return Some(Value::Obj(self.objects.len() as u32));
+                }
+                "of" => {
+                    // of(E), of(E,E), …, of(E, E[]): the element
+                    // class comes from the first element.
+                    let first = *args.first()?;
+                    let class = self.class_of(first)?;
+                    let mut elems = vec![first];
+                    for a in &args[1..] {
+                        if let Some(slot) = self.obj_slot(*a) {
+                            if let HleObject::Array { elems: arr, .. } =
+                                &self.objects[slot]
+                            {
+                                elems.extend(arr.iter().copied());
+                                continue;
+                            }
+                        }
+                        elems.push(*a);
+                    }
+                    elems.retain(|v| *v != Value::Obj(0));
+                    self.objects.push(HleObject::EnumSet {
+                        enum_class: class,
+                        elems,
+                        universe_pending: false,
+                    });
+                    return Some(Value::Obj(self.objects.len() as u32));
+                }
+                "copyOf" => {
+                    let src = *args.first()?;
+                    if let Some(slot) = self.obj_slot(src) {
+                        if let HleObject::EnumSet {
+                            enum_class,
+                            elems,
+                            universe_pending,
+                        } = &self.objects[slot]
+                        {
+                            let (c, e, p) = (
+                                enum_class.clone(),
+                                elems.clone(),
+                                *universe_pending,
+                            );
+                            self.objects.push(HleObject::EnumSet {
+                                enum_class: c,
+                                elems: e,
+                                universe_pending: p,
+                            });
+                            return Some(Value::Obj(self.objects.len() as u32));
+                        }
+                    }
+                    // copyOf(Collection): the element class comes
+                    // from the first element (an empty collection
+                    // is an IllegalArgumentException in the JDK;
+                    // here it yields an untyped empty set).
+                    let elems = self.collection_elements(src)?;
+                    let class = elems
+                        .first()
+                        .and_then(|v| self.class_of(*v))
+                        .unwrap_or_default();
+                    self.objects.push(HleObject::EnumSet {
+                        enum_class: class,
+                        elems,
+                        universe_pending: false,
+                    });
+                    return Some(Value::Obj(self.objects.len() as u32));
+                }
+                "complementOf" => {
+                    let src = *args.first()?;
+                    let slot = self.obj_slot(src)?;
+                    let (class, elems) = match &self.objects[slot] {
+                        HleObject::EnumSet {
+                            enum_class, elems, ..
+                        } => (enum_class.clone(), elems.clone()),
+                        _ => return None,
+                    };
+                    let rest: Vec<Value> = self
+                        .enum_universe(&class)
+                        .into_iter()
+                        .filter(|v| !elems.contains(v))
+                        .collect();
+                    self.objects.push(HleObject::EnumSet {
+                        enum_class: class,
+                        elems: rest,
+                        universe_pending: false,
+                    });
+                    return Some(Value::Obj(self.objects.len() as u32));
+                }
+                "range" => {
+                    let from = *args.first()?;
+                    let to = *args.get(1)?;
+                    let class = self.class_of(from)?;
+                    let (_, lo) = self.enum_info.get(&self.obj_key(from)?)?.clone();
+                    let (_, hi) = self.enum_info.get(&self.obj_key(to)?)?.clone();
+                    let elems: Vec<Value> = self
+                        .enum_universe(&class)
+                        .into_iter()
+                        .filter(|v| {
+                            self.enum_info
+                                .get(&self.obj_key(*v).unwrap_or(0))
+                                .is_some_and(|(_, o)| *o >= lo && *o <= hi)
+                        })
+                        .collect();
+                    self.objects.push(HleObject::EnumSet {
+                        enum_class: class,
+                        elems,
+                        universe_pending: false,
+                    });
+                    return Some(Value::Obj(self.objects.len() as u32));
+                }
+                _ => return None,
+            }
+        }
+
+        // ---- instance methods ----
+        let recv = *args.first()?;
+        let slot = self.obj_slot(recv)?;
+        if !matches!(self.objects[slot], HleObject::EnumSet { .. }) {
+            return None;
+        }
+        // A pending universe resolves on first read.
+        let pending = match &self.objects[slot] {
+            HleObject::EnumSet {
+                universe_pending, ..
+            } => *universe_pending,
+            _ => false,
+        };
+        if pending {
+            let class = match &self.objects[slot] {
+                HleObject::EnumSet { enum_class, .. } => enum_class.clone(),
+                _ => unreachable!(),
+            };
+            let universe = self.enum_universe(&class);
+            if !universe.is_empty() {
+                if let HleObject::EnumSet {
+                    elems,
+                    universe_pending,
+                    ..
+                } = &mut self.objects[slot]
+                {
+                    *elems = universe;
+                    *universe_pending = false;
+                }
+            }
+        }
+        match name {
+            "add" => {
+                let elem = *args.get(1)?;
+                match &mut self.objects[slot] {
+                    HleObject::EnumSet { elems, .. } => {
+                        if elems.contains(&elem) {
+                            Some(Value::Int(0))
+                        } else {
+                            elems.push(elem);
+                            Some(Value::Int(1))
+                        }
+                    }
+                    _ => None,
+                }
+            }
+            "addAll" => {
+                let other = self.collection_elements(*args.get(1)?)?;
+                match &mut self.objects[slot] {
+                    HleObject::EnumSet { elems, .. } => {
+                        let mut changed = false;
+                        for e in other {
+                            if !elems.contains(&e) {
+                                elems.push(e);
+                                changed = true;
+                            }
+                        }
+                        Some(Value::Int(changed as i32))
+                    }
+                    _ => None,
+                }
+            }
+            "contains" => {
+                let elem = *args.get(1)?;
+                match &self.objects[slot] {
+                    HleObject::EnumSet { elems, .. } => {
+                        Some(Value::Int(elems.contains(&elem) as i32))
+                    }
+                    _ => None,
+                }
+            }
+            "containsAll" => {
+                let other = self.collection_elements(*args.get(1)?)?;
+                match &self.objects[slot] {
+                    HleObject::EnumSet { elems, .. } => Some(Value::Int(
+                        other.iter().all(|e| elems.contains(e)) as i32,
+                    )),
+                    _ => None,
+                }
+            }
+            "remove" => {
+                let elem = *args.get(1)?;
+                match &mut self.objects[slot] {
+                    HleObject::EnumSet { elems, .. } => {
+                        let before = elems.len();
+                        elems.retain(|e| *e != elem);
+                        Some(Value::Int((elems.len() != before) as i32))
+                    }
+                    _ => None,
+                }
+            }
+            "removeAll" | "retainAll" => {
+                let other = self.collection_elements(*args.get(1)?)?;
+                match &mut self.objects[slot] {
+                    HleObject::EnumSet { elems, .. } => {
+                        let before = elems.len();
+                        if name == "removeAll" {
+                            elems.retain(|e| !other.contains(e));
+                        } else {
+                            elems.retain(|e| other.contains(e));
+                        }
+                        Some(Value::Int((elems.len() != before) as i32))
+                    }
+                    _ => None,
+                }
+            }
+            "clear" => {
+                if let HleObject::EnumSet { elems, .. } = &mut self.objects[slot] {
+                    elems.clear();
+                }
+                Some(Value::Int(0))
+            }
+            "size" => match &self.objects[slot] {
+                HleObject::EnumSet { elems, .. } => {
+                    Some(Value::Int(elems.len() as i32))
+                }
+                _ => None,
+            },
+            "isEmpty" => match &self.objects[slot] {
+                HleObject::EnumSet { elems, .. } => {
+                    Some(Value::Int(elems.is_empty() as i32))
+                }
+                _ => None,
+            },
+            "iterator" => {
+                // A snapshot list backs the iterator (its
+                // `remove()` does not write back — documented).
+                let elems = match &self.objects[slot] {
+                    HleObject::EnumSet { elems, .. } => elems.clone(),
+                    _ => return None,
+                };
+                self.objects.push(HleObject::ArrayList(elems));
+                let list = Value::Obj(self.objects.len() as u32);
+                Some(self.alloc_iterator(IterSource::ListOf(list)))
+            }
+            "toArray" => {
+                let elems = match &self.objects[slot] {
+                    HleObject::EnumSet { elems, .. } => elems.clone(),
+                    _ => return None,
+                };
+                let class = match &self.objects[slot] {
+                    HleObject::EnumSet { enum_class, .. } => {
+                        Some(enum_class.clone())
+                    }
+                    _ => None,
+                };
+                Some(self.alloc_array_elems_typed(elems, class))
+            }
+            "equals" => {
+                let other = *args.get(1)?;
+                let mine = match &self.objects[slot] {
+                    HleObject::EnumSet {
+                        enum_class, elems, ..
+                    } => (enum_class.clone(), elems.clone()),
+                    _ => return None,
+                };
+                let theirs = self.obj_slot(other).and_then(|s| match &self.objects[s] {
+                    HleObject::EnumSet {
+                        enum_class, elems, ..
+                    } => Some((enum_class.clone(), elems.clone())),
+                    _ => None,
+                });
+                Some(Value::Int(match theirs {
+                    Some((c, e)) => {
+                        (c == mine.0
+                            && e.len() == mine.1.len()
+                            && e.iter().all(|v| mine.1.contains(v)))
+                            as i32
+                    }
+                    None => 0,
+                }))
+            }
+            "hashCode" => {
+                // AbstractSet's contract: the sum of element
+                // hash codes (identity hashes here).
+                match &self.objects[slot] {
+                    HleObject::EnumSet { elems, .. } => Some(Value::Int(
+                        elems
+                            .iter()
+                            .map(|v| match v {
+                                Value::Obj(i) => *i as i32,
+                                _ => 0,
+                            })
+                            .sum(),
+                    )),
+                    _ => None,
+                }
+            }
+            "clone" => {
+                let copy = match &self.objects[slot] {
+                    HleObject::EnumSet {
+                        enum_class,
+                        elems,
+                        universe_pending,
+                    } => HleObject::EnumSet {
+                        enum_class: enum_class.clone(),
+                        elems: elems.clone(),
+                        universe_pending: *universe_pending,
+                    },
+                    _ => return None,
+                };
+                self.objects.push(copy);
+                Some(Value::Obj(self.objects.len() as u32))
+            }
+            _ => None,
+        }
+    }
+
+    /// The shared `AssetManager` object (fork milestone 17).
+    pub fn asset_manager(&mut self) -> Value {
+        if let Some(v) = self.asset_manager {
+            return v;
+        }
+        self.objects.push(HleObject::AssetManager);
+        let v = Value::Obj(self.objects.len() as u32);
+        self.asset_manager = Some(v);
+        v
+    }
+
+    /// Write `bytes` into the output stream `target` (fork
+    /// milestone 17): the bytes land in the stream's own buffer
+    /// only — a buffered stream forwards them to its wrapped
+    /// stream at `flush`/`close` time (see `output_flush`), as
+    /// on a real device. A leaf file stream also persists its
+    /// buffer (the file's full content by construction) to the
+    /// file store on every write, so a reader opening the file
+    /// while the writer is still open sees the content.
+    fn stream_write(&mut self, target: Value, bytes: &[u8]) {
+        let Some(slot) = self.obj_slot(target) else {
+            return;
+        };
+        let path = match &mut self.objects[slot] {
+            HleObject::OutputStream {
+                buf,
+                wrapped: None,
+                path,
+                ..
+            } => {
+                buf.extend_from_slice(bytes);
+                path.clone()
+            }
+            HleObject::OutputStream { buf, .. } => {
+                buf.extend_from_slice(bytes);
+                None
+            }
+            _ => return,
+        };
+        if let Some(p) = path {
+            if let HleObject::OutputStream { buf, .. } = &self.objects[slot] {
+                let content = buf.clone();
+                self.file_store.insert(p.clone(), content);
+                self.file_files.insert(p);
+            }
+        }
+    }
+
+    /// Flush a `Writer` (fork milestone 17): its buffered text
+    /// goes to the wrapped stream/writer, or — for a file
+    /// writer — is written to the file store as UTF-8. A file
+    /// writer's buffer is the file's whole text (seeded at open
+    /// when appending), so persisting replaces the entry.
+    fn writer_flush(&mut self, target: Value) {
+        let Some(slot) = self.obj_slot(target) else {
+            return;
+        };
+        let (text, wrapped, path) = match &self.objects[slot] {
+            HleObject::Writer {
+                buf,
+                wrapped,
+                path,
+                ..
+            } => (buf.clone(), *wrapped, path.clone()),
+            _ => return,
+        };
+        match wrapped {
+            Some(w) => {
+                let w_is_writer = self
+                    .obj_slot(w)
+                    .is_some_and(|s| matches!(self.objects[s], HleObject::Writer { .. }));
+                if w_is_writer {
+                    if let Some(ws) = self.obj_slot(w) {
+                        if let HleObject::Writer { buf, .. } = &mut self.objects[ws] {
+                            buf.push_str(&text);
+                        }
+                    }
+                    self.writer_flush(w);
+                } else {
+                    self.stream_write(w, text.as_bytes());
+                    self.output_flush(w);
+                }
+                // The text now lives downstream; clear our copy.
+                if let HleObject::Writer { buf, .. } = &mut self.objects[slot] {
+                    buf.clear();
+                }
+            }
+            None => {
+                if let Some(p) = path {
+                    self.file_store.insert(p, text.into_bytes());
+                }
+            }
+        }
+    }
+
+    /// Flush an `OutputStream` (fork milestone 17): a buffered
+    /// stream pushes its buffer into its wrapped stream (which
+    /// persists if it is a file leaf); a leaf file stream
+    /// persists its buffer (the file's whole content) to the
+    /// store.
+    fn output_flush(&mut self, target: Value) {
+        let Some(slot) = self.obj_slot(target) else {
+            return;
+        };
+        let (buf, wrapped, path) = match &self.objects[slot] {
+            HleObject::OutputStream {
+                buf,
+                wrapped,
+                path,
+                ..
+            } => (buf.clone(), *wrapped, path.clone()),
+            _ => return,
+        };
+        match wrapped {
+            Some(w) => {
+                self.stream_write(w, &buf);
+                self.output_flush(w);
+                if let HleObject::OutputStream { buf: b2, .. } =
+                    &mut self.objects[slot]
+                {
+                    b2.clear();
+                }
+            }
+            None => {
+                if let Some(p) = path {
+                    self.file_store.insert(p.clone(), buf);
+                    self.file_files.insert(p);
+                }
+            }
+        }
+    }
+
+    /// `java.io` streams/readers/writers + `AssetManager` (fork
+    /// milestone 17): an honest in-memory byte layer. File
+    /// contents live in the host's `file_store` (seeded empty;
+    /// files appear when the app writes them, and `File` queries
+    /// consult it), asset contents come from the APK's `assets/`
+    /// tree. Stream constructors snapshot or adopt their source
+    /// as documented per class; charsets are always UTF-8 (the
+    /// charset every stream here speaks). This is the layer
+    /// Diary's asset reading (`getAssets().open(...)` →
+    /// `InputStreamReader` → `BufferedReader.readLine`) runs on.
+    fn try_invoke_io(&mut self, method: &MethodId, args: &[Value]) -> Option<Value> {
+        let name = method.name.as_str();
+        let class = method.class.as_str();
+
+        // ---- AssetManager ----
+        if class == "Landroid/content/res/AssetManager;" {
+            let recv = *args.first()?;
+            if !matches!(
+                self.objects[self.obj_slot(recv)?],
+                HleObject::AssetManager
+            ) {
+                return None;
+            }
+            return match name {
+                "open" => {
+                    let asset = self.string_content(*args.get(1)?)?;
+                    match self.assets.get(&asset).cloned() {
+                        Some(data) => {
+                            self.objects.push(HleObject::InputStream {
+                                class: "Landroid/content/res/AssetManager$AssetInputStream;"
+                                    .to_string(),
+                                data,
+                                pos: 0,
+                                mark: None,
+                            });
+                            Some(Value::Obj(self.objects.len() as u32))
+                        }
+                        None => {
+                            self.raise_exception(
+                                "Ljava/io/FileNotFoundException;",
+                                asset,
+                            );
+                            Some(Value::Obj(0))
+                        }
+                    }
+                }
+                "list" => {
+                    let dir = self.string_content(*args.get(1)?)?;
+                    let prefix = if dir.is_empty() {
+                        String::new()
+                    } else {
+                        format!("{dir}/")
+                    };
+                    let mut names: Vec<String> = Vec::new();
+                    for key in self.assets.keys() {
+                        if let Some(rest) = key.strip_prefix(&prefix) {
+                            let head = rest.split('/').next().unwrap_or(rest);
+                            if !head.is_empty() && !names.iter().any(|n| n == head) {
+                                names.push(head.to_string());
+                            }
+                        }
+                    }
+                    names.sort();
+                    let elems: Vec<Value> = names
+                        .into_iter()
+                        .map(|n| self.alloc_string(n))
+                        .collect();
+                    Some(self.alloc_array_elems_typed(
+                        elems,
+                        Some("Ljava/lang/String;".to_string()),
+                    ))
+                }
+                _ => None,
+            };
+        }
+
+        // ---- constructors ----
+        if name == "<init>" {
+            let recv = *args.first()?;
+            let params = &method.proto.parameters;
+            let p0 = params.first().map(|s| s.as_str());
+            let converted: Option<HleObject> = match class {
+                "Ljava/io/FileInputStream;" => {
+                    let path = match p0 {
+                        Some("Ljava/io/File;") => {
+                            self.file_path(*args.get(1)?)?
+                        }
+                        Some("Ljava/lang/String;") => {
+                            self.string_content(*args.get(1)?)?
+                        }
+                        _ => return None,
+                    };
+                    match self.file_store.get(&path).cloned() {
+                        Some(data) => Some(HleObject::InputStream {
+                            class: class.to_string(),
+                            data,
+                            pos: 0,
+                            mark: None,
+                        }),
+                        None => {
+                            self.raise_exception(
+                                "Ljava/io/FileNotFoundException;",
+                                path,
+                            );
+                            return Some(Value::Int(0));
+                        }
+                    }
+                }
+                "Ljava/io/ByteArrayInputStream;" => {
+                    let arr = *args.get(1)?;
+                    let len = self.array_len(arr)?;
+                    let mut data = Vec::with_capacity(len as usize);
+                    for i in 0..len {
+                        data.push(self.array_get(arr, i)?.as_int() as u8);
+                    }
+                    Some(HleObject::InputStream {
+                        class: class.to_string(),
+                        data,
+                        pos: 0,
+                        mark: None,
+                    })
+                }
+                "Ljava/io/BufferedInputStream;" => {
+                    // Snapshot the wrapped stream's remaining
+                    // bytes (documented: later direct reads of
+                    // the wrapped stream do not interleave).
+                    let src = *args.get(1)?;
+                    match &self.objects[self.obj_slot(src)?] {
+                        HleObject::InputStream { data, pos, .. } => {
+                            Some(HleObject::InputStream {
+                                class: class.to_string(),
+                                data: data.clone(),
+                                pos: *pos,
+                                mark: None,
+                            })
+                        }
+                        _ => return None,
+                    }
+                }
+                "Ljava/io/InputStreamReader;" => {
+                    let src = *args.get(1)?;
+                    match &self.objects[self.obj_slot(src)?] {
+                        HleObject::InputStream { data, pos, .. } => {
+                            let text = String::from_utf8_lossy(&data[*pos..])
+                                .encode_utf16()
+                                .collect();
+                            Some(HleObject::Reader {
+                                class: class.to_string(),
+                                text,
+                                pos: 0,
+                            })
+                        }
+                        _ => return None,
+                    }
+                }
+                "Ljava/io/BufferedReader;" => {
+                    let src = *args.get(1)?;
+                    match &self.objects[self.obj_slot(src)?] {
+                        HleObject::Reader { text, pos, .. } => {
+                            Some(HleObject::Reader {
+                                class: class.to_string(),
+                                text: text.clone(),
+                                pos: *pos,
+                            })
+                        }
+                        _ => return None,
+                    }
+                }
+                "Ljava/io/StringReader;" => {
+                    let s = self.string_content(*args.get(1)?)?;
+                    Some(HleObject::Reader {
+                        class: class.to_string(),
+                        text: s.encode_utf16().collect(),
+                        pos: 0,
+                    })
+                }
+                "Ljava/io/FileReader;" => {
+                    let path = match p0 {
+                        Some("Ljava/io/File;") => {
+                            self.file_path(*args.get(1)?)?
+                        }
+                        Some("Ljava/lang/String;") => {
+                            self.string_content(*args.get(1)?)?
+                        }
+                        _ => return None,
+                    };
+                    match self.file_store.get(&path).cloned() {
+                        Some(data) => Some(HleObject::Reader {
+                            class: class.to_string(),
+                            text: String::from_utf8_lossy(&data)
+                                .encode_utf16()
+                                .collect(),
+                            pos: 0,
+                        }),
+                        None => {
+                            self.raise_exception(
+                                "Ljava/io/FileNotFoundException;",
+                                path,
+                            );
+                            return Some(Value::Int(0));
+                        }
+                    }
+                }
+                "Ljava/io/FileOutputStream;" => {
+                    let path = match p0 {
+                        Some("Ljava/io/File;") => {
+                            self.file_path(*args.get(1)?)?
+                        }
+                        Some("Ljava/lang/String;") => {
+                            self.string_content(*args.get(1)?)?
+                        }
+                        _ => return None,
+                    };
+                    let append = params
+                        .get(1)
+                        .is_some_and(|p| p == "Z")
+                        && args.get(2).is_some_and(|v| v.as_int() != 0);
+                    // Opening truncates (or seeds, when appending)
+                    // — the buffer is the file's content from
+                    // here on.
+                    let buf = if append {
+                        self.file_store.get(&path).cloned().unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    };
+                    self.file_store.insert(path.clone(), buf.clone());
+                    self.file_files.insert(path.clone());
+                    Some(HleObject::OutputStream {
+                        class: class.to_string(),
+                        path: Some(path),
+                        buf,
+                        closed: false,
+                        wrapped: None,
+                    })
+                }
+                "Ljava/io/ByteArrayOutputStream;" => Some(HleObject::OutputStream {
+                    class: class.to_string(),
+                    path: None,
+                    buf: Vec::new(),
+                    closed: false,
+                    wrapped: None,
+                }),
+                "Ljava/io/BufferedOutputStream;" => {
+                    let src = *args.get(1)?;
+                    match &self.objects[self.obj_slot(src)?] {
+                        HleObject::OutputStream { .. } => {
+                            Some(HleObject::OutputStream {
+                                class: class.to_string(),
+                                path: None,
+                                buf: Vec::new(),
+                                closed: false,
+                                wrapped: Some(src),
+                            })
+                        }
+                        _ => return None,
+                    }
+                }
+                "Ljava/io/OutputStreamWriter;" => {
+                    let src = *args.get(1)?;
+                    if !matches!(
+                        self.objects[self.obj_slot(src)?],
+                        HleObject::OutputStream { .. }
+                    ) {
+                        return None;
+                    }
+                    Some(HleObject::Writer {
+                        class: class.to_string(),
+                        path: None,
+                        buf: String::new(),
+                        closed: false,
+                        wrapped: Some(src),
+                    })
+                }
+                "Ljava/io/FileWriter;" => {
+                    let path = match p0 {
+                        Some("Ljava/io/File;") => {
+                            self.file_path(*args.get(1)?)?
+                        }
+                        Some("Ljava/lang/String;") => {
+                            self.string_content(*args.get(1)?)?
+                        }
+                        _ => return None,
+                    };
+                    let append = params
+                        .get(1)
+                        .is_some_and(|p| p == "Z")
+                        && args.get(2).is_some_and(|v| v.as_int() != 0);
+                    let buf = if append {
+                        self.file_store
+                            .get(&path)
+                            .map(|d| String::from_utf8_lossy(d).into_owned())
+                            .unwrap_or_default()
+                    } else {
+                        String::new()
+                    };
+                    self.file_files.insert(path.clone());
+                    Some(HleObject::Writer {
+                        class: class.to_string(),
+                        path: Some(path),
+                        buf,
+                        closed: false,
+                        wrapped: None,
+                    })
+                }
+                "Ljava/io/StringWriter;" => Some(HleObject::Writer {
+                    class: class.to_string(),
+                    path: None,
+                    buf: String::new(),
+                    closed: false,
+                    wrapped: None,
+                }),
+                "Ljava/io/BufferedWriter;" => {
+                    let src = *args.get(1)?;
+                    if !matches!(
+                        self.objects[self.obj_slot(src)?],
+                        HleObject::Writer { .. }
+                    ) {
+                        return None;
+                    }
+                    Some(HleObject::Writer {
+                        class: class.to_string(),
+                        path: None,
+                        buf: String::new(),
+                        closed: false,
+                        wrapped: Some(src),
+                    })
+                }
+                _ => None,
+            };
+            if let Some(obj) = converted {
+                if self.convert_fresh_instance(recv, obj) {
+                    return Some(Value::Int(0));
+                }
+            }
+            return None;
+        }
+
+        // ---- instance methods ----
+        let recv = *args.first()?;
+        let slot = self.obj_slot(recv)?;
+        match &self.objects[slot] {
+            HleObject::InputStream { .. } => self.invoke_input_stream(recv, method, args),
+            HleObject::OutputStream { .. } => {
+                self.invoke_output_stream(recv, method, args)
+            }
+            HleObject::Reader { .. } => self.invoke_reader(recv, method, args),
+            HleObject::Writer { .. } => self.invoke_writer(recv, method, args),
+            _ => None,
+        }
+    }
+
+    /// `InputStream` instance methods over the in-memory bytes.
+    fn invoke_input_stream(
+        &mut self,
+        recv: Value,
+        method: &MethodId,
+        args: &[Value],
+    ) -> Option<Value> {
+        let name = method.name.as_str();
+        let slot = self.obj_slot(recv)?;
+        match name {
+            "read" => {
+                let params = &method.proto.parameters;
+                if params.is_empty() {
+                    match &mut self.objects[slot] {
+                        HleObject::InputStream { data, pos, .. } => {
+                            if *pos >= data.len() {
+                                Some(Value::Int(-1))
+                            } else {
+                                let b = data[*pos] as i32;
+                                *pos += 1;
+                                Some(Value::Int(b))
+                            }
+                        }
+                        _ => None,
+                    }
+                } else {
+                    // read(byte[]) / read(byte[], off, len)
+                    let arr = *args.get(1)?;
+                    let (off, len) = if params.len() >= 3 {
+                        (args.get(2)?.as_int(), args.get(3)?.as_int())
+                    } else {
+                        (0, self.array_len(arr)?)
+                    };
+                    let avail = match &self.objects[slot] {
+                        HleObject::InputStream { data, pos, .. } => {
+                            data.len().saturating_sub(*pos)
+                        }
+                        _ => return None,
+                    };
+                    if avail == 0 {
+                        return Some(Value::Int(-1));
+                    }
+                    let n = (len.max(0) as usize).min(avail);
+                    let start = match &self.objects[slot] {
+                        HleObject::InputStream { pos, .. } => *pos,
+                        _ => return None,
+                    };
+                    let bytes: Vec<i32> = match &self.objects[slot] {
+                        HleObject::InputStream { data, .. } => data
+                            [start..start + n]
+                            .iter()
+                            .map(|b| *b as i8 as i32)
+                            .collect(),
+                        _ => return None,
+                    };
+                    for (i, b) in bytes.iter().enumerate() {
+                        self.array_set(arr, off + i as i32, Value::Int(*b));
+                    }
+                    if let HleObject::InputStream { pos, .. } =
+                        &mut self.objects[slot]
+                    {
+                        *pos += n;
+                    }
+                    Some(Value::Int(n as i32))
+                }
+            }
+            "available" => match &self.objects[slot] {
+                HleObject::InputStream { data, pos, .. } => {
+                    Some(Value::Int((data.len() - *pos) as i32))
+                }
+                _ => None,
+            },
+            "skip" => {
+                let want = wide_pair(args, 1).max(0) as usize;
+                match &mut self.objects[slot] {
+                    HleObject::InputStream { data, pos, .. } => {
+                        let n = want.min(data.len() - *pos);
+                        *pos += n;
+                        Some(Value::Wide(n as i64))
+                    }
+                    _ => None,
+                }
+            }
+            "mark" => {
+                if let HleObject::InputStream { pos, mark, .. } =
+                    &mut self.objects[slot]
+                {
+                    *mark = Some(*pos);
+                }
+                Some(Value::Int(0))
+            }
+            "reset" => {
+                match &mut self.objects[slot] {
+                    HleObject::InputStream { pos, mark, .. } => {
+                        match mark {
+                            Some(m) => *pos = *m,
+                            None => {
+                                self.raise_exception(
+                                    "Ljava/io/IOException;",
+                                    "Resetting to invalid mark".to_string(),
+                                );
+                            }
+                        }
+                    }
+                    _ => return None,
+                }
+                Some(Value::Int(0))
+            }
+            "markSupported" => Some(Value::Int(1)),
+            "close" => Some(Value::Int(0)),
+            "readAllBytes" => {
+                let bytes: Vec<Value> = match &mut self.objects[slot] {
+                    HleObject::InputStream { data, pos, .. } => {
+                        let out = data[*pos..]
+                            .iter()
+                            .map(|b| Value::Int(*b as i8 as i32))
+                            .collect();
+                        *pos = data.len();
+                        out
+                    }
+                    _ => return None,
+                };
+                Some(self.alloc_array_elems_typed(bytes, Some("B".to_string())))
+            }
+            _ => None,
+        }
+    }
+
+    /// `OutputStream` instance methods (incl. the
+    /// `ByteArrayOutputStream` read-backs).
+    fn invoke_output_stream(
+        &mut self,
+        recv: Value,
+        method: &MethodId,
+        args: &[Value],
+    ) -> Option<Value> {
+        let name = method.name.as_str();
+        let slot = self.obj_slot(recv)?;
+        match name {
+            "write" => {
+                let params = &method.proto.parameters;
+                let bytes: Vec<u8> = if params.len() == 1 && params[0] == "I" {
+                    vec![args.get(1)?.as_int() as u8]
+                } else {
+                    let arr = *args.get(1)?;
+                    let (off, len) = if params.len() >= 3 {
+                        (args.get(2)?.as_int(), args.get(3)?.as_int())
+                    } else {
+                        (0, self.array_len(arr)?)
+                    };
+                    let mut out = Vec::with_capacity(len.max(0) as usize);
+                    for i in 0..len.max(0) {
+                        out.push(self.array_get(arr, off + i)?.as_int() as u8);
+                    }
+                    out
+                };
+                self.stream_write(recv, &bytes);
+                Some(Value::Int(0))
+            }
+            "flush" => {
+                self.output_flush(recv);
+                Some(Value::Int(0))
+            }
+            "close" => {
+                self.output_flush(recv);
+                if let HleObject::OutputStream { closed, .. } =
+                    &mut self.objects[slot]
+                {
+                    *closed = true;
+                }
+                Some(Value::Int(0))
+            }
+            "toByteArray" => match &self.objects[slot] {
+                HleObject::OutputStream { buf, .. } => {
+                    let bytes: Vec<Value> = buf
+                        .iter()
+                        .map(|b| Value::Int(*b as i8 as i32))
+                        .collect();
+                    Some(self.alloc_array_elems_typed(bytes, Some("B".to_string())))
+                }
+                _ => None,
+            },
+            "toString" => match &self.objects[slot] {
+                HleObject::OutputStream { buf, .. } => {
+                    let s = String::from_utf8_lossy(buf).into_owned();
+                    Some(self.alloc_string(s))
+                }
+                _ => None,
+            },
+            "size" => match &self.objects[slot] {
+                HleObject::OutputStream { buf, .. } => {
+                    Some(Value::Int(buf.len() as i32))
+                }
+                _ => None,
+            },
+            "reset" => {
+                if let HleObject::OutputStream { buf, .. } =
+                    &mut self.objects[slot]
+                {
+                    buf.clear();
+                }
+                Some(Value::Int(0))
+            }
+            _ => None,
+        }
+    }
+
+    /// `Reader` instance methods (incl. `BufferedReader.readLine`).
+    fn invoke_reader(
+        &mut self,
+        recv: Value,
+        method: &MethodId,
+        args: &[Value],
+    ) -> Option<Value> {
+        let name = method.name.as_str();
+        let slot = self.obj_slot(recv)?;
+        match name {
+            "read" => {
+                let params = &method.proto.parameters;
+                if params.is_empty() {
+                    match &mut self.objects[slot] {
+                        HleObject::Reader { text, pos, .. } => {
+                            if *pos >= text.len() {
+                                Some(Value::Int(-1))
+                            } else {
+                                let u = text[*pos] as i32;
+                                *pos += 1;
+                                Some(Value::Int(u))
+                            }
+                        }
+                        _ => None,
+                    }
+                } else {
+                    let arr = *args.get(1)?;
+                    let (off, len) = if params.len() >= 3 {
+                        (args.get(2)?.as_int(), args.get(3)?.as_int())
+                    } else {
+                        (0, self.array_len(arr)?)
+                    };
+                    let (units, new_pos) = match &self.objects[slot] {
+                        HleObject::Reader { text, pos, .. } => {
+                            let n = (len.max(0) as usize).min(text.len() - *pos);
+                            (text[*pos..*pos + n].to_vec(), *pos + n)
+                        }
+                        _ => return None,
+                    };
+                    if units.is_empty() {
+                        return Some(Value::Int(-1));
+                    }
+                    for (i, u) in units.iter().enumerate() {
+                        self.array_set(arr, off + i as i32, Value::Int(*u as i32));
+                    }
+                    if let HleObject::Reader { pos, .. } = &mut self.objects[slot] {
+                        *pos = new_pos;
+                    }
+                    Some(Value::Int(units.len() as i32))
+                }
+            }
+            "readLine" => {
+                // BufferedReader only — the class check keeps a
+                // plain Reader from growing the method.
+                let is_buffered = match &self.objects[slot] {
+                    HleObject::Reader { class, .. } => {
+                        class == "Ljava/io/BufferedReader;"
+                    }
+                    _ => false,
+                };
+                if !is_buffered {
+                    return None;
+                }
+                match &mut self.objects[slot] {
+                    HleObject::Reader { text, pos, .. } => {
+                        if *pos >= text.len() {
+                            return Some(Value::Obj(0));
+                        }
+                        let start = *pos;
+                        let mut end = start;
+                        while end < text.len()
+                            && text[end] != b'\n' as u16
+                            && text[end] != b'\r' as u16
+                        {
+                            end += 1;
+                        }
+                        let line: String =
+                            char::decode_utf16(text[start..end].iter().copied())
+                                .map(|r| r.unwrap_or(char::REPLACEMENT_CHARACTER))
+                                .collect();
+                        // Consume the terminator (\n, \r, \r\n).
+                        let mut next = end;
+                        if next < text.len() && text[next] == b'\r' as u16 {
+                            next += 1;
+                            if next < text.len() && text[next] == b'\n' as u16 {
+                                next += 1;
+                            }
+                        } else if next < text.len() {
+                            next += 1;
+                        }
+                        *pos = next;
+                        Some(self.alloc_string(line))
+                    }
+                    _ => None,
+                }
+            }
+            "ready" => match &self.objects[slot] {
+                HleObject::Reader { text, pos, .. } => {
+                    Some(Value::Int((*pos < text.len()) as i32))
+                }
+                _ => None,
+            },
+            "skip" => {
+                let want = wide_pair(args, 1).max(0) as usize;
+                match &mut self.objects[slot] {
+                    HleObject::Reader { text, pos, .. } => {
+                        let n = want.min(text.len() - *pos);
+                        *pos += n;
+                        Some(Value::Wide(n as i64))
+                    }
+                    _ => None,
+                }
+            }
+            "mark" | "reset" => Some(Value::Int(0)),
+            "markSupported" => Some(Value::Int(1)),
+            "close" => Some(Value::Int(0)),
+            _ => None,
+        }
+    }
+
+    /// `Writer` instance methods (incl. `StringWriter.toString`).
+    fn invoke_writer(
+        &mut self,
+        recv: Value,
+        method: &MethodId,
+        args: &[Value],
+    ) -> Option<Value> {
+        let name = method.name.as_str();
+        let slot = self.obj_slot(recv)?;
+        match name {
+            "write" => {
+                let params = &method.proto.parameters;
+                let text: String = match params.first().map(|s| s.as_str()) {
+                    Some("I") => {
+                        let u = args.get(1)?.as_int() as u16;
+                        char::decode_utf16([u])
+                            .next()
+                            .and_then(|r| r.ok())
+                            .map(|c| c.to_string())
+                            .unwrap_or_default()
+                    }
+                    Some("Ljava/lang/String;") => {
+                        let s = self.string_content(*args.get(1)?)?;
+                        if params.len() >= 3 {
+                            let off = args.get(2)?.as_int().max(0) as usize;
+                            let len = args.get(3)?.as_int().max(0) as usize;
+                            utf16_substring(&s, off as i32, (off + len) as i32)
+                        } else {
+                            s
+                        }
+                    }
+                    Some("[C") => {
+                        let arr = *args.get(1)?;
+                        let (off, len) = if params.len() >= 3 {
+                            (args.get(2)?.as_int(), args.get(3)?.as_int())
+                        } else {
+                            (0, self.array_len(arr)?)
+                        };
+                        let mut units = Vec::with_capacity(len.max(0) as usize);
+                        for i in 0..len.max(0) {
+                            units.push(self.array_get(arr, off + i)?.as_int() as u16);
+                        }
+                        char::decode_utf16(units)
+                            .map(|r| r.unwrap_or(char::REPLACEMENT_CHARACTER))
+                            .collect()
+                    }
+                    _ => return None,
+                };
+                if let HleObject::Writer { buf, .. } = &mut self.objects[slot] {
+                    buf.push_str(&text);
+                }
+                Some(Value::Int(0))
+            }
+            "append" => {
+                let text = args
+                    .get(1)
+                    .and_then(|v| self.string_content(*v))
+                    .unwrap_or_default();
+                if let HleObject::Writer { buf, .. } = &mut self.objects[slot] {
+                    buf.push_str(&text);
+                }
+                Some(recv)
+            }
+            "flush" => {
+                self.writer_flush(recv);
+                Some(Value::Int(0))
+            }
+            "close" => {
+                self.writer_flush(recv);
+                if let HleObject::Writer { closed, .. } = &mut self.objects[slot] {
+                    *closed = true;
+                }
+                Some(Value::Int(0))
+            }
+            "toString" => match &self.objects[slot] {
+                HleObject::Writer { buf, .. } => {
+                    let s = buf.clone();
+                    Some(self.alloc_string(s))
+                }
+                _ => None,
+            },
+            "getBuffer" => match &self.objects[slot] {
+                HleObject::Writer { buf, .. } => {
+                    let s = buf.clone();
+                    // StringBuffer is modelled by the builder
+                    // variant; allocate one holding the text.
+                    self.objects.push(HleObject::StringBuilder(s));
+                    Some(Value::Obj(self.objects.len() as u32))
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// `android.text.Layout` (fork milestone 17): line geometry
+    /// over the snapshot's hard lines. See the `TextLayout`
+    /// variant for the model (no soft wrapping; 20px lines).
+    fn try_invoke_text_layout(
+        &mut self,
+        method: &MethodId,
+        args: &[Value],
+    ) -> Option<Value> {
+        const LINE_HEIGHT: i32 = 20;
+        const ASCENT: i32 = 16;
+        let recv = *args.first()?;
+        let slot = self.obj_slot(recv)?;
+        let text = match &self.objects[slot] {
+            HleObject::TextLayout { text } => text.clone(),
+            _ => return None,
+        };
+        // Line start offsets (UTF-16 units, Java's indexing).
+        let units: Vec<u16> = text.encode_utf16().collect();
+        let mut starts: Vec<usize> = vec![0];
+        for (i, u) in units.iter().enumerate() {
+            if *u == b'\n' as u16 && i + 1 < units.len() {
+                starts.push(i + 1);
+            }
+        }
+        let line_count = starts.len() as i32;
+        let line_of = |offset: i32| -> i32 {
+            let o = offset.max(0) as usize;
+            let mut line = 0;
+            for (i, s) in starts.iter().enumerate() {
+                if *s <= o {
+                    line = i;
+                } else {
+                    break;
+                }
+            }
+            line as i32
+        };
+        let line_start = |line: i32| -> i32 {
+            starts
+                .get(line.max(0) as usize)
+                .copied()
+                .unwrap_or(units.len()) as i32
+        };
+        match method.name.as_str() {
+            "getText" => Some(self.alloc_string(text)),
+            "getLineCount" => Some(Value::Int(line_count)),
+            "getLineForOffset" => Some(Value::Int(line_of(args.get(1)?.as_int()))),
+            "getLineStart" => Some(Value::Int(line_start(args.get(1)?.as_int()))),
+            "getLineEnd" => {
+                let line = args.get(1)?.as_int();
+                Some(Value::Int(if line + 1 < line_count {
+                    line_start(line + 1)
+                } else {
+                    units.len() as i32
+                }))
+            }
+            "getLineTop" => {
+                Some(Value::Int(args.get(1)?.as_int().max(0) * LINE_HEIGHT))
+            }
+            "getLineBottom" => Some(Value::Int(
+                (args.get(1)?.as_int().max(0) + 1) * LINE_HEIGHT,
+            )),
+            "getLineBaseline" => Some(Value::Int(
+                args.get(1)?.as_int().max(0) * LINE_HEIGHT + ASCENT,
+            )),
+            "getLineAscent" => Some(Value::Int(-ASCENT)),
+            "getLineDescent" => Some(Value::Int(LINE_HEIGHT - ASCENT)),
+            "getLineWidth" | "getLineMax" => Some(Value::Int(0)),
+            "getHeight" => Some(Value::Int(line_count * LINE_HEIGHT)),
+            "getWidth" => Some(Value::Int(0)),
+            "getParagraphDirection" => Some(Value::Int(1)),
+            "getLineDirections" => Some(Value::Obj(0)),
+            "getEllipsisCount" | "getEllipsisStart" => Some(Value::Int(0)),
+            "isRtlCharAt" => Some(Value::Int(0)),
+            _ => None,
+        }
+    }
+
+    /// `java.util.ServiceLoader` (fork milestone 17): discovery
+    /// from the APK's `META-INF/services/<interface>` entries,
+    /// which the loader extracts into `service_providers` (see
+    /// `LoadedApk`). `load(Class)` / `load(Class, ClassLoader)` /
+    /// `loadInstalled(Class)` return a loader over the named
+    /// service's provider classes; iteration instantiates each
+    /// provider through its no-arg constructor (queued in
+    /// `pending_sync_inits` for the interpreter to run before
+    /// the caller continues — see `IterSource::ServiceProvidersOf`).
+    /// A service with no entries yields an empty loader, as on a
+    /// device whose classpath lacks providers.
+    fn try_invoke_service_loader(
+        &mut self,
+        method: &MethodId,
+        args: &[Value],
+    ) -> Option<Value> {
+        if method.class != "Ljava/util/ServiceLoader;" {
+            // Instance calls arrive with the loader as receiver
+            // whatever the static type; statics need the class.
+            if !matches!(method.name.as_str(), "iterator" | "reload") {
+                return None;
+            }
+        }
+        match method.name.as_str() {
+            "load" | "loadInstalled" => {
+                let desc = self.class_descriptor(*args.first()?)?;
+                let binary = desc
+                    .strip_prefix('L')
+                    .and_then(|s| s.strip_suffix(';'))
+                    .unwrap_or(&desc)
+                    .replace('/', ".");
+                let providers = self
+                    .service_providers
+                    .get(&binary)
+                    .map(|names| {
+                        names
+                            .iter()
+                            .map(|n| format!("L{};", n.replace('.', "/")))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                self.objects.push(HleObject::ServiceLoader {
+                    service: binary,
+                    providers,
+                });
+                Some(Value::Obj(self.objects.len() as u32))
+            }
+            "iterator" => {
+                let recv = *args.first()?;
+                if !matches!(
+                    self.objects[self.obj_slot(recv)?],
+                    HleObject::ServiceLoader { .. }
+                ) {
+                    return None;
+                }
+                Some(self.alloc_iterator(IterSource::ServiceProvidersOf(recv)))
+            }
+            "reload" => {
+                let recv = *args.first()?;
+                if !matches!(
+                    self.objects[self.obj_slot(recv)?],
+                    HleObject::ServiceLoader { .. }
+                ) {
+                    return None;
+                }
+                Some(Value::Int(0))
             }
             _ => None,
         }
@@ -5734,33 +7761,202 @@ impl HleHost {
     /// host path `Activity.setContentView` uses. The TypedArray
     /// surface answers every query with "no value" (see the
     /// variant's documentation).
+    /// The window's decor view (fork milestone 17), materialised
+    /// the way PhoneWindow's `installDecor` builds it: a root
+    /// `FrameLayout` holding one content parent — a `FrameLayout`
+    /// whose ID is `android.R.id.content` (0x01020002). AppCompat
+    /// depends on that group existing before its own sub-decor is
+    /// installed: `createSubDecor` finds it via
+    /// `Window.findViewById`, moves its children into the
+    /// AppCompat content frame, and retires its ID.
+    fn window_decor(&mut self, slot: usize) -> Value {
+        let existing = match &self.objects[slot] {
+            HleObject::Window { decor, .. } => *decor,
+            _ => None,
+        };
+        if let Some(d) = existing {
+            return d;
+        }
+        let decor = self.alloc_view("Landroid/widget/FrameLayout;");
+        let content = self.alloc_view("Landroid/widget/FrameLayout;");
+        if let Some(cslot) = self.obj_slot(content) {
+            if let HleObject::View { id, .. } = &mut self.objects[cslot] {
+                *id = 0x0102_0002;
+            }
+        }
+        self.window_content_parents
+            .insert((slot + 1) as u32, content);
+        if let Some(dslot) = self.obj_slot(decor) {
+            if let HleObject::View { children, .. } = &mut self.objects[dslot] {
+                *children = vec![content];
+            }
+        }
+        if let HleObject::Window { decor: d, .. } = &mut self.objects[slot] {
+            *d = Some(decor);
+        }
+        decor
+    }
+
     fn try_invoke_window(&mut self, method: &MethodId, args: &[Value]) -> Option<Value> {
         let recv = *args.first()?;
         let slot = self.obj_slot(recv)?;
         let name = method.name.as_str();
         match &self.objects[slot] {
             HleObject::Window { .. } => {}
-            HleObject::TypedArray { len } => {
-                let len = *len;
+            HleObject::TypedArray { values } => {
+                // Real resolved values since milestone 17 (see the
+                // variant): each getter interprets the slot's
+                // TypedVal the way Android's does — a wrong-typed
+                // or absent slot yields the caller's default.
+                let values = values.clone();
+                let idx = args.get(1).map(|v| v.as_int()).unwrap_or(-1);
+                let slot_val = values.get(idx as usize).and_then(|v| v.as_ref());
+                let def_int = args.get(2).map(|v| v.as_int()).unwrap_or(0);
                 return match name {
-                    "length" => Some(Value::Int(len)),
-                    "getIndexCount" => Some(Value::Int(0)),
-                    "hasValue" | "hasValueOrEmpty" => Some(Value::Int(0)),
-                    "getResourceId" | "getInt" | "getInteger" | "getColor"
-                    | "getDimensionPixelSize" | "getDimensionPixelOffset"
-                    | "getLayoutDimension" => {
-                        Some(Value::Int(args.get(2).map(|v| v.as_int()).unwrap_or(0)))
+                    "length" => Some(Value::Int(values.len() as i32)),
+                    "getIndexCount" => Some(Value::Int(
+                        values.iter().filter(|v| v.is_some()).count() as i32,
+                    )),
+                    "getIndex" => {
+                        let at = idx.max(0) as usize;
+                        let mut seen = 0usize;
+                        let mut out = -1;
+                        for (i, v) in values.iter().enumerate() {
+                            if v.is_some() {
+                                if seen == at {
+                                    out = i as i32;
+                                    break;
+                                }
+                                seen += 1;
+                            }
+                        }
+                        Some(Value::Int(out))
                     }
-                    "getBoolean" => {
-                        Some(Value::Int(args.get(2).map(|v| v.as_int()).unwrap_or(0)))
+                    "hasValue" | "hasValueOrEmpty" => {
+                        Some(Value::Int(slot_val.is_some() as i32))
                     }
-                    "getFloat" => {
-                        Some(Value::Int(args.get(2).copied().unwrap_or(Value::Int(0)).as_int()))
+                    "getValue" => {
+                        let out = *args.get(2)?;
+                        match slot_val {
+                            Some(tv) => {
+                                let tv = tv.clone();
+                                self.fill_typed_value(out, &tv);
+                                Some(Value::Int(1))
+                            }
+                            None => Some(Value::Int(0)),
+                        }
                     }
-                    "getDimension" => Some(Value::Int(0)),
-                    "getString" | "getText" | "getDrawable" | "getDrawableIfKnown" => {
+                    "getBoolean" => Some(Value::Int(match slot_val {
+                        Some(tv) if tv.ty == 0x12 => (tv.data != 0) as i32,
+                        Some(tv) if (0x10..=0x11).contains(&tv.ty) => {
+                            (tv.data != 0) as i32
+                        }
+                        _ => def_int,
+                    })),
+                    "getInt" | "getInteger" => Some(Value::Int(match slot_val {
+                        Some(tv) if (0x10..=0x11).contains(&tv.ty) => tv.data as i32,
+                        Some(tv) if tv.ty == 0x12 => (tv.data != 0) as i32,
+                        Some(tv) if tv.ty == 0x04 => f32::from_bits(tv.data) as i32,
+                        _ => def_int,
+                    })),
+                    "getFloat" => Some(Value::Int(match slot_val {
+                        Some(tv) if tv.ty == 0x04 => tv.data as i32,
+                        Some(tv) if (0x10..=0x11).contains(&tv.ty) => {
+                            (tv.data as i32 as f32).to_bits() as i32
+                        }
+                        _ => def_int,
+                    })),
+                    "getColor" => Some(Value::Int(match slot_val {
+                        Some(tv) if (0x1c..=0x1f).contains(&tv.ty) => tv.data as i32,
+                        Some(tv) if tv.ty == 0x01 => self
+                            .resources
+                            .as_ref()
+                            .and_then(|r| {
+                                let rv = r.resolve_value(ResValue {
+                                    ty: tv.ty,
+                                    data: tv.data,
+                                });
+                                if rv.is_color() {
+                                    Some(rv.data as i32)
+                                } else {
+                                    None
+                                }
+                            })
+                            .unwrap_or(def_int),
+                        _ => def_int,
+                    })),
+                    "getDimension" => Some(Value::Int(match slot_val {
+                        Some(tv) => self
+                            .dimension_px(tv)
+                            .map(|px| px.to_bits() as i32)
+                            .unwrap_or(def_int),
+                        None => def_int,
+                    })),
+                    "getDimensionPixelSize" => Some(Value::Int(match slot_val {
+                        Some(tv) => self
+                            .dimension_px(tv)
+                            .map(|px| px.round() as i32)
+                            .unwrap_or(def_int),
+                        None => def_int,
+                    })),
+                    "getDimensionPixelOffset" => Some(Value::Int(match slot_val {
+                        Some(tv) => self
+                            .dimension_px(tv)
+                            .map(|px| px as i32)
+                            .unwrap_or(def_int),
+                        None => def_int,
+                    })),
+                    "getLayoutDimension" => Some(Value::Int(match slot_val {
+                        Some(tv) if tv.ty == 0x05 => self
+                            .dimension_px(tv)
+                            .map(|px| px.round() as i32)
+                            .unwrap_or(def_int),
+                        Some(tv) if (0x10..=0x11).contains(&tv.ty) => tv.data as i32,
+                        _ => def_int,
+                    })),
+                    "getResourceId" => Some(Value::Int(match slot_val {
+                        Some(tv) if tv.ty == 0x01 => tv.data as i32,
+                        _ => def_int,
+                    })),
+                    "getString" => match slot_val.and_then(|tv| self.typed_string(tv)) {
+                        Some(s) => Some(self.alloc_string(s)),
+                        None => Some(Value::Obj(0)),
+                    },
+                    "getText" => match slot_val {
+                        Some(tv) => match self.typed_string(tv) {
+                            Some(s) => Some(self.alloc_string(s)),
+                            None => {
+                                let f = crate::apkrt::arsc::format_value(ResValue {
+                                    ty: tv.ty,
+                                    data: tv.data,
+                                });
+                                Some(self.alloc_string(f))
+                            }
+                        },
+                        None => Some(Value::Obj(0)),
+                    },
+                    "getDrawable" | "getDrawableIfKnown" => match slot_val {
+                        Some(tv) if tv.ty == 0x01 => {
+                            self.objects.push(HleObject::Drawable(tv.data));
+                            Some(Value::Obj(self.objects.len() as u32))
+                        }
+                        _ => Some(Value::Obj(0)),
+                    },
+                    "getFraction" => {
+                        let base = args.get(2).map(|v| v.as_int()).unwrap_or(0);
+                        let def = args.get(4).map(|v| v.as_int()).unwrap_or(0);
+                        Some(Value::Int(match slot_val {
+                            Some(tv) if tv.ty == 0x06 => {
+                                let f = crate::apkrt::binxml::complex_to_float(tv.data);
+                                (f * base as f32).to_bits() as i32
+                            }
+                            _ => def,
+                        }))
+                    }
+                    "getColorStateList" | "getTextArray" | "getFont" => {
                         Some(Value::Obj(0))
                     }
+                    "getChangingConfigurations" => Some(Value::Int(0)),
                     "recycle" => Some(Value::Int(0)),
                     _ => None,
                 };
@@ -5781,19 +7977,17 @@ impl HleHost {
                 }
                 Some(Value::Int(0))
             }
-            "getDecorView" => {
-                let existing = match &self.objects[slot] {
-                    HleObject::Window { decor, .. } => *decor,
-                    _ => None,
-                };
-                if let Some(d) = existing {
-                    return Some(d);
-                }
-                let decor = self.alloc_view("Landroid/widget/FrameLayout;");
-                if let HleObject::Window { decor: d, .. } = &mut self.objects[slot] {
-                    *d = Some(decor);
-                }
-                Some(decor)
+            "getDecorView" => Some(self.window_decor(slot)),
+            // `Window.findViewById` (fork milestone 17): searches
+            // the decor tree, like the activity form but rooted
+            // at the window — AppCompat's createSubDecor looks
+            // the window's existing `android.R.id.content` group
+            // up here to move its children into the AppCompat
+            // content frame.
+            "findViewById" => {
+                let id = args.get(1).map(|v| v.as_int()).unwrap_or(-1);
+                let decor = self.window_decor(slot);
+                Some(self.find_view_by_id(decor, id).unwrap_or(Value::Obj(0)))
             }
             "getContext" => match &self.objects[slot] {
                 HleObject::Window { activity, .. } => Some(*activity),
@@ -5807,19 +8001,43 @@ impl HleHost {
             | "setSoftInputMode" | "setWindowAnimations" => Some(Value::Int(0)),
             "hasFeature" => Some(Value::Int(0)),
             "setContentView" => {
-                if let Some(arg) = args.get(1).copied() {
-                    if self
-                        .obj_slot(arg)
-                        .is_some_and(|s| matches!(self.objects[s], HleObject::View { .. }))
+                // PhoneWindow semantics (fork milestone 17): the
+                // view becomes the single child of the decor's
+                // content parent (`android.R.id.content`), and
+                // the host's installed content view is the decor
+                // itself, so searches from the activity or the
+                // window traverse the same tree a device has.
+                let view = match args.get(1).copied() {
+                    Some(v)
+                        if self.obj_slot(v).is_some_and(|s| {
+                            matches!(self.objects[s], HleObject::View { .. })
+                        }) =>
                     {
-                        self.install_content_view(arg);
-                    } else if let Value::Int(layout_id) = arg {
-                        if layout_id > 0 {
-                            if let Some(root) = self.inflate_layout(layout_id as u32) {
-                                self.install_content_view(root);
+                        Some(v)
+                    }
+                    Some(Value::Int(layout_id)) if layout_id > 0 => {
+                        self.inflate_layout(layout_id as u32)
+                    }
+                    _ => None,
+                };
+                if let Some(view) = view {
+                    let decor = self.window_decor(slot);
+                    let parent = self
+                        .window_content_parents
+                        .get(&((slot + 1) as u32))
+                        .copied()
+                        .or_else(|| self.find_view_by_id(decor, 0x0102_0002));
+                    if let Some(parent) = parent
+                    {
+                        if let Some(pslot) = self.obj_slot(parent) {
+                            if let HleObject::View { children, .. } =
+                                &mut self.objects[pslot]
+                            {
+                                *children = vec![view];
                             }
                         }
                     }
+                    self.install_content_view(decor);
                 }
                 Some(Value::Int(0))
             }
@@ -5858,9 +8076,7 @@ impl HleHost {
             "getActivityInfo" => Some(self.alloc_instance(
                 "Landroid/content/pm/ActivityInfo;".to_string(),
             )),
-            "getApplicationInfo" => Some(self.alloc_instance(
-                "Landroid/content/pm/ApplicationInfo;".to_string(),
-            )),
+            "getApplicationInfo" => Some(self.application_info()),
             "getPackageInfo" => Some(self.alloc_instance(
                 "Landroid/content/pm/PackageInfo;".to_string(),
             )),
@@ -6626,36 +8842,52 @@ impl HleHost {
             "getAbsoluteFile" | "getCanonicalFile" => self.alloc_file(path.clone()),
             "exists" => Value::Int(
                 (self.file_dirs.contains(&path)
-                    || self.file_files.contains(&path))
+                    || self.file_files.contains(&path)
+                    || self.file_store.contains_key(&path))
                     as i32,
             ),
             "isDirectory" => {
                 Value::Int(self.file_dirs.contains(&path) as i32)
             }
-            "isFile" => Value::Int(self.file_files.contains(&path) as i32),
+            "isFile" => Value::Int(
+                (self.file_files.contains(&path)
+                    || self.file_store.contains_key(&path))
+                    as i32,
+            ),
             "isHidden" => Value::Int(
                 path.rsplit('/').next().is_some_and(|n| n.starts_with('.'))
                     as i32,
             ),
             "canRead" | "canWrite" | "canExecute" => Value::Int(0),
-            "length" => Value::Wide(0),
+            // The in-memory file store (fork milestone 17) gives
+            // real lengths for files the app has written.
+            "length" => Value::Wide(
+                self.file_store
+                    .get(&path)
+                    .map(|d| d.len() as i64)
+                    .unwrap_or(0),
+            ),
             "lastModified" => Value::Wide(0),
             "mkdir" | "mkdirs" => {
                 self.file_dirs.insert(path.clone());
                 Value::Int(1)
             }
             "createNewFile" => {
-                if self.file_files.contains(&path) {
+                if self.file_files.contains(&path)
+                    || self.file_store.contains_key(&path)
+                {
                     Value::Int(0)
                 } else {
                     self.file_files.insert(path.clone());
+                    self.file_store.insert(path.clone(), Vec::new());
                     Value::Int(1)
                 }
             }
             "delete" => {
                 let a = self.file_dirs.remove(&path);
                 let b = self.file_files.remove(&path);
-                Value::Int((a || b) as i32)
+                let c = self.file_store.remove(&path).is_some();
+                Value::Int((a || b || c) as i32)
             }
             "renameTo" => {
                 let dest = args.get(1).and_then(|v| self.file_path(*v))?;
@@ -7198,6 +9430,13 @@ impl HleHost {
                 }
                 Some(recv)
             }
+            // The flag setters are fluent (fork milestone 17):
+            // Kotlin chains `Intent(...).addFlags(...)` and
+            // null-checks the result. The flags themselves are
+            // not modelled (nothing in the runtime routes on
+            // them), so `getFlags` answers 0.
+            "addFlags" | "setFlags" => Some(recv),
+            "getFlags" => Some(Value::Int(0)),
             _ => None,
         }
     }
@@ -7406,6 +9645,47 @@ impl HleHost {
             "isAnonymousClass" => {
                 Some(Value::Int(is_anonymous_class(&desc) as i32))
             }
+            // Reflection method lookup (fork milestone 17):
+            // resolved against the framework methods the host
+            // models (see `framework_reflect_method`). Anything
+            // else keeps the long-standing stub answer (null) —
+            // full reflection over DEX classes is not modelled,
+            // and callers that probe optionally (AndroidX's
+            // ViewUtils) treat a found method as authoritative.
+            // `getEnumConstants` (fork milestone 17): the
+            // class's constants in ordinal order, or null when
+            // the class is not an enum (or has not initialised
+            // yet — the JDK answers the real array only after
+            // the constants exist).
+            "getEnumConstants" => {
+                let target = self.class_descriptor(recv)?;
+                let universe = self.enum_universe(&target);
+                if universe.is_empty() {
+                    Some(Value::Obj(0))
+                } else {
+                    Some(self.alloc_array_elems_typed(universe, Some(target)))
+                }
+            }
+            "isEnum" => {
+                let target = self.class_descriptor(recv)?;
+                Some(Value::Int(!self.enum_universe(&target).is_empty() as i32))
+            }
+            "getMethod" | "getDeclaredMethod" => {
+                let name = self.string_content(*args.get(1)?)?;
+                let params = self.class_array_descriptors(*args.get(2)?);
+                match framework_reflect_method(&desc, &name, &params) {
+                    Some((declaring, params)) => {
+                        self.objects.push(HleObject::ReflectMethod {
+                            class: declaring.to_string(),
+                            name,
+                            params,
+                            accessible: false,
+                        });
+                        Some(Value::Obj(self.objects.len() as u32))
+                    }
+                    None => Some(Value::Obj(0)),
+                }
+            }
             "isMemberClass" => Some(Value::Int(
                 (desc.contains('$') && !is_anonymous_class(&desc)) as i32,
             )),
@@ -7431,6 +9711,80 @@ impl HleHost {
         }
     }
 
+    /// The descriptors named by a `Class[]` argument (fork
+    /// milestone 17): the parameter-types array of a reflective
+    /// lookup. A null array (the common no-arg call shape at the
+    /// DEX level passes an empty array, but be lenient) reads as
+    /// no parameters.
+    fn class_array_descriptors(&self, v: Value) -> Vec<String> {
+        let Some(slot) = self.obj_slot(v) else {
+            return Vec::new();
+        };
+        match &self.objects[slot] {
+            HleObject::Array { elems, .. } => elems
+                .iter()
+                .filter_map(|e| self.class_descriptor(*e))
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// `java.lang.reflect.Method` handles (fork milestone 17):
+    /// the small surface AndroidX's reflective probes use —
+    /// `isAccessible` / `setAccessible`, `getName`,
+    /// `getDeclaringClass`, and `invoke`. Invocation dispatches
+    /// to the host's model of the framework method; the methods
+    /// in the table are internal-state-only on a real device
+    /// (the decor fits-system-windows flag), so a no-op invoke
+    /// is the honest observable behaviour here.
+    fn try_invoke_reflect(
+        &mut self,
+        method: &MethodId,
+        args: &[Value],
+    ) -> Option<Value> {
+        let recv = *args.first()?;
+        let slot = self.obj_slot(recv)?;
+        let (class, name, params, accessible) = match &self.objects[slot] {
+            HleObject::ReflectMethod {
+                class,
+                name,
+                params,
+                accessible,
+            } => (class.clone(), name.clone(), params.clone(), *accessible),
+            _ => return None,
+        };
+        match method.name.as_str() {
+            "isAccessible" => Some(Value::Int(accessible as i32)),
+            "setAccessible" => {
+                let flag = args.get(1).map(|v| v.as_int() != 0).unwrap_or(false);
+                if let HleObject::ReflectMethod { accessible, .. } =
+                    &mut self.objects[slot]
+                {
+                    *accessible = flag;
+                }
+                Some(Value::Int(0))
+            }
+            "getName" => Some(self.alloc_string(name.clone())),
+            "getDeclaringClass" => Some(self.alloc_class(class.clone())),
+            "getParameterTypes" => {
+                let mut elems = Vec::with_capacity(params.len());
+                for p in &params {
+                    elems.push(self.alloc_class(p.clone()));
+                }
+                Some(self.alloc_array_elems_typed(
+                    elems,
+                    Some("Ljava/lang/Class;".to_string()),
+                ))
+            }
+            "getReturnType" => Some(self.alloc_class("V".to_string())),
+            "invoke" => {
+                let _ = (class, name);
+                Some(Value::Obj(0))
+            }
+            _ => None,
+        }
+    }
+
     /// `android.content.res.Resources` (fork milestone 9): `getString`
     /// resolves through the host's resource table — the same reader
     /// layout inflation uses. An unresolvable ID yields an empty
@@ -7449,6 +9803,24 @@ impl HleHost {
             _ => return None,
         }
         match method.name.as_str() {
+            // `getResourceName` (fork milestone 17):
+            // `package:type/name` from the table — generated
+            // ViewBinding code reads it to name a missing view in
+            // its exception. An unknown ID formats as its hex
+            // value instead of throwing (the lenient convention
+            // of this surface; see `getString`).
+            "getResourceName"
+                if method.proto.parameters.first().map(|s| s.as_str()) == Some("I") =>
+            {
+                let id = args.get(1)?.as_int() as u32;
+                let text = match self.resources.as_ref().and_then(|r| r.name_of(id)) {
+                    Some((ty, name)) => {
+                        format!("{}:{ty}/{name}", self.package_name)
+                    }
+                    None => format!("@0x{id:08x}"),
+                };
+                Some(self.alloc_string(text))
+            }
             "getString" | "getText"
                 if method.proto.parameters.first().map(|s| s.as_str()) == Some("I") =>
             {
@@ -7483,6 +9855,74 @@ impl HleHost {
             // the resource table into a real `String[]`. An unknown
             // ID yields an empty array (real Android throws
             // NotFoundException; see getString above).
+            // Compiled layouts / XML documents (fork milestone
+            // 17): a real pull parser over the document tree —
+            // AppCompat's menu inflater and layout inflater paths
+            // drive it directly. A missing document reads null,
+            // as a resource miss would.
+            "getLayout" | "getXml" | "getAnimation"
+                if method.proto.parameters.first().map(|s| s.as_str()) == Some("I") =>
+            {
+                let id = args.get(1)?.as_int() as u32;
+                let root = self.resources.as_ref().and_then(|r| r.xml(id));
+                match root {
+                    Some(root) => Some(self.alloc_xml_parser(&root)),
+                    None => Some(Value::Obj(0)),
+                }
+            }
+            // A fresh, unbound theme (fork milestone 17).
+            "newTheme" => {
+                self.objects.push(HleObject::Theme {
+                    context: None,
+                    applied: Vec::new(),
+                });
+                Some(Value::Obj(self.objects.len() as u32))
+            }
+            // TypedValue out-parameter fill (fork milestone 17):
+            // resolves the entry (following references when the
+            // caller asks) and reports whether it exists.
+            "getValue"
+                if method.proto.parameters.first().map(|s| s.as_str()) == Some("I") =>
+            {
+                let id = args.get(1)?.as_int() as u32;
+                let out = *args.get(2)?;
+                let resolve = args.get(3).map(|v| v.as_int() != 0).unwrap_or(false);
+                let simple = self.resources.as_ref().and_then(|r| {
+                    match r.entry_value(id) {
+                        Some(crate::apkrt::arsc::EntryValue::Simple(v)) => {
+                            Some(if resolve { r.resolve_value(v) } else { v })
+                        }
+                        _ => None,
+                    }
+                });
+                match simple {
+                    Some(v) => {
+                        let tv = self.materialise_typed(&[], v, 0);
+                        self.fill_typed_value(out, &tv);
+                        Some(Value::Int(1))
+                    }
+                    None => Some(Value::Int(0)),
+                }
+            }
+            // Drawable handle (fork milestone 17): an object
+            // carrying the resource ID; draw operations on it are
+            // no-ops, so windows can hold and query it.
+            "getDrawable"
+                if method.proto.parameters.first().map(|s| s.as_str()) == Some("I") =>
+            {
+                let id = args.get(1)?.as_int() as u32;
+                let known = self
+                    .resources
+                    .as_ref()
+                    .map(|r| r.name_of(id).is_some())
+                    .unwrap_or(false);
+                if known {
+                    self.objects.push(HleObject::Drawable(id));
+                    Some(Value::Obj(self.objects.len() as u32))
+                } else {
+                    Some(Value::Obj(0))
+                }
+            }
             "getStringArray" | "getTextArray"
                 if method.proto.parameters.first().map(|s| s.as_str()) == Some("I") =>
             {
@@ -7697,6 +10137,1167 @@ impl HleHost {
         }
     }
 
+    // -----------------------------------------------------------------
+    // XmlResourceParser (fork milestone 17)
+    //
+    // A pull parser over a compiled XML document, flattened to a
+    // start/end event stream. This is what `Resources.getLayout`
+    // and `Resources.getXml` hand out — and what AppCompat's own
+    // DEX code (SupportMenuInflater, the layout inflater's parser
+    // path) drives directly, checking `instanceof XmlPullParser`
+    // and reading attributes off the current element. The same
+    // object doubles as the `AttributeSet` for
+    // `obtainStyledAttributes` (see `attr_set_of`).
+    // -----------------------------------------------------------------
+
+    /// The platform class a drawable resource inflates to
+    /// (fork milestone 17). On a real device,
+    /// `Resources.getDrawable` inflates the resource: a compiled
+    /// XML document's root element picks the class (`<vector>`
+    /// → `android.graphics.drawable.VectorDrawable`, `<shape>`
+    /// → GradientDrawable, …), a raster file becomes a
+    /// BitmapDrawable, a colour value a ColorDrawable. The
+    /// host's Drawable handles report exactly that class, which
+    /// is what AppCompat's `isVectorDrawable` (an instanceof /
+    /// class-name check) and similar app code consult. Drawing
+    /// itself is not modelled — the handle's methods are the
+    /// no-op surface in `try_invoke_drawable`.
+    fn drawable_class(&self, id: u32) -> String {
+        const D: &str = "Landroid/graphics/drawable/Drawable;";
+        let Some(res) = self.resources.as_ref() else {
+            return D.to_string();
+        };
+        if let Some(root) = res.xml(id) {
+            return match root.name.as_str() {
+                "vector" => "Landroid/graphics/drawable/VectorDrawable;",
+                "animated-vector" => {
+                    "Landroid/graphics/drawable/AnimatedVectorDrawable;"
+                }
+                "shape" => "Landroid/graphics/drawable/GradientDrawable;",
+                "selector" => "Landroid/graphics/drawable/StateListDrawable;",
+                "layer-list" => "Landroid/graphics/drawable/LayerDrawable;",
+                "bitmap" => "Landroid/graphics/drawable/BitmapDrawable;",
+                "ripple" => "Landroid/graphics/drawable/RippleDrawable;",
+                "inset" => "Landroid/graphics/drawable/InsetDrawable;",
+                "clip" => "Landroid/graphics/drawable/ClipDrawable;",
+                "rotate" => "Landroid/graphics/drawable/RotateDrawable;",
+                "scale" => "Landroid/graphics/drawable/ScaleDrawable;",
+                "transition" => "Landroid/graphics/drawable/TransitionDrawable;",
+                "color" => "Landroid/graphics/drawable/ColorDrawable;",
+                _ => D,
+            }
+            .to_string();
+        }
+        if res.file_path(id).is_some() {
+            return "Landroid/graphics/drawable/BitmapDrawable;".to_string();
+        }
+        if let Some(crate::apkrt::arsc::EntryValue::Simple(v)) = res.entry_value(id) {
+            if (0x1c..=0x1f).contains(&v.ty) {
+                return "Landroid/graphics/drawable/ColorDrawable;".to_string();
+            }
+        }
+        D.to_string()
+    }
+
+    /// Framework static fields whose value is an object (fork
+    /// milestone 17): framework classes have no DEX storage
+    /// here, so singletons the platform guarantees are served
+    /// (and cached) by the host. `None` for anything else — the
+    /// caller falls back to DEX static storage.
+    pub fn framework_static_object(&mut self, class: &str, name: &str) -> Option<Value> {
+        match (class, name) {
+            ("Landroid/view/WindowInsets;", "CONSUMED") => {
+                if self.window_insets_consumed.is_none() {
+                    let v = self
+                        .alloc_instance("Landroid/view/WindowInsets;".to_string());
+                    self.window_insets_consumed = Some(v);
+                }
+                self.window_insets_consumed
+            }
+            // `java.util.Collections`' empty constants (fork
+            // milestone 17): framework statics whose class
+            // initialiser never runs here; each is a real empty
+            // collection of the matching kind, allocated once.
+            ("Ljava/util/Collections;", "EMPTY_LIST") => {
+                self.objects.push(HleObject::ArrayList(Vec::new()));
+                Some(Value::Obj(self.objects.len() as u32))
+            }
+            ("Ljava/util/Collections;", "EMPTY_SET") => {
+                self.objects.push(HleObject::HashSet(Vec::new()));
+                Some(Value::Obj(self.objects.len() as u32))
+            }
+            ("Ljava/util/Collections;", "EMPTY_MAP") => {
+                self.objects.push(HleObject::HashMap(Vec::new()));
+                Some(Value::Obj(self.objects.len() as u32))
+            }
+            _ => None,
+        }
+    }
+
+    /// `android.view.WindowInsets` + its `Builder` (fork
+    /// milestone 17). The emulated window has no system bars or
+    /// cutout, so every inset reads zero — the consistent value
+    /// for this host's window model — but the objects are real:
+    /// `WindowInsetsCompat`'s static initialiser builds one via
+    /// `Builder.build()` and null-checks the result, and
+    /// AppCompat's overlay layout stores and re-reads them.
+    /// `android.graphics.Insets` values are plain instances
+    /// whose fields default to 0 for the same reason.
+    /// `android.content.pm.ShortcutInfo` and its Builder (fork
+    /// milestone 17): AndroidX's ShortcutManagerCompat builds
+    /// shortcuts through the platform builder during activity
+    /// setup (Coffee publishes its dynamic shortcuts in
+    /// onCreate). The builder is fluent — every setter returns
+    /// the builder — and `build()` yields a ShortcutInfo
+    /// instance. The shortcut's contents are not modelled (the
+    /// ShortcutManager service itself is an inert handle), only
+    /// the object graph is real.
+    fn try_invoke_shortcut(
+        &mut self,
+        method: &MethodId,
+        args: &[Value],
+    ) -> Option<Value> {
+        let recv = *args.first()?;
+        match method.class.as_str() {
+            "Landroid/content/pm/ShortcutInfo$Builder;" => {
+                if method.name == "<init>" || method.name == "build" {
+                    if method.name == "<init>" {
+                        return Some(Value::Int(0));
+                    }
+                    return Some(self.alloc_instance(
+                        "Landroid/content/pm/ShortcutInfo;".to_string(),
+                    ));
+                }
+                // Every other Builder method is a fluent setter.
+                Some(recv)
+            }
+            "Landroid/content/pm/ShortcutInfo;" => match method.name.as_str() {
+                "getId" => Some(self.alloc_string(String::new())),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    fn try_invoke_insets(
+        &mut self,
+        method: &MethodId,
+        args: &[Value],
+    ) -> Option<Value> {
+        let recv = *args.first()?;
+        match method.class.as_str() {
+            "Landroid/view/WindowInsets$Builder;" => match method.name.as_str() {
+                "build" => Some(self.alloc_instance(
+                    "Landroid/view/WindowInsets;".to_string(),
+                )),
+                // All `set…` builder methods return the builder.
+                _ if method.proto.return_type == "Landroid/view/WindowInsets$Builder;" => {
+                    Some(recv)
+                }
+                _ => None,
+            },
+            "Landroid/view/WindowInsets;" => match method.name.as_str() {
+                "getSystemWindowInsets"
+                | "getStableInsets"
+                | "getMandatorySystemGestureInsets"
+                | "getSystemGestureInsets"
+                | "getTappableElementInsets" => {
+                    Some(self.alloc_instance("Landroid/graphics/Insets;".to_string()))
+                }
+                "getInsets" | "getInsetsIgnoringVisibility" => {
+                    Some(self.alloc_instance("Landroid/graphics/Insets;".to_string()))
+                }
+                "getSystemWindowInsetLeft" | "getSystemWindowInsetTop"
+                | "getSystemWindowInsetRight" | "getSystemWindowInsetBottom"
+                | "getStableInsetLeft" | "getStableInsetTop"
+                | "getStableInsetRight" | "getStableInsetBottom" | "isConsumed"
+                | "isRound" | "hasSystemWindowInsets" | "hasStableInsets" => {
+                    Some(Value::Int(0))
+                }
+                "consumeSystemWindowInsets" | "consumeStableInsets"
+                | "consumeDisplayCutout" => Some(recv),
+                "replaceSystemWindowInsets" => Some(
+                    self.alloc_instance("Landroid/view/WindowInsets;".to_string()),
+                ),
+                "getDisplayCutout" | "getRootWindowInsets" => Some(Value::Obj(0)),
+                _ => None,
+            },
+            "Landroid/graphics/Insets;" => match method.name.as_str() {
+                "of" => Some(self.alloc_instance(
+                    "Landroid/graphics/Insets;".to_string(),
+                )),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// The `android.graphics.drawable.Drawable` method surface
+    /// on Drawable handles (fork milestone 17): state mutators
+    /// are no-ops (nothing is rasterised), queries answer the
+    /// values an uninflated-but-real drawable would give.
+    fn try_invoke_drawable(
+        &mut self,
+        method: &MethodId,
+        args: &[Value],
+    ) -> Option<Value> {
+        let recv = *args.first()?;
+        let slot = self.obj_slot(recv)?;
+        let id = match &self.objects[slot] {
+            HleObject::Drawable(id) => *id,
+            _ => return None,
+        };
+        let this = recv;
+        Some(match method.name.as_str() {
+            "draw" | "setBounds" | "setAlpha" | "setColorFilter"
+            | "clearColorFilter" | "setTint" | "setTintList" | "setTintMode"
+            | "setHotspot" | "setHotspotBounds" | "jumpToCurrentState"
+            | "invalidateSelf" | "scheduleSelf" | "unscheduleSelf"
+            | "setChangingConfigurations" | "setDither" | "setFilterBitmap"
+            | "setAutoMirrored" | "setLayoutDirection" | "onLayoutDirectionChanged"
+            | "applyTheme" | "copyBounds" | "getOutline" | "setCallback"
+            | "setVisible" => Value::Int(0),
+            "mutate" => this,
+            "getCallback" | "getConstantState" | "getColorFilter" => Value::Obj(0),
+            "getAlpha" => Value::Int(255),
+            "getOpacity" => Value::Int(-3),
+            "getChangingConfigurations" => Value::Int(0),
+            "getIntrinsicWidth" | "getIntrinsicHeight" => Value::Int(-1),
+            "getMinimumWidth" | "getMinimumHeight" => Value::Int(0),
+            "getLevel" => Value::Int(0),
+            "setLevel" | "setState" | "isStateful" | "hasFocusStateSpecified"
+            | "canApplyTheme" | "isAutoMirrored" | "isProjected" => Value::Int(0),
+            "getState" => self.alloc_array_elems_typed(Vec::new(), None),
+            "getBounds" => self.alloc_instance("Landroid/graphics/Rect;".to_string()),
+            "getTransparentRegion" => Value::Obj(0),
+            "getColor" => {
+                let c = self
+                    .resources
+                    .as_ref()
+                    .and_then(|r| match r.entry_value(id) {
+                        Some(crate::apkrt::arsc::EntryValue::Simple(v))
+                            if (0x1c..=0x1f).contains(&v.ty) =>
+                        {
+                            Some(v.data as i32)
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or(0);
+                Value::Int(c)
+            }
+            "getCurrent" => this,
+            _ => return None,
+        })
+    }
+
+    /// Allocate a parser over a compiled XML tree.
+    fn alloc_xml_parser(&mut self, root: &crate::apkrt::binxml::XmlElement) -> Value {
+        fn flatten(
+            el: &crate::apkrt::binxml::XmlElement,
+            out: &mut Vec<XmlEvent>,
+        ) {
+            out.push(XmlEvent::Start {
+                name: el.name.clone(),
+                attrs: el.attrs.clone(),
+            });
+            for child in &el.children {
+                flatten(child, out);
+            }
+            out.push(XmlEvent::End {
+                name: el.name.clone(),
+            });
+        }
+        let mut events = Vec::new();
+        flatten(root, &mut events);
+        self.objects.push(HleObject::XmlParser { events, pos: -1 });
+        Value::Obj(self.objects.len() as u32)
+    }
+
+    /// The string form of one compiled-XML attribute value, as
+    /// `XmlResourceParser.getAttributeValue` reports it: the raw
+    /// string when the document carries one, a resolved string
+    /// for references to strings, the table format otherwise.
+    fn xml_attr_string(&self, a: &crate::apkrt::binxml::XmlAttr) -> String {
+        use crate::apkrt::binxml::{TYPE_REFERENCE, TYPE_STRING};
+        if let Some(raw) = &a.raw {
+            return raw.clone();
+        }
+        match a.value.ty {
+            TYPE_STRING => String::new(),
+            TYPE_REFERENCE => self
+                .resources
+                .as_ref()
+                .and_then(|r| r.string(a.value.data))
+                .unwrap_or_else(|| format!("@{}", a.value.data)),
+            _ => crate::apkrt::arsc::format_value(a.value),
+        }
+    }
+
+    /// `org.xmlpull.v1.XmlPullParser` / `XmlResourceParser`
+    /// methods on parser objects, plus the `android.util.Xml`
+    /// statics that produce or wrap parsers.
+    fn try_invoke_xml(&mut self, method: &MethodId, args: &[Value]) -> Option<Value> {
+        // android.util.Xml statics.
+        if method.class == "Landroid/util/Xml;" {
+            return match method.name.as_str() {
+                "asAttributeSet" => Some(*args.first()?),
+                "newPullParser" => {
+                    self.objects.push(HleObject::XmlParser {
+                        events: Vec::new(),
+                        pos: -1,
+                    });
+                    Some(Value::Obj(self.objects.len() as u32))
+                }
+                _ => None,
+            };
+        }
+        let recv = *args.first()?;
+        let slot = self.obj_slot(recv)?;
+        let (events, pos) = match &self.objects[slot] {
+            HleObject::XmlParser { events, pos } => (events.clone(), *pos),
+            _ => return None,
+        };
+        let cur: Option<&XmlEvent> = if pos < 0 {
+            None
+        } else {
+            events.get(pos as usize)
+        };
+        let event_type = |e: Option<&XmlEvent>| -> i32 {
+            match e {
+                None if pos < 0 => 0,        // START_DOCUMENT
+                None => 1,                   // END_DOCUMENT
+                Some(XmlEvent::Start { .. }) => 2,
+                Some(XmlEvent::End { .. }) => 3,
+            }
+        };
+        let cur_attrs = |e: Option<&XmlEvent>| -> Option<Vec<crate::apkrt::binxml::XmlAttr>> {
+            match e {
+                Some(XmlEvent::Start { attrs, .. }) => Some(attrs.clone()),
+                _ => None,
+            }
+        };
+        let attr_at = |i: i32| -> Option<crate::apkrt::binxml::XmlAttr> {
+            cur_attrs(cur)?.get(i as usize).cloned()
+        };
+        let find_attr = |ns: &str, name: &str| -> Option<crate::apkrt::binxml::XmlAttr> {
+            let _ = ns;
+            cur_attrs(cur)?
+                .iter()
+                .find(|a| a.name == name)
+                .cloned()
+        };
+        match method.name.as_str() {
+            "getEventType" => Some(Value::Int(event_type(cur))),
+            "next" | "nextToken" => {
+                let new_pos = (pos + 1).min(events.len() as i32);
+                if let HleObject::XmlParser { pos: p, .. } = &mut self.objects[slot] {
+                    *p = new_pos;
+                }
+                let e = events.get(new_pos as usize);
+                Some(Value::Int(event_type(e)))
+            }
+            "nextTag" => {
+                // All modelled events are tags, so nextTag is
+                // next() with the END_DOCUMENT contract.
+                let new_pos = (pos + 1).min(events.len() as i32);
+                if let HleObject::XmlParser { pos: p, .. } = &mut self.objects[slot] {
+                    *p = new_pos;
+                }
+                let e = events.get(new_pos as usize);
+                Some(Value::Int(event_type(e)))
+            }
+            "nextText" => {
+                // No text events are modelled: from a start tag,
+                // step onto its end tag and report empty text.
+                if matches!(cur, Some(XmlEvent::Start { .. })) {
+                    if let HleObject::XmlParser { pos: p, .. } = &mut self.objects[slot] {
+                        *p = (pos + 1).min(events.len() as i32);
+                    }
+                }
+                Some(self.alloc_string(String::new()))
+            }
+            "getName" => match cur {
+                Some(XmlEvent::Start { name, .. }) | Some(XmlEvent::End { name, .. }) => {
+                    Some(self.alloc_string(name.clone()))
+                }
+                _ => Some(Value::Obj(0)),
+            },
+            "getText" => Some(Value::Obj(0)),
+            "getDepth" => {
+                let mut depth = 0i32;
+                for e in events.iter().take((pos.max(0) as usize).min(events.len())) {
+                    match e {
+                        XmlEvent::Start { .. } => depth += 1,
+                        XmlEvent::End { .. } => depth -= 1,
+                    }
+                }
+                if matches!(cur, Some(XmlEvent::Start { .. })) {
+                    depth += 1;
+                }
+                Some(Value::Int(depth))
+            }
+            "getLineNumber" | "getColumnNumber" => Some(Value::Int(-1)),
+            "isWhitespace" => Some(Value::Int(0)),
+            "getPositionDescription" => {
+                Some(self.alloc_string("parser position".to_string()))
+            }
+            "getNamespace" => Some(self.alloc_string(String::new())),
+            "getPrefix" => Some(Value::Obj(0)),
+            "getNamespaceCount" | "getNamespaceDepth" => Some(Value::Int(0)),
+            "getNamespacePrefix" | "getNamespaceUri" => Some(Value::Obj(0)),
+            "isEmptyElementTag" => Some(Value::Int(0)),
+            "getAttributeCount" => Some(Value::Int(
+                cur_attrs(cur).map(|a| a.len() as i32).unwrap_or(-1),
+            )),
+            "getAttributeName" => {
+                let i = args.get(1)?.as_int();
+                match attr_at(i) {
+                    Some(a) => Some(self.alloc_string(a.name.clone())),
+                    None => Some(Value::Obj(0)),
+                }
+            }
+            "getAttributeNamespace" => {
+                let i = args.get(1)?.as_int();
+                match attr_at(i) {
+                    Some(a) => {
+                        let ns = if a.res_id >> 24 == 0x01 {
+                            "http://schemas.android.com/apk/res/android"
+                        } else if a.res_id != 0 {
+                            "http://schemas.android.com/apk/res-auto"
+                        } else {
+                            ""
+                        };
+                        Some(self.alloc_string(ns.to_string()))
+                    }
+                    None => Some(Value::Obj(0)),
+                }
+            }
+            "getAttributePrefix" => Some(Value::Obj(0)),
+            "getAttributeType" => Some(self.alloc_string("CDATA".to_string())),
+            "isAttributeDefault" => Some(Value::Int(0)),
+            "getAttributeValue" => {
+                // (int) and (String namespace, String name) forms.
+                if method.proto.parameters.first().map(|s| s.as_str()) == Some("I") {
+                    let i = args.get(1)?.as_int();
+                    match attr_at(i) {
+                        Some(a) => {
+                            let s = self.xml_attr_string(&a);
+                            Some(self.alloc_string(s))
+                        }
+                        None => Some(Value::Obj(0)),
+                    }
+                } else {
+                    let name = args
+                        .get(2)
+                        .and_then(|v| self.string_content(*v))
+                        .unwrap_or_default();
+                    match find_attr("", &name) {
+                        Some(a) => {
+                            let s = self.xml_attr_string(&a);
+                            Some(self.alloc_string(s))
+                        }
+                        None => Some(Value::Obj(0)),
+                    }
+                }
+            }
+            "getAttributeListValue" => {
+                let i = args.get(1)?.as_int();
+                match attr_at(i) {
+                    Some(a) => {
+                        let s = self.xml_attr_string(&a);
+                        Some(self.alloc_string(s))
+                    }
+                    None => Some(Value::Obj(0)),
+                }
+            }
+            "getAttributeNameResource" => {
+                let i = args.get(1)?.as_int();
+                Some(Value::Int(attr_at(i).map(|a| a.res_id as i32).unwrap_or(0)))
+            }
+            "getAttributeResourceValue" => {
+                use crate::apkrt::binxml::TYPE_REFERENCE;
+                if method.proto.parameters.first().map(|s| s.as_str()) == Some("I") {
+                    let i = args.get(1)?.as_int();
+                    let def = args.get(2).map(|v| v.as_int()).unwrap_or(0);
+                    match attr_at(i) {
+                        Some(a) if a.value.ty == TYPE_REFERENCE => {
+                            Some(Value::Int(a.value.data as i32))
+                        }
+                        _ => Some(Value::Int(def)),
+                    }
+                } else {
+                    let name = args
+                        .get(2)
+                        .and_then(|v| self.string_content(*v))
+                        .unwrap_or_default();
+                    let def = args.get(3).map(|v| v.as_int()).unwrap_or(0);
+                    match find_attr("", &name) {
+                        Some(a) if a.value.ty == TYPE_REFERENCE => {
+                            Some(Value::Int(a.value.data as i32))
+                        }
+                        _ => Some(Value::Int(def)),
+                    }
+                }
+            }
+            "getAttributeBooleanValue" => {
+                let (a, def) =
+                    if method.proto.parameters.first().map(|s| s.as_str()) == Some("I") {
+                        (
+                            attr_at(args.get(1)?.as_int()),
+                            args.get(2).map(|v| v.as_int() != 0).unwrap_or(false),
+                        )
+                    } else {
+                        let name = args
+                            .get(2)
+                            .and_then(|v| self.string_content(*v))
+                            .unwrap_or_default();
+                        (
+                            find_attr("", &name),
+                            args.get(3).map(|v| v.as_int() != 0).unwrap_or(false),
+                        )
+                    };
+                let val = match a {
+                    Some(a) if a.value.ty == 0x12 => a.value.data != 0,
+                    Some(a) => self
+                        .xml_attr_string(&a)
+                        .parse::<bool>()
+                        .unwrap_or(def),
+                    None => def,
+                };
+                Some(Value::Int(val as i32))
+            }
+            "getAttributeIntValue" | "getAttributeUnsignedIntValue" => {
+                let (a, def) =
+                    if method.proto.parameters.first().map(|s| s.as_str()) == Some("I") {
+                        (
+                            attr_at(args.get(1)?.as_int()),
+                            args.get(2).map(|v| v.as_int()).unwrap_or(0),
+                        )
+                    } else {
+                        let name = args
+                            .get(2)
+                            .and_then(|v| self.string_content(*v))
+                            .unwrap_or_default();
+                        (
+                            find_attr("", &name),
+                            args.get(3).map(|v| v.as_int()).unwrap_or(0),
+                        )
+                    };
+                let val = match a {
+                    Some(a) if (0x10..=0x11).contains(&a.value.ty) => a.value.data as i32,
+                    Some(a) => self
+                        .xml_attr_string(&a)
+                        .parse::<i32>()
+                        .unwrap_or(def),
+                    None => def,
+                };
+                Some(Value::Int(val))
+            }
+            "getAttributeFloatValue" => {
+                let (a, def) =
+                    if method.proto.parameters.first().map(|s| s.as_str()) == Some("I") {
+                        (
+                            attr_at(args.get(1)?.as_int()),
+                            args.get(2).map(|v| v.as_int()).unwrap_or(0),
+                        )
+                    } else {
+                        let name = args
+                            .get(2)
+                            .and_then(|v| self.string_content(*v))
+                            .unwrap_or_default();
+                        (
+                            find_attr("", &name),
+                            args.get(3).map(|v| v.as_int()).unwrap_or(0),
+                        )
+                    };
+                let val = match a {
+                    Some(a) if a.value.ty == 0x04 => a.value.data as i32,
+                    Some(a) => self
+                        .xml_attr_string(&a)
+                        .parse::<f32>()
+                        .map(|f| f.to_bits() as i32)
+                        .unwrap_or(def),
+                    None => def,
+                };
+                Some(Value::Int(val))
+            }
+            "getIdAttribute" => match find_attr("", "id") {
+                Some(a) => {
+                    let s = self.xml_attr_string(&a);
+                    Some(self.alloc_string(s))
+                }
+                None => Some(Value::Obj(0)),
+            },
+            "getIdAttributeResourceValue" => {
+                let def = args.get(1).map(|v| v.as_int()).unwrap_or(0);
+                match find_attr("", "id") {
+                    Some(a) if a.value.ty == crate::apkrt::binxml::TYPE_REFERENCE => {
+                        Some(Value::Int(a.value.data as i32))
+                    }
+                    _ => Some(Value::Int(def)),
+                }
+            }
+            "getStyleAttribute" => match find_attr("", "style") {
+                Some(a) if a.value.ty == crate::apkrt::binxml::TYPE_REFERENCE => {
+                    Some(Value::Int(a.value.data as i32))
+                }
+                _ => Some(Value::Int(0)),
+            },
+            "getClassAttribute" => match find_attr("", "class") {
+                Some(a) => {
+                    let s = self.xml_attr_string(&a);
+                    Some(self.alloc_string(s))
+                }
+                None => Some(Value::Obj(0)),
+            },
+            "require" => Some(Value::Int(0)),
+            "close" | "setInput" | "setFeature" | "setProperty" => {
+                Some(Value::Int(0))
+            }
+            "getFeature" | "defineEntityReplacementText" => Some(Value::Int(0)),
+            "getProperty" => Some(Value::Obj(0)),
+            _ => None,
+        }
+    }
+
+    // -----------------------------------------------------------------
+    // Theme / style resolution (fork milestone 17)
+    //
+    // The machinery AppCompat's theme check — and every
+    // `obtainStyledAttributes` call behind it — actually consults:
+    // style bags from `resources.arsc` (attribute → typed value,
+    // with declared parents), parent chains completed by the
+    // dotted-name rule, `?attr/…` references chased against the
+    // resolving theme, and per-context themes seeded from the
+    // manifest (`<application android:theme>`, per-activity
+    // overrides) and mutable through `setTheme` /
+    // `ContextThemeWrapper`. What is NOT modelled: configuration
+    // variants of a style (the resource table's best-config pick
+    // is used, as elsewhere), theme overlays applied by
+    // `Resources.Theme.applyStyle` with `force=false` merging
+    // semantics (styles simply stack), and `android:` framework
+    // styles, which live in the framework's own resource table —
+    // an APK does not carry them, so a chain that walks into a
+    // `0x0103…` (framework style) ID ends there.
+    // -----------------------------------------------------------------
+
+    /// Whether `recv` may receive `Context` method handling: an
+    /// instance that is a live activity, the Application, a
+    /// recorded `ContextThemeWrapper`, or — while no activity
+    /// stack exists (bare-VM fixtures) — any instance. Mirrors the
+    /// guard `try_invoke_context` applies.
+    fn is_context_receiver(&self, recv: Value) -> bool {
+        let Some(slot) = self.obj_slot(recv) else {
+            return false;
+        };
+        if !matches!(self.objects[slot], HleObject::Instance { .. }) {
+            return false;
+        }
+        let on_stack = self.activity_stack.iter().any(|s| s.activity == recv);
+        let is_application = self.application == Some(recv);
+        let is_wrapper = self
+            .obj_key(recv)
+            .is_some_and(|k| self.wrapper_themes.contains_key(&k));
+        on_stack || is_application || is_wrapper || self.activity_stack.is_empty()
+    }
+
+    /// The style list a context's theme resolves against, in
+    /// application order (lowest priority first): a wrapper
+    /// contributes its base context's styles plus its own; a
+    /// `setTheme` override replaces the context's own style; the
+    /// manifest supplies the activity's own style, or the
+    /// application theme when the activity declares none.
+    fn context_styles(&self, ctx: Value) -> Vec<u32> {
+        let mut styles: Vec<u32> = Vec::new();
+        let key = self.obj_key(ctx);
+        if let Some(k) = key {
+            if let Some((base, own)) = self.wrapper_themes.get(&k) {
+                styles = self.context_styles(*base);
+                if let Some(res) = self.theme_overrides.get(&k) {
+                    if *res != 0 {
+                        styles.push(*res);
+                    }
+                    return styles;
+                }
+                styles.extend(own.iter().copied().filter(|r| *r != 0));
+                return styles;
+            }
+            if let Some(res) = self.theme_overrides.get(&k) {
+                if *res != 0 {
+                    styles.push(*res);
+                }
+                return styles;
+            }
+        }
+        if let Some(class) = self.class_of(ctx) {
+            if let Some(t) = self.manifest_activity_themes.get(&class) {
+                if *t != 0 {
+                    styles.push(*t);
+                    return styles;
+                }
+            }
+        }
+        if self.app_theme != 0 {
+            styles.push(self.app_theme);
+        }
+        styles
+    }
+
+    /// The style list a `Theme` object resolves against: its
+    /// bound context's styles (read live, so `setTheme` shows
+    /// through) plus the styles `applyStyle` stacked on top.
+    fn theme_styles(&self, theme: Value) -> Vec<u32> {
+        let Some(slot) = self.obj_slot(theme) else {
+            return Vec::new();
+        };
+        let HleObject::Theme { context, applied } = &self.objects[slot] else {
+            return Vec::new();
+        };
+        let (context, applied) = (*context, applied.clone());
+        let mut styles = context.map(|c| self.context_styles(c)).unwrap_or_default();
+        styles.extend(applied);
+        styles
+    }
+
+    /// The raw value `attr` has in `style`'s own bag or the
+    /// nearest ancestor's — one style's parent chain, child
+    /// first. `None` when no bag in the chain defines it.
+    fn style_chain_attr(&self, style: u32, attr: u32) -> Option<ResValue> {
+        let res = self.resources.as_ref()?;
+        for s in res.style_chain(style) {
+            if let Some(bag) = res.style_bag(s) {
+                if let Some((_, v)) = bag.entries.iter().find(|(a, _)| *a == attr) {
+                    return Some(*v);
+                }
+            }
+        }
+        None
+    }
+
+    /// Resolve `attr` against a whole theme (a style list in
+    /// application order): the last-applied style whose chain
+    /// defines the attribute wins, and `?attr/…` references in
+    /// the found value are chased against the same theme.
+    fn resolve_theme_attr(&self, styles: &[u32], attr: u32) -> Option<TypedVal> {
+        for style in styles.iter().rev() {
+            if let Some(v) = self.style_chain_attr(*style, attr) {
+                return Some(self.materialise_typed(styles, v, 0));
+            }
+        }
+        None
+    }
+
+    /// Turn a raw resource value found during theme resolution
+    /// into a `TypedVal`: theme-attribute references are chased
+    /// (depth-capped; an unresolvable one stays an attribute
+    /// value, as an unresolved `?attr` does in a real
+    /// TypedValue), references stay references (with `res_id`
+    /// recording what they point at), strings are materialised
+    /// from the pool.
+    fn materialise_typed(&self, styles: &[u32], v: ResValue, depth: u32) -> TypedVal {
+        use crate::apkrt::binxml::{TYPE_ATTRIBUTE, TYPE_REFERENCE, TYPE_STRING};
+        match v.ty {
+            TYPE_ATTRIBUTE => {
+                if depth < 8 {
+                    if let Some(tv) = self.resolve_theme_attr(styles, v.data) {
+                        return tv;
+                    }
+                }
+                TypedVal {
+                    ty: TYPE_ATTRIBUTE,
+                    data: v.data,
+                    string: None,
+                    string_obj: None,
+                    res_id: 0,
+                }
+            }
+            TYPE_REFERENCE => TypedVal {
+                ty: TYPE_REFERENCE,
+                data: v.data,
+                string: None,
+                string_obj: None,
+                res_id: v.data,
+            },
+            TYPE_STRING => {
+                let string = self
+                    .resources
+                    .as_ref()
+                    .and_then(|r| r.pool_string(v.data));
+                TypedVal {
+                    ty: TYPE_STRING,
+                    data: v.data,
+                    string,
+                    string_obj: None,
+                    res_id: 0,
+                }
+            }
+            _ => TypedVal {
+                ty: v.ty,
+                data: v.data,
+                string: None,
+                string_obj: None,
+                res_id: 0,
+            },
+        }
+    }
+
+    /// The elements of an `int[]` object — the shape a styleable
+    /// array (`R$styleable.…`) has when `obtainStyledAttributes`
+    /// receives it.
+    fn int_array_elems(&self, v: Value) -> Option<Vec<i32>> {
+        match &self.objects[self.obj_slot(v)?] {
+            HleObject::Array { elems, .. } => {
+                Some(elems.iter().map(|e| e.as_int()).collect())
+            }
+            _ => None,
+        }
+    }
+
+    /// The `AttributeSet` contents of an XML parser object: the
+    /// attributes of the element the parser is positioned on, as
+    /// (attribute ID, typed value) pairs, plus the element's
+    /// `style` attribute reference when it carries one.
+    fn attr_set_of(&self, v: Value) -> Option<(Vec<(u32, ResValue)>, u32)> {
+        let slot = self.obj_slot(v)?;
+        let HleObject::XmlParser { events, pos } = &self.objects[slot] else {
+            return None;
+        };
+        let idx = if *pos < 0 { return None } else { *pos as usize };
+        let XmlEvent::Start { attrs, .. } = events.get(idx)? else {
+            return None;
+        };
+        let mut values = Vec::with_capacity(attrs.len());
+        let mut style = 0;
+        for a in attrs {
+            if a.name == "style" && a.value.ty == crate::apkrt::binxml::TYPE_REFERENCE {
+                style = a.value.data;
+            }
+            if a.res_id != 0 {
+                values.push((a.res_id, a.value));
+            }
+        }
+        Some((values, style))
+    }
+
+    /// Build the `TypedArray` for one `obtainStyledAttributes`
+    /// call, with Android's resolution order per attribute:
+    /// the AttributeSet's own value, the AttributeSet's `style`,
+    /// the style `def_style_attr` names in the theme,
+    /// `def_style_res`, and finally the theme itself.
+    fn obtain_styled(
+        &mut self,
+        styles: &[u32],
+        set: Option<(Vec<(u32, ResValue)>, u32)>,
+        attrs: &[i32],
+        def_style_attr: i32,
+        def_style_res: i32,
+    ) -> Value {
+        let mut values: Vec<Option<TypedVal>> = Vec::with_capacity(attrs.len());
+        for &attr in attrs {
+            let attr = attr as u32;
+            let mut found: Option<TypedVal> = None;
+            if let Some((set_values, set_style)) = &set {
+                if let Some((_, v)) = set_values.iter().find(|(a, _)| *a == attr) {
+                    found = Some(self.materialise_typed(styles, *v, 0));
+                } else if *set_style != 0 {
+                    if let Some(v) = self.style_chain_attr(*set_style, attr) {
+                        found = Some(self.materialise_typed(styles, v, 0));
+                    }
+                }
+            }
+            if found.is_none() && def_style_attr != 0 {
+                if let Some(tv) = self.resolve_theme_attr(styles, def_style_attr as u32) {
+                    if tv.ty == crate::apkrt::binxml::TYPE_REFERENCE && tv.data != 0 {
+                        if let Some(v) = self.style_chain_attr(tv.data, attr) {
+                            found = Some(self.materialise_typed(styles, v, 0));
+                        }
+                    }
+                }
+            }
+            if found.is_none() && def_style_res != 0 {
+                if let Some(v) = self.style_chain_attr(def_style_res as u32, attr) {
+                    found = Some(self.materialise_typed(styles, v, 0));
+                }
+            }
+            if found.is_none() {
+                found = self.resolve_theme_attr(styles, attr);
+            }
+            values.push(found);
+        }
+        self.objects.push(HleObject::TypedArray { values });
+        Value::Obj(self.objects.len() as u32)
+    }
+
+    /// The shared `Theme` object for a context (Android returns
+    /// the same object for repeated `getTheme()` calls).
+    fn theme_for_context(&mut self, ctx: Value) -> Option<Value> {
+        let key = self.obj_key(ctx)?;
+        if let Some(t) = self.context_themes.get(&key) {
+            return Some(*t);
+        }
+        self.objects.push(HleObject::Theme {
+            context: Some(ctx),
+            applied: Vec::new(),
+        });
+        let t = Value::Obj(self.objects.len() as u32);
+        self.context_themes.insert(key, t);
+        Some(t)
+    }
+
+    /// Store a resolved value into a `TypedValue` out-parameter:
+    /// the value lands in `typed_values`, and its `string` field
+    /// object is allocated now (the field hook that serves the
+    /// object's fields cannot allocate through `&self`).
+    fn fill_typed_value(&mut self, out: Value, tv: &TypedVal) {
+        let Some(key) = self.obj_key(out) else {
+            return;
+        };
+        let mut tv = tv.clone();
+        if tv.string_obj.is_none() {
+            if let Some(s) = &tv.string {
+                tv.string_obj = Some(self.alloc_string(s.clone()));
+            }
+        }
+        self.typed_values.insert(key, tv);
+    }
+
+    /// Parse the argument shapes of the `obtainStyledAttributes`
+    /// overload family against a base style list and run the
+    /// resolution. `args` includes the receiver at index 0.
+    fn obtain_styled_dispatch(
+        &mut self,
+        base_styles: &[u32],
+        method: &MethodId,
+        args: &[Value],
+    ) -> Option<Value> {
+        let params = &method.proto.parameters;
+        let first = params.first().map(|s| s.as_str());
+        match first {
+            Some("[I") => {
+                let attrs = self.int_array_elems(*args.get(1)?)?;
+                Some(self.obtain_styled(base_styles, None, &attrs, 0, 0))
+            }
+            Some("I") => {
+                // (styleRes, attrs): the style applies on top of
+                // the theme for this call.
+                let extra = args.get(1)?.as_int() as u32;
+                let attrs = self.int_array_elems(*args.get(2)?)?;
+                let mut styles = base_styles.to_vec();
+                if extra != 0 {
+                    styles.push(extra);
+                }
+                Some(self.obtain_styled(&styles, None, &attrs, 0, 0))
+            }
+            Some("Landroid/util/AttributeSet;") => {
+                let set_arg = *args.get(1)?;
+                let set = if Self::is_null_ref(set_arg) {
+                    None
+                } else {
+                    self.attr_set_of(set_arg)
+                };
+                let attrs = self.int_array_elems(*args.get(2)?)?;
+                let def_style_attr = args.get(3).map(|v| v.as_int()).unwrap_or(0);
+                let def_style_res = args.get(4).map(|v| v.as_int()).unwrap_or(0);
+                Some(self.obtain_styled(
+                    base_styles,
+                    set,
+                    &attrs,
+                    def_style_attr,
+                    def_style_res,
+                ))
+            }
+            _ => None,
+        }
+    }
+
+    /// Theme surface (fork milestone 17): `Resources$Theme`
+    /// methods on Theme objects, `ContextThemeWrapper`
+    /// construction and accessors, and the `Context` theme trio
+    /// (`getTheme` / `setTheme` / `obtainStyledAttributes`) on
+    /// context receivers. Runs before the generic Context handler
+    /// so wrappers — which are never on the activity stack — and
+    /// Theme objects resolve here.
+    fn try_invoke_theme(&mut self, method: &MethodId, args: &[Value]) -> Option<Value> {
+        let name = method.name.as_str();
+        let recv = *args.first()?;
+
+        // Resources$Theme methods, dispatched by receiver kind.
+        if let Some(slot) = self.obj_slot(recv) {
+            if matches!(self.objects[slot], HleObject::Theme { .. }) {
+                let styles = self.theme_styles(recv);
+                return match name {
+                    "obtainStyledAttributes" => {
+                        self.obtain_styled_dispatch(&styles, method, args)
+                    }
+                    "resolveAttribute" => {
+                        let attr = args.get(1)?.as_int() as u32;
+                        let out = *args.get(2)?;
+                        let resolve_refs =
+                            args.get(3).map(|v| v.as_int() != 0).unwrap_or(true);
+                        match self.resolve_theme_attr(&styles, attr) {
+                            Some(mut tv) => {
+                                if resolve_refs
+                                    && tv.ty == crate::apkrt::binxml::TYPE_REFERENCE
+                                {
+                                    if let Some(res) = self.resources.as_ref() {
+                                        let resolved = res.resolve_value(ResValue {
+                                            ty: tv.ty,
+                                            data: tv.data,
+                                        });
+                                        let keep_res = tv.res_id;
+                                        tv = self.materialise_typed(&styles, resolved, 0);
+                                        tv.res_id = keep_res;
+                                    }
+                                }
+                                self.fill_typed_value(out, &tv);
+                                Some(Value::Int(1))
+                            }
+                            None => Some(Value::Int(0)),
+                        }
+                    }
+                    "applyStyle" => {
+                        let res = args.get(1)?.as_int() as u32;
+                        if let HleObject::Theme { applied, .. } =
+                            &mut self.objects[slot]
+                        {
+                            if res != 0 {
+                                applied.push(res);
+                            }
+                        }
+                        Some(Value::Int(0))
+                    }
+                    "setTo" => {
+                        let other = *args.get(1)?;
+                        let other_styles = match self.obj_slot(other) {
+                            Some(os) => match &self.objects[os] {
+                                HleObject::Theme { context, applied } => {
+                                    Some((*context, applied.clone()))
+                                }
+                                _ => None,
+                            },
+                            None => None,
+                        };
+                        if let Some((ctx, applied)) = other_styles {
+                            if let HleObject::Theme {
+                                context,
+                                applied: mine,
+                            } = &mut self.objects[slot]
+                            {
+                                *context = ctx;
+                                *mine = applied;
+                            }
+                        }
+                        Some(Value::Int(0))
+                    }
+                    "getChangingConfigurations" => Some(Value::Int(0)),
+                    _ => None,
+                };
+            }
+        }
+
+        // ContextThemeWrapper / ContextWrapper construction:
+        // record the wrapped base and theme so the wrapper's own
+        // theme queries resolve. Only the exact framework classes
+        // are recorded — an Activity under construction chains
+        // through these constructors too, and its receiver class
+        // is the app's activity, never the wrapper class itself.
+        if name == "<init>"
+            && (method.class == "Landroid/view/ContextThemeWrapper;"
+                || method.class == "Landroid/content/ContextWrapper;")
+        {
+            let recv_class = self.class_of(recv)?;
+            if recv_class == method.class {
+                let base = *args.get(1)?;
+                let params = &method.proto.parameters;
+                let styles: Vec<u32> = match params.get(1).map(|s| s.as_str()) {
+                    Some("I") => vec![args.get(2).map(|v| v.as_int() as u32).unwrap_or(0)],
+                    Some("Landroid/content/res/Resources$Theme;") => {
+                        let theme_obj = *args.get(2)?;
+                        self.theme_styles(theme_obj)
+                    }
+                    _ => Vec::new(),
+                };
+                if let Some(key) = self.obj_key(recv) {
+                    self.wrapper_themes.insert(key, (base, styles));
+                }
+            }
+            return Some(Value::Int(0));
+        }
+
+        // The Context theme trio, by name on context receivers.
+        if !self.is_context_receiver(recv) {
+            return None;
+        }
+        match name {
+            "getTheme" => self.theme_for_context(recv),
+            "setTheme" => {
+                let res = args.get(1)?.as_int() as u32;
+                if let Some(key) = self.obj_key(recv) {
+                    self.theme_overrides.insert(key, res);
+                }
+                Some(Value::Int(0))
+            }
+            "getBaseContext" => {
+                let key = self.obj_key(recv)?;
+                self.wrapper_themes.get(&key).map(|(base, _)| *base)
+            }
+            "obtainStyledAttributes" => {
+                let styles = self.context_styles(recv);
+                self.obtain_styled_dispatch(&styles, method, args)
+            }
+            _ => None,
+        }
+    }
+
+    /// A dimension value in physical pixels (fork milestone
+    /// 17): the table's dp conversion scaled by the emulated
+    /// device density — the shared `Configuration` reports
+    /// `densityDpi = 320`, i.e. 2 px per dp. References to
+    /// dimension resources are followed. `None` for non-dimension
+    /// values (the caller answers with its default).
+    fn dimension_px(&self, tv: &TypedVal) -> Option<f32> {
+        use crate::apkrt::binxml::{TYPE_DIMENSION, TYPE_REFERENCE};
+        let v = match tv.ty {
+            TYPE_DIMENSION => ResValue {
+                ty: tv.ty,
+                data: tv.data,
+            },
+            TYPE_REFERENCE => self.resources.as_ref()?.resolve_value(ResValue {
+                ty: tv.ty,
+                data: tv.data,
+            }),
+            _ => return None,
+        };
+        if v.ty != TYPE_DIMENSION {
+            return None;
+        }
+        Some(crate::apkrt::binxml::dimension_to_dp(v.data) * 2.0)
+    }
+
+    /// The string a `TypedArray` slot reads as (fork milestone
+    /// 17): its own string for string values, or the string a
+    /// reference chain ends at. `None` for anything else —
+    /// `getString` returns null there, as Android's does.
+    fn typed_string(&self, tv: &TypedVal) -> Option<String> {
+        use crate::apkrt::binxml::{TYPE_REFERENCE, TYPE_STRING};
+        match tv.ty {
+            TYPE_STRING => tv.string.clone(),
+            TYPE_REFERENCE => {
+                let res = self.resources.as_ref()?;
+                let rv = res.resolve_value(ResValue {
+                    ty: tv.ty,
+                    data: tv.data,
+                });
+                if rv.ty == TYPE_STRING {
+                    res.pool_string(rv.data)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
     /// The `Context`/`Activity` surface (fork milestone 9), matched
     /// by name on context-ish receivers. The receiver guard matters:
     /// navigation methods are only honoured on an activity that is
@@ -7804,6 +11405,27 @@ impl HleHost {
             // One shared inflater per session; invalidation is
             // recorded and drained by the runtime, which re-runs
             // the activity's menu callbacks between batches.
+            // `Context.getDrawable(int)` (fork milestone 17):
+            // the platform convenience modern AndroidX calls
+            // (ContextCompat delegates here on API 21+) — it is
+            // `getResources().getDrawable(id, getTheme())`, so it
+            // yields the same platform-class Drawable handle.
+            "getDrawable"
+                if method.proto.parameters.first().map(|s| s.as_str()) == Some("I") =>
+            {
+                let id = args.get(1)?.as_int() as u32;
+                let known = self
+                    .resources
+                    .as_ref()
+                    .map(|r| r.name_of(id).is_some())
+                    .unwrap_or(false);
+                if known {
+                    self.objects.push(HleObject::Drawable(id));
+                    Some(Value::Obj(self.objects.len() as u32))
+                } else {
+                    Some(Value::Obj(0))
+                }
+            }
             "getMenuInflater" => {
                 if let Some(inf) = self.menu_inflater {
                     return Some(inf);
@@ -7827,33 +11449,48 @@ impl HleHost {
             // The activity's Window (fork milestone 16).
             "getWindow" => self.window_for_activity(recv),
             "getPackageManager" => Some(self.package_manager()),
+            // `Context.getApplicationInfo` (fork milestone 17):
+            // the loaded APK's own info object — AppCompat's
+            // ActionBarPolicy reads `targetSdkVersion` off it
+            // during action-bar setup.
+            "getApplicationInfo" => Some(self.application_info()),
+            // `Context.getAssets` (fork milestone 17): the
+            // shared AssetManager over the APK's assets.
+            "getAssets" => Some(self.asset_manager()),
             "getFragmentManager" => self.framework_fragment_manager(recv),
             // The activity's layout inflater is the
             // "layout_inflater" system service (fork milestone
             // 16) — ViewBinding's generated `inflate` calls it
             // unconditionally.
             "getLayoutInflater" => Some(self.system_service("layout_inflater")),
-            // Styled attributes (fork milestone 16): an empty
-            // TypedArray — theme resolution is not modelled, so
-            // every attribute reads as absent (see the variant).
-            "obtainStyledAttributes" => {
-                let len = args
-                    .last()
-                    .and_then(|v| self.array_len(*v))
-                    .unwrap_or(0);
-                self.objects.push(HleObject::TypedArray { len });
-                Some(Value::Obj(self.objects.len() as u32))
-            }
+            // Styled attributes are resolved for real by
+            // `try_invoke_theme` (fork milestone 17), which runs
+            // earlier in the dispatch chain.
             // One inert-but-real object per service name (fork
             // milestone 16). Android returns null for unknown
             // names; an inert Object handle is returned instead
             // so a call chain on an unmodelled service degrades
             // to stub answers rather than an NPE cascade.
             "getSystemService" => {
-                let name = args
-                    .get(1)
-                    .and_then(|v| self.string_content(*v))
-                    .unwrap_or_default();
+                // Both forms (fork milestone 17): by name, and by
+                // class — `ContextCompat.getSystemService(ctx,
+                // ShortcutManager.class)` is how AndroidX asks.
+                // The class form resolves through the same
+                // registry names Android's SystemServiceRegistry
+                // uses, so the returned handle carries the
+                // requested class and check-casts pass.
+                let name = match args.get(1) {
+                    Some(v) => match self.string_content(*v) {
+                        Some(s) => s,
+                        None => match self.obj_slot(*v).map(|s| &self.objects[s]) {
+                            Some(HleObject::Class(desc)) => {
+                                service_name_for_class(desc).to_string()
+                            }
+                            _ => String::new(),
+                        },
+                    },
+                    None => String::new(),
+                };
                 Some(self.system_service(&name))
             }
             "getPackageName" => {
@@ -7903,6 +11540,20 @@ impl HleHost {
             return None;
         }
         match name {
+            // `View.getContext` (fork milestone 17): views do
+            // not carry their creating context in this host; the
+            // context a view tree belongs to is the activity it
+            // was inflated for — the top of the activity stack —
+            // or the Application before any activity exists.
+            // AppCompat's ToolbarWidgetWrapper pulls the themed
+            // context from its Toolbar exactly here.
+            "getContext" => Some(
+                self.activity_stack
+                    .last()
+                    .map(|s| s.activity)
+                    .or(self.application)
+                    .unwrap_or(Value::Obj(0)),
+            ),
             "setText" => {
                 // Overloads: (CharSequence), (int resId),
                 // (CharSequence, BufferType), (char[], int, int).
@@ -7921,6 +11572,30 @@ impl HleHost {
                 };
                 self.set_view_text_value(recv, &text);
                 Some(Value::Int(0))
+            }
+            // `TextView.getLayout` (fork milestone 17): a
+            // Layout snapshot over the view's current text.
+            "getLayout" => {
+                let text = self.view_text(recv).unwrap_or_default();
+                self.objects.push(HleObject::TextLayout { text });
+                Some(Value::Obj(self.objects.len() as u32))
+            }
+            // `View.getResources` (fork milestone 17): the app's
+            // shared resources, as `getContext().getResources()`
+            // would answer.
+            "getResources" => {
+                self.objects.push(HleObject::AndroidResources);
+                Some(Value::Obj(self.objects.len() as u32))
+            }
+            // The compound-drawable slots (fork milestone 17):
+            // a real four-element array (entries null until set),
+            // never null itself — MaterialButton's constructor
+            // indexes it unconditionally.
+            "getCompoundDrawables" | "getCompoundDrawablesRelative" => {
+                Some(self.alloc_array_elems_typed(
+                    vec![Value::Obj(0); 4],
+                    Some("Landroid/graphics/drawable/Drawable;".to_string()),
+                ))
             }
             "getText" => {
                 // An EditText's text is a live Editable (milestone
@@ -8067,7 +11742,8 @@ impl HleHost {
             }
             "findViewById" => {
                 let id = args.get(1).map(|v| v.as_int()).unwrap_or(-1);
-                Some(self.find_view_by_id(recv, id).unwrap_or(Value::Obj(0)))
+                let found = self.find_view_by_id(recv, id).unwrap_or(Value::Obj(0));
+                Some(found)
             }
             "setOrientation" | "setVisibility" | "setTextSize" | "setTextColor"
             | "setBackgroundColor" | "setLayoutParams" | "setGravity" | "setPadding" => {
@@ -8150,8 +11826,17 @@ impl HleHost {
     /// already a view) is left untouched.
     fn init_view(&mut self, recv: Value) {
         let Some(slot) = self.obj_slot(recv) else { return };
-        if let HleObject::Instance { class, .. } = &self.objects[slot] {
+        if let HleObject::Instance { class, fields, .. } = &self.objects[slot] {
             let class = class.clone();
+            // Fields written before the framework superclass
+            // constructor ran survive the conversion in the side
+            // store (fork milestone 17); fields written after it
+            // land there too via `set_field`.
+            if !fields.is_empty() {
+                if let Value::Obj(i) = recv {
+                    self.extra_fields.insert(i, fields.clone());
+                }
+            }
             self.objects[slot] = HleObject::View {
                 class,
                 id: -1,
@@ -9156,6 +12841,66 @@ impl HleHost {
                         None
                     };
                 }
+                // The singleton / empty factories (fork
+                // milestone 17): Kotlin's `listOf(x)` lowers to
+                // `singletonList` and null-checks the result, so
+                // the stubbed null was fatal. The JDK's are
+                // immutable; ours are ordinary mutable
+                // collections with the same contents (documented
+                // leniency — mutation of one is a programming
+                // error the JDK would throw on).
+                "emptyList" => {
+                    self.objects.push(HleObject::ArrayList(Vec::new()));
+                    return Some(Value::Obj(self.objects.len() as u32));
+                }
+                "emptySet" => {
+                    self.objects.push(HleObject::HashSet(Vec::new()));
+                    return Some(Value::Obj(self.objects.len() as u32));
+                }
+                "emptyMap" => {
+                    self.objects.push(HleObject::HashMap(Vec::new()));
+                    return Some(Value::Obj(self.objects.len() as u32));
+                }
+                "singletonList" => {
+                    let elem = *args.first()?;
+                    self.objects.push(HleObject::ArrayList(vec![elem]));
+                    return Some(Value::Obj(self.objects.len() as u32));
+                }
+                "singleton" => {
+                    let elem = *args.first()?;
+                    self.objects.push(HleObject::HashSet(vec![elem]));
+                    return Some(Value::Obj(self.objects.len() as u32));
+                }
+                "singletonMap" => {
+                    let key = *args.first()?;
+                    let val = *args.get(1)?;
+                    self.objects.push(HleObject::HashMap(vec![(key, val)]));
+                    return Some(Value::Obj(self.objects.len() as u32));
+                }
+                "nCopies" => {
+                    let n = args.first()?.as_int().max(0) as usize;
+                    let elem = *args.get(1)?;
+                    self.objects.push(HleObject::ArrayList(vec![elem; n]));
+                    return Some(Value::Obj(self.objects.len() as u32));
+                }
+                "emptyIterator" => {
+                    self.objects.push(HleObject::ArrayList(Vec::new()));
+                    let list = Value::Obj(self.objects.len() as u32);
+                    return Some(self.alloc_iterator(IterSource::ListOf(list)));
+                }
+                // The `unmodifiable*` views (fork milestone 17):
+                // the JDK wraps the backing collection in a view
+                // that throws on mutation. Here the backing
+                // collection itself is returned — reads behave
+                // identically; only the mutation-throws contract
+                // is not enforced (documented leniency, the same
+                // one the singleton factories above take).
+                "unmodifiableList" | "unmodifiableSet" | "unmodifiableMap"
+                | "unmodifiableCollection" | "unmodifiableSortedMap"
+                | "unmodifiableSortedSet" | "unmodifiableNavigableMap"
+                | "unmodifiableNavigableSet" => {
+                    return Some(*args.first()?);
+                }
                 _ => return None,
             }
         }
@@ -9249,6 +12994,7 @@ impl HleHost {
                 | HleObject::HashMap(_)
                 | HleObject::LinkedHashMap(_)
                 | HleObject::HashSet(_)
+                | HleObject::LinkedHashSet(_)
                 | HleObject::LinkedList(_)
                 | HleObject::TreeMap(_)
                 | HleObject::MapKeys(_)
@@ -9285,10 +13031,13 @@ impl HleHost {
                     return Some(Value::Int(if eq { 1 } else { 0 }));
                 }
                 let eq = match &self.objects[slot] {
-                    HleObject::HashSet(e) | HleObject::CopyOnWriteArraySet(e) => {
+                    HleObject::HashSet(e)
+                    | HleObject::LinkedHashSet(e)
+                    | HleObject::CopyOnWriteArraySet(e) => {
                         match self.obj_slot(other) {
                             Some(os) => match &self.objects[os] {
                                 HleObject::HashSet(o)
+                                | HleObject::LinkedHashSet(o)
                                 | HleObject::CopyOnWriteArraySet(o) => {
                                     e.len() == o.len()
                                         && e.iter().all(|a| {
@@ -9353,7 +13102,9 @@ impl HleHost {
                             acc.wrapping_mul(31).wrapping_add(self.value_hash(*v))
                         })
                     }
-                    HleObject::HashSet(e) | HleObject::CopyOnWriteArraySet(e) => e
+                    HleObject::HashSet(e)
+                    | HleObject::LinkedHashSet(e)
+                    | HleObject::CopyOnWriteArraySet(e) => e
                         .iter()
                         .fold(0i32, |acc, v| acc.wrapping_add(self.value_hash(*v))),
                     HleObject::HashMap(pairs) | HleObject::TreeMap(pairs) | HleObject::LinkedHashMap(pairs) => pairs
@@ -9384,7 +13135,9 @@ impl HleHost {
             HleObject::ArrayBackedList(_) => {
                 self.invoke_array_backed_list(recv, method, args)
             }
-            HleObject::HashSet(_) => self.invoke_hash_set(recv, method, args),
+            HleObject::HashSet(_) | HleObject::LinkedHashSet(_) => {
+                self.invoke_hash_set(recv, method, args)
+            }
             HleObject::CopyOnWriteArraySet(_) => {
                 self.invoke_hash_set(recv, method, args)
             }
@@ -9491,6 +13244,31 @@ impl HleHost {
                     _ => return None,
                 };
                 if self.convert_exact_instance(recv, class, HleObject::HashSet(elems)) {
+                    Some(Value::Int(0))
+                } else {
+                    None
+                }
+            }
+            "Ljava/util/LinkedHashSet;" => {
+                let elems = match p0 {
+                    None | Some("I") | Some("IF") => Vec::new(),
+                    Some("Ljava/util/Collection;") => {
+                        let src = self.collection_elements(*args.get(1)?)?;
+                        let mut out: Vec<Value> = Vec::new();
+                        for e in src {
+                            if !out.iter().any(|x| self.values_equal(*x, e)) {
+                                out.push(e);
+                            }
+                        }
+                        out
+                    }
+                    _ => return None,
+                };
+                if self.convert_exact_instance(
+                    recv,
+                    class,
+                    HleObject::LinkedHashSet(elems),
+                ) {
                     Some(Value::Int(0))
                 } else {
                     None
@@ -9894,9 +13672,10 @@ impl HleHost {
     ) -> Option<Value> {
         let name = method.name.as_str();
         let slot = self.obj_slot(recv)?;
-        let (mut elems, is_cow_set) = match &self.objects[slot] {
-            HleObject::HashSet(e) => (e.clone(), false),
-            HleObject::CopyOnWriteArraySet(e) => (e.clone(), true),
+        let (mut elems, is_cow_set, is_linked_set) = match &self.objects[slot] {
+            HleObject::HashSet(e) => (e.clone(), false, false),
+            HleObject::LinkedHashSet(e) => (e.clone(), false, true),
+            HleObject::CopyOnWriteArraySet(e) => (e.clone(), true, false),
             _ => return None,
         };
         let result = match name {
@@ -9938,6 +13717,8 @@ impl HleHost {
             "clone" => {
                 self.objects.push(if is_cow_set {
                     HleObject::CopyOnWriteArraySet(elems.clone())
+                } else if is_linked_set {
+                    HleObject::LinkedHashSet(elems.clone())
                 } else {
                     HleObject::HashSet(elems.clone())
                 });
@@ -9946,7 +13727,9 @@ impl HleHost {
             _ => None,
         };
         match &mut self.objects[slot] {
-            HleObject::HashSet(e) | HleObject::CopyOnWriteArraySet(e) => *e = elems,
+            HleObject::HashSet(e)
+            | HleObject::LinkedHashSet(e)
+            | HleObject::CopyOnWriteArraySet(e) => *e = elems,
             _ => {}
         }
         result
@@ -10637,12 +14420,14 @@ impl HleHost {
             HleObject::ArrayList(e)
             | HleObject::CopyOnWriteArrayList(e)
             | HleObject::HashSet(e)
+            | HleObject::LinkedHashSet(e)
             | HleObject::CopyOnWriteArraySet(e)
             | HleObject::LinkedList(e) => e.len(),
             HleObject::ArrayBackedList(arr) => {
                 self.array_len(*arr).unwrap_or(0) as usize
             }
             HleObject::HashMap(p) | HleObject::TreeMap(p) | HleObject::LinkedHashMap(p) => p.len(),
+            HleObject::ServiceLoader { providers, .. } => providers.len(),
             _ => 0,
         }
     }
@@ -10657,6 +14442,7 @@ impl HleHost {
                     HleObject::ArrayList(e)
                     | HleObject::CopyOnWriteArrayList(e)
                     | HleObject::HashSet(e)
+                    | HleObject::LinkedHashSet(e)
                     | HleObject::CopyOnWriteArraySet(e)
                     | HleObject::LinkedList(e) => e.get(idx).copied(),
                     HleObject::ArrayBackedList(arr) => {
@@ -10675,6 +14461,22 @@ impl HleHost {
                 let key = self.map_pairs(backing)?.get(idx).map(|(k, _)| *k)?;
                 Some(self.alloc_map_entry(backing, key))
             }
+            IterSource::ServiceProvidersOf(_) => {
+                // Instantiate the provider (fork milestone 17):
+                // the instance is allocated now and its no-arg
+                // constructor is queued for the interpreter to
+                // run synchronously — `ServiceLoader`'s contract
+                // is a fully-constructed provider per `next()`.
+                let class = match &self.objects[self.obj_slot(backing)?] {
+                    HleObject::ServiceLoader { providers, .. } => {
+                        providers.get(idx)?.clone()
+                    }
+                    _ => return None,
+                };
+                let instance = self.alloc_instance(class.clone());
+                self.pending_sync_inits.push_back((class, instance));
+                Some(instance)
+            }
         }
     }
 
@@ -10688,6 +14490,7 @@ impl HleHost {
             HleObject::ArrayList(e)
             | HleObject::CopyOnWriteArrayList(e)
             | HleObject::HashSet(e)
+            | HleObject::LinkedHashSet(e)
             | HleObject::CopyOnWriteArraySet(e)
             | HleObject::LinkedList(e) => {
                 if idx < e.len() {
@@ -11888,6 +15691,47 @@ impl HleHost {
 
 /// The TextView family (TextView itself plus its widget subclasses
 /// the inflater can produce): these always carry a non-null text.
+/// The `Context` service name for a system-service class —
+/// the subset of Android's SystemServiceRegistry table that
+/// `getSystemService(Class)` callers in app code use (fork
+/// milestone 17). Unknown classes map to the empty name, whose
+/// handle is a plain Object (the registry returns null on a
+/// real device; the lenient handle keeps call chains alive).
+fn service_name_for_class(desc: &str) -> &'static str {
+    match desc {
+        "Landroid/view/LayoutInflater;" => "layout_inflater",
+        "Landroid/view/WindowManager;" => "window",
+        "Landroid/view/inputmethod/InputMethodManager;" => "input_method",
+        "Landroid/app/ActivityManager;" => "activity",
+        "Landroid/content/ClipboardManager;" => "clipboard",
+        "Landroid/app/SearchManager;" => "search",
+        "Landroid/content/pm/ShortcutManager;" => "shortcut",
+        "Landroid/os/PowerManager;" => "power",
+        "Landroid/app/NotificationManager;" => "notification",
+        "Landroid/os/Vibrator;" => "vibrator",
+        "Landroid/net/ConnectivityManager;" => "connectivity",
+        "Landroid/location/LocationManager;" => "location",
+        "Landroid/app/AlarmManager;" => "alarm",
+        "Landroid/media/AudioManager;" => "audio",
+        "Landroid/telephony/TelephonyManager;" => "phone",
+        "Landroid/accounts/AccountManager;" => "account",
+        "Landroid/app/KeyguardManager;" => "keyguard",
+        "Landroid/app/job/JobScheduler;" => "jobscheduler",
+        "Landroid/hardware/display/DisplayManager;" => "display",
+        "Landroid/os/UserManager;" => "user",
+        "Landroid/content/pm/LauncherApps;" => "launcherapps",
+        "Landroid/appwidget/AppWidgetManager;" => "appwidget",
+        "Landroid/app/UiModeManager;" => "uimode",
+        "Landroid/app/admin/DevicePolicyManager;" => "device_policy",
+        "Landroid/bluetooth/BluetoothManager;" => "bluetooth",
+        "Landroid/net/wifi/WifiManager;" => "wifi",
+        "Landroid/app/AppOpsManager;" => "appops",
+        "Landroid/os/storage/StorageManager;" => "storage",
+        "Landroid/os/BatteryManager;" => "batterymanager",
+        _ => "",
+    }
+}
+
 fn is_text_view_class(class: &str) -> bool {
     matches!(
         class,
@@ -11911,7 +15755,40 @@ fn is_builder_class(class: &str) -> bool {
 /// (`android.widget.TextView`, or a custom view's own class, which
 /// keeps its real descriptor). Unknown simple names degrade to a
 /// plain `View` so their children still inflate under them.
+/// The framework methods `Class.getMethod` can resolve (fork
+/// milestone 17): `(name, parameter descriptors) → declaring
+/// class`. Deliberately a small table — these are the framework
+/// methods libraries probe for reflectively on the paths this
+/// runtime models (AndroidX's `ViewUtils` looks up
+/// `View.makeOptionalFitsSystemWindows`, a public View method
+/// since API 16, and invokes it on the decor view). The lookup
+/// does not walk the target class's supertypes: a name in the
+/// table resolves for any target class, which is exact for the
+/// View subclasses the probe is used with and a documented
+/// approximation elsewhere.
+fn framework_reflect_method(
+    _target: &str,
+    name: &str,
+    params: &[String],
+) -> Option<(&'static str, Vec<String>)> {
+    match (name, params.len()) {
+        ("makeOptionalFitsSystemWindows", 0) => {
+            Some(("Landroid/view/View;", Vec::new()))
+        }
+        _ => None,
+    }
+}
+
 fn view_class_for_tag(tag: &str) -> String {
+    // A fully-qualified tag IS the view class (fork milestone
+    // 17): AAPT keeps the class name as written, and
+    // LayoutInflater instantiates exactly it. Mapping by simple
+    // name instead turned `androidx.appcompat.widget.Toolbar`
+    // into the framework's `android.widget.Toolbar`, which
+    // AppCompat's `instanceof` checks then rightly rejected.
+    if tag.contains('.') {
+        return format!("L{};", tag.replace('.', "/"));
+    }
     let simple = tag.rsplit('.').next().unwrap_or(tag);
     let known = match simple {
         "View" => Some("Landroid/view/View;"),
@@ -11981,19 +15858,69 @@ fn view_class_for_tag(tag: &str) -> String {
 /// Classes from the Android view/widget surface that the HLE runner
 /// materialises as `HleObject::View` (fork milestone 5).
 fn is_view_class(class: &str) -> bool {
+    // The framework's view classes: when a DEX widget subclass's
+    // constructor chain reaches one of these `<init>`s, the fresh
+    // instance becomes a host View (milestone 5). The list is the
+    // View-derived widget family — non-view `android.widget`
+    // classes (Toast, adapters, …) are deliberately absent: their
+    // constructors must not convert the object. Extended in
+    // milestone 17 when AppCompat's Toolbar built its nav button
+    // through `AppCompatImageButton` — an unconverted instance
+    // answered `View.getContext()` with the null stub.
     matches!(
         class,
         "Landroid/view/View;"
             | "Landroid/view/ViewGroup;"
+            | "Landroid/view/ViewStub;"
             | "Landroid/widget/TextView;"
             | "Landroid/widget/Button;"
             | "Landroid/widget/EditText;"
             | "Landroid/widget/ImageView;"
+            | "Landroid/widget/ImageButton;"
             | "Landroid/widget/LinearLayout;"
             | "Landroid/widget/FrameLayout;"
             | "Landroid/widget/RelativeLayout;"
             | "Landroid/widget/ScrollView;"
             | "Landroid/widget/ListView;"
+            | "Landroid/widget/CompoundButton;"
+            | "Landroid/widget/CheckBox;"
+            | "Landroid/widget/RadioButton;"
+            | "Landroid/widget/RadioGroup;"
+            | "Landroid/widget/Spinner;"
+            | "Landroid/widget/AbsSpinner;"
+            | "Landroid/widget/ProgressBar;"
+            | "Landroid/widget/SeekBar;"
+            | "Landroid/widget/RatingBar;"
+            | "Landroid/widget/Switch;"
+            | "Landroid/widget/ToggleButton;"
+            | "Landroid/widget/AutoCompleteTextView;"
+            | "Landroid/widget/MultiAutoCompleteTextView;"
+            | "Landroid/widget/GridView;"
+            | "Landroid/widget/GridLayout;"
+            | "Landroid/widget/TableLayout;"
+            | "Landroid/widget/TableRow;"
+            | "Landroid/widget/HorizontalScrollView;"
+            | "Landroid/widget/NumberPicker;"
+            | "Landroid/widget/DatePicker;"
+            | "Landroid/widget/TimePicker;"
+            | "Landroid/widget/CalendarView;"
+            | "Landroid/widget/SearchView;"
+            | "Landroid/widget/Toolbar;"
+            | "Landroid/widget/Space;"
+            | "Landroid/widget/Chronometer;"
+            | "Landroid/widget/CheckedTextView;"
+            | "Landroid/widget/TextClock;"
+            | "Landroid/widget/ViewSwitcher;"
+            | "Landroid/widget/ViewFlipper;"
+            | "Landroid/widget/ViewAnimator;"
+            | "Landroid/widget/ImageSwitcher;"
+            | "Landroid/widget/TextSwitcher;"
+            | "Landroid/widget/AdapterView;"
+            | "Landroid/widget/AbsListView;"
+            | "Landroid/widget/ExpandableListView;"
+            | "Landroid/widget/MediaController;"
+            | "Landroid/widget/VideoView;"
+            | "Landroid/webkit/WebView;"
     )
 }
 
