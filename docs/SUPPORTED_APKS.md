@@ -8,6 +8,7 @@ NekoDroid's browser APK path is a constrained HLE Dalvik runner. It is not full 
 |-----|--------|
 | `testdata/hello.apk` | Single DEX, no native `.so`, prints via HLE Log / canvas text |
 | arith DEX (in-tree fixture) | `build_arith_dex`: 2+3 → `printInt` → logs `5` |
+| ops DEX (in-tree fixture) | `build_ops_dex`: lit8/lit16 arithmetic, instance + static field round-trips, counted loop → logs `164, 78, 15, 10` |
 
 ## Requirements for a fixture APK
 

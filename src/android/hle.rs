@@ -7,6 +7,8 @@ pub struct HleHost {
     pub logs: Vec<String>,
     pub canvas_text: String,
     pub objects: Vec<HleObject>,
+    /// Static field storage, keyed by DEX field index.
+    pub static_fields: std::collections::HashMap<u32, Value>,
     pub touch_x: i32,
     pub touch_y: i32,
     pub touch_down: bool,
@@ -94,6 +96,54 @@ impl HleHost {
                 _ => false,
             },
         }
+    }
+
+    /// Read an instance field by DEX field index. Unset fields read as 0,
+    /// matching JVM default field values.
+    pub fn get_field(&self, obj: Value, field_idx: u32) -> Value {
+        match obj {
+            Value::Obj(0) | Value::Int(_) => Value::Int(0),
+            Value::Obj(i) => match self.objects.get((i - 1) as usize) {
+                Some(HleObject::Instance { fields, .. }) => fields
+                    .iter()
+                    .find(|(idx, _)| *idx == field_idx)
+                    .map(|(_, v)| *v)
+                    .unwrap_or(Value::Int(0)),
+                _ => Value::Int(0),
+            },
+        }
+    }
+
+    /// Write an instance field by DEX field index. Returns false when the
+    /// target is not a live instance.
+    pub fn set_field(&mut self, obj: Value, field_idx: u32, val: Value) -> bool {
+        match obj {
+            Value::Obj(0) | Value::Int(_) => false,
+            Value::Obj(i) => match self.objects.get_mut((i - 1) as usize) {
+                Some(HleObject::Instance { fields, .. }) => {
+                    if let Some(slot) = fields.iter_mut().find(|(idx, _)| *idx == field_idx) {
+                        slot.1 = val;
+                    } else {
+                        fields.push((field_idx, val));
+                    }
+                    true
+                }
+                _ => false,
+            },
+        }
+    }
+
+    /// Read a static field by DEX field index. Unset fields read as 0.
+    pub fn get_static(&self, field_idx: u32) -> Value {
+        self.static_fields
+            .get(&field_idx)
+            .copied()
+            .unwrap_or(Value::Int(0))
+    }
+
+    /// Write a static field by DEX field index.
+    pub fn set_static(&mut self, field_idx: u32, val: Value) {
+        self.static_fields.insert(field_idx, val);
     }
 
     pub fn get_string(&self, v: Value) -> Option<&str> {

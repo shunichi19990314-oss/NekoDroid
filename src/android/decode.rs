@@ -80,7 +80,20 @@ pub fn decode(insns: &[u16], pc: usize) -> Option<Insn> {
             insn.b = lo | (hi << 16);
             insn.size = 3;
         }
-        opcodes::NEW_INSTANCE | opcodes::SGET_OBJECT | opcodes::SPUT_OBJECT => {
+        opcodes::NEW_INSTANCE
+        | opcodes::SGET
+        | opcodes::SGET_BOOLEAN
+        | opcodes::SGET_OBJECT
+        | opcodes::SGET_BYTE
+        | opcodes::SGET_CHAR
+        | opcodes::SGET_SHORT
+        | opcodes::SPUT
+        | opcodes::SPUT_BOOLEAN
+        | opcodes::SPUT_OBJECT
+        | opcodes::SPUT_BYTE
+        | opcodes::SPUT_CHAR
+        | opcodes::SPUT_SHORT => {
+            // 21c: AA|op BBBB — vAA, field@BBBB
             insn.a = ((raw0 >> 8) & 0xff) as u32;
             insn.b = *insns.get(pc + 1)? as u32;
             insn.size = 2;
@@ -93,7 +106,19 @@ pub fn decode(insns: &[u16], pc: usize) -> Option<Insn> {
             insn.b = *insns.get(pc + 1)? as u32;
             insn.size = 2;
         }
-        opcodes::IF_EQZ | opcodes::IF_NEZ => {
+        opcodes::GOTO_32 => {
+            // 30t: op +AAAAAAAAlow +AAAAAAAAhigh — signed 32-bit offset in b
+            let lo = *insns.get(pc + 1)? as u32;
+            let hi = *insns.get(pc + 2)? as u32;
+            insn.b = lo | (hi << 16);
+            insn.size = 3;
+        }
+        opcodes::IF_EQZ
+        | opcodes::IF_NEZ
+        | opcodes::IF_LTZ
+        | opcodes::IF_GEZ
+        | opcodes::IF_GTZ
+        | opcodes::IF_LEZ => {
             insn.a = ((raw0 >> 8) & 0xff) as u32;
             insn.b = *insns.get(pc + 1)? as u16 as i16 as i32 as u32;
             insn.size = 2;
@@ -129,23 +154,92 @@ pub fn decode(insns: &[u16], pc: usize) -> Option<Insn> {
             insn.a = ((raw0 >> 8) & 0xf) as u32;
             insn.b = ((raw0 >> 12) & 0xf) as u32;
         }
-        opcodes::IGET_OBJECT | opcodes::IPUT_OBJECT => {
+        opcodes::IGET
+        | opcodes::IGET_BOOLEAN
+        | opcodes::IGET_OBJECT
+        | opcodes::IGET_BYTE
+        | opcodes::IGET_CHAR
+        | opcodes::IGET_SHORT
+        | opcodes::IPUT
+        | opcodes::IPUT_BOOLEAN
+        | opcodes::IPUT_OBJECT
+        | opcodes::IPUT_BYTE
+        | opcodes::IPUT_CHAR
+        | opcodes::IPUT_SHORT => {
+            // 22c: B|A|op CCCC — vA value, vB object, field@CCCC
             insn.a = ((raw0 >> 8) & 0xf) as u32;
             insn.b = ((raw0 >> 12) & 0xf) as u32;
             insn.c = *insns.get(pc + 1)? as u32;
             insn.size = 2;
         }
-        opcodes::ADD_INT | opcodes::SUB_INT | opcodes::MUL_INT => {
+        opcodes::ADD_INT
+        | opcodes::SUB_INT
+        | opcodes::MUL_INT
+        | opcodes::DIV_INT
+        | opcodes::REM_INT
+        | opcodes::AND_INT
+        | opcodes::OR_INT
+        | opcodes::XOR_INT
+        | opcodes::SHL_INT
+        | opcodes::SHR_INT
+        | opcodes::USHR_INT => {
             // 23x: AA|op BBBB CCCC
             insn.a = ((raw0 >> 8) & 0xff) as u32;
             insn.b = *insns.get(pc + 1)? as u32;
             insn.c = *insns.get(pc + 2)? as u32;
             insn.size = 3;
         }
-        opcodes::ADD_INT_2ADDR | opcodes::SUB_INT_2ADDR | opcodes::MUL_INT_2ADDR => {
+        opcodes::ADD_INT_2ADDR
+        | opcodes::SUB_INT_2ADDR
+        | opcodes::MUL_INT_2ADDR
+        | opcodes::DIV_INT_2ADDR
+        | opcodes::REM_INT_2ADDR
+        | opcodes::AND_INT_2ADDR
+        | opcodes::OR_INT_2ADDR
+        | opcodes::XOR_INT_2ADDR
+        | opcodes::SHL_INT_2ADDR
+        | opcodes::SHR_INT_2ADDR
+        | opcodes::USHR_INT_2ADDR
+        | opcodes::NEG_INT
+        | opcodes::NOT_INT
+        | opcodes::INT_TO_BYTE
+        | opcodes::INT_TO_CHAR
+        | opcodes::INT_TO_SHORT => {
             // 12x: B|A|op
             insn.a = ((raw0 >> 8) & 0xf) as u32;
             insn.b = ((raw0 >> 12) & 0xf) as u32;
+        }
+        opcodes::ADD_INT_LIT16
+        | opcodes::RSUB_INT
+        | opcodes::MUL_INT_LIT16
+        | opcodes::DIV_INT_LIT16
+        | opcodes::REM_INT_LIT16
+        | opcodes::AND_INT_LIT16
+        | opcodes::OR_INT_LIT16
+        | opcodes::XOR_INT_LIT16 => {
+            // 22s: AA|op BBBB CCCC — vAA dest, vBBBB source, #CCCC literal
+            insn.a = ((raw0 >> 8) & 0xff) as u32;
+            insn.b = *insns.get(pc + 1)? as u32;
+            insn.c = *insns.get(pc + 2)? as u16 as i16 as i32 as u32;
+            insn.size = 3;
+        }
+        opcodes::ADD_INT_LIT8
+        | opcodes::RSUB_INT_LIT8
+        | opcodes::MUL_INT_LIT8
+        | opcodes::DIV_INT_LIT8
+        | opcodes::REM_INT_LIT8
+        | opcodes::AND_INT_LIT8
+        | opcodes::OR_INT_LIT8
+        | opcodes::XOR_INT_LIT8
+        | opcodes::SHL_INT_LIT8
+        | opcodes::SHR_INT_LIT8
+        | opcodes::USHR_INT_LIT8 => {
+            // 22b: AA|op BB|CC — vAA dest, vBB source, #CC literal
+            insn.a = ((raw0 >> 8) & 0xff) as u32;
+            let w = *insns.get(pc + 1)?;
+            insn.b = (w & 0xff) as u32;
+            insn.c = ((w >> 8) as u8 as i8 as i32) as u32;
+            insn.size = 2;
         }
         opcodes::INVOKE_VIRTUAL
         | opcodes::INVOKE_SUPER

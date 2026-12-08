@@ -174,24 +174,32 @@ impl Vm {
                 self.set_reg(frame_idx, insn.a, obj)?;
                 self.stack[frame_idx].pc += insn.size;
             }
-            opcodes::GOTO | opcodes::GOTO_16 => {
-                let off = insn.b as i16 as i32;
+            opcodes::GOTO | opcodes::GOTO_16 | opcodes::GOTO_32 => {
+                let off = if op == opcodes::GOTO_32 {
+                    insn.b as i32
+                } else {
+                    insn.b as i16 as i32
+                };
                 let new_pc = (pc_i32(self.stack[frame_idx].pc) + off) as usize;
                 self.stack[frame_idx].pc = new_pc;
             }
-            opcodes::IF_EQZ => {
+            opcodes::IF_EQZ
+            | opcodes::IF_NEZ
+            | opcodes::IF_LTZ
+            | opcodes::IF_GEZ
+            | opcodes::IF_GTZ
+            | opcodes::IF_LEZ => {
                 let v = self.reg(frame_idx, insn.a)?.as_int();
-                if v == 0 {
-                    let off = insn.b as i16 as i32;
-                    self.stack[frame_idx].pc =
-                        (pc_i32(self.stack[frame_idx].pc) + off) as usize;
-                } else {
-                    self.stack[frame_idx].pc += insn.size;
-                }
-            }
-            opcodes::IF_NEZ => {
-                let v = self.reg(frame_idx, insn.a)?.as_int();
-                if v != 0 {
+                let take = match op {
+                    opcodes::IF_EQZ => v == 0,
+                    opcodes::IF_NEZ => v != 0,
+                    opcodes::IF_LTZ => v < 0,
+                    opcodes::IF_GEZ => v >= 0,
+                    opcodes::IF_GTZ => v > 0,
+                    opcodes::IF_LEZ => v <= 0,
+                    _ => false,
+                };
+                if take {
                     let off = insn.b as i16 as i32;
                     self.stack[frame_idx].pc =
                         (pc_i32(self.stack[frame_idx].pc) + off) as usize;
@@ -249,43 +257,142 @@ impl Vm {
                 let _ = self.host.array_set(arr, idx, val);
                 self.stack[frame_idx].pc += insn.size;
             }
-            opcodes::ADD_INT | opcodes::SUB_INT | opcodes::MUL_INT => {
+            opcodes::ADD_INT
+            | opcodes::SUB_INT
+            | opcodes::MUL_INT
+            | opcodes::DIV_INT
+            | opcodes::REM_INT
+            | opcodes::AND_INT
+            | opcodes::OR_INT
+            | opcodes::XOR_INT
+            | opcodes::SHL_INT
+            | opcodes::SHR_INT
+            | opcodes::USHR_INT => {
                 let lhs = self.reg(frame_idx, insn.b)?.as_int();
                 let rhs = self.reg(frame_idx, insn.c)?.as_int();
-                let v = match op {
-                    opcodes::ADD_INT => lhs.wrapping_add(rhs),
-                    opcodes::SUB_INT => lhs.wrapping_sub(rhs),
-                    opcodes::MUL_INT => lhs.wrapping_mul(rhs),
-                    _ => 0,
-                };
+                let v = self.int_binop(op, lhs, rhs)?;
                 self.set_reg(frame_idx, insn.a, Value::Int(v))?;
                 self.stack[frame_idx].pc += insn.size;
             }
-            opcodes::ADD_INT_2ADDR | opcodes::SUB_INT_2ADDR | opcodes::MUL_INT_2ADDR => {
+            opcodes::ADD_INT_2ADDR
+            | opcodes::SUB_INT_2ADDR
+            | opcodes::MUL_INT_2ADDR
+            | opcodes::DIV_INT_2ADDR
+            | opcodes::REM_INT_2ADDR
+            | opcodes::AND_INT_2ADDR
+            | opcodes::OR_INT_2ADDR
+            | opcodes::XOR_INT_2ADDR
+            | opcodes::SHL_INT_2ADDR
+            | opcodes::SHR_INT_2ADDR
+            | opcodes::USHR_INT_2ADDR => {
                 let lhs = self.reg(frame_idx, insn.a)?.as_int();
                 let rhs = self.reg(frame_idx, insn.b)?.as_int();
-                let v = match op {
-                    opcodes::ADD_INT_2ADDR => lhs.wrapping_add(rhs),
-                    opcodes::SUB_INT_2ADDR => lhs.wrapping_sub(rhs),
-                    opcodes::MUL_INT_2ADDR => lhs.wrapping_mul(rhs),
-                    _ => 0,
-                };
+                let v = self.int_binop(op - 0x20, lhs, rhs)?;
                 self.set_reg(frame_idx, insn.a, Value::Int(v))?;
                 self.stack[frame_idx].pc += insn.size;
             }
-            opcodes::IGET_OBJECT | opcodes::IPUT_OBJECT => {
-                // Minimal: treat as no-op store/load Int(0) for fixture apps.
-                if op == opcodes::IGET_OBJECT {
-                    self.set_reg(frame_idx, insn.a, Value::Obj(0))?;
-                }
+            opcodes::NEG_INT | opcodes::NOT_INT | opcodes::INT_TO_BYTE | opcodes::INT_TO_CHAR
+            | opcodes::INT_TO_SHORT => {
+                let v = self.reg(frame_idx, insn.b)?.as_int();
+                let out = match op {
+                    opcodes::NEG_INT => v.wrapping_neg(),
+                    opcodes::NOT_INT => !v,
+                    opcodes::INT_TO_BYTE => v as i8 as i32,
+                    opcodes::INT_TO_CHAR => v as u16 as i32,
+                    opcodes::INT_TO_SHORT => v as i16 as i32,
+                    _ => v,
+                };
+                self.set_reg(frame_idx, insn.a, Value::Int(out))?;
                 self.stack[frame_idx].pc += insn.size;
             }
-            opcodes::SGET_OBJECT | opcodes::SPUT_OBJECT => {
-                if op == opcodes::SGET_OBJECT {
-                    // Provide a dummy PrintStream object for System.out
-                    let obj = self.host.alloc_instance("Ljava/io/PrintStream;".into());
-                    self.set_reg(frame_idx, insn.a, obj)?;
-                }
+            opcodes::ADD_INT_LIT16
+            | opcodes::RSUB_INT
+            | opcodes::MUL_INT_LIT16
+            | opcodes::DIV_INT_LIT16
+            | opcodes::REM_INT_LIT16
+            | opcodes::AND_INT_LIT16
+            | opcodes::OR_INT_LIT16
+            | opcodes::XOR_INT_LIT16 => {
+                // 22s: literal is the right operand, except rsub which swaps.
+                let src = self.reg(frame_idx, insn.b)?.as_int();
+                let lit = insn.c as i32;
+                let (op23, lhs, rhs) = if op == opcodes::RSUB_INT {
+                    (opcodes::SUB_INT, lit, src)
+                } else {
+                    (op - 0x40, src, lit)
+                };
+                let v = self.int_binop(op23, lhs, rhs)?;
+                self.set_reg(frame_idx, insn.a, Value::Int(v))?;
+                self.stack[frame_idx].pc += insn.size;
+            }
+            opcodes::ADD_INT_LIT8
+            | opcodes::RSUB_INT_LIT8
+            | opcodes::MUL_INT_LIT8
+            | opcodes::DIV_INT_LIT8
+            | opcodes::REM_INT_LIT8
+            | opcodes::AND_INT_LIT8
+            | opcodes::OR_INT_LIT8
+            | opcodes::XOR_INT_LIT8
+            | opcodes::SHL_INT_LIT8
+            | opcodes::SHR_INT_LIT8
+            | opcodes::USHR_INT_LIT8 => {
+                // 22b: literal is the right operand, except rsub which swaps.
+                let src = self.reg(frame_idx, insn.b)?.as_int();
+                let lit = insn.c as i32;
+                let (op23, lhs, rhs) = if op == opcodes::RSUB_INT_LIT8 {
+                    (opcodes::SUB_INT, lit, src)
+                } else {
+                    (op - 0x48, src, lit)
+                };
+                let v = self.int_binop(op23, lhs, rhs)?;
+                self.set_reg(frame_idx, insn.a, Value::Int(v))?;
+                self.stack[frame_idx].pc += insn.size;
+            }
+            opcodes::IGET
+            | opcodes::IGET_BOOLEAN
+            | opcodes::IGET_OBJECT
+            | opcodes::IGET_BYTE
+            | opcodes::IGET_CHAR
+            | opcodes::IGET_SHORT => {
+                let obj = self.reg(frame_idx, insn.b)?;
+                let v = self.host.get_field(obj, insn.c);
+                self.set_reg(frame_idx, insn.a, narrow_field_value(op, v))?;
+                self.stack[frame_idx].pc += insn.size;
+            }
+            opcodes::IPUT
+            | opcodes::IPUT_BOOLEAN
+            | opcodes::IPUT_OBJECT
+            | opcodes::IPUT_BYTE
+            | opcodes::IPUT_CHAR
+            | opcodes::IPUT_SHORT => {
+                let val = self.reg(frame_idx, insn.a)?;
+                let obj = self.reg(frame_idx, insn.b)?;
+                self.host.set_field(obj, insn.c, val);
+                self.stack[frame_idx].pc += insn.size;
+            }
+            opcodes::SGET
+            | opcodes::SGET_BOOLEAN
+            | opcodes::SGET_OBJECT
+            | opcodes::SGET_BYTE
+            | opcodes::SGET_CHAR
+            | opcodes::SGET_SHORT => {
+                let v = if op == opcodes::SGET_OBJECT && self.is_system_out(insn.b) {
+                    // System.out has no <clinit> here; hand out a PrintStream.
+                    self.host.alloc_instance("Ljava/io/PrintStream;".into())
+                } else {
+                    narrow_field_value(op, self.host.get_static(insn.b))
+                };
+                self.set_reg(frame_idx, insn.a, v)?;
+                self.stack[frame_idx].pc += insn.size;
+            }
+            opcodes::SPUT
+            | opcodes::SPUT_BOOLEAN
+            | opcodes::SPUT_OBJECT
+            | opcodes::SPUT_BYTE
+            | opcodes::SPUT_CHAR
+            | opcodes::SPUT_SHORT => {
+                let val = self.reg(frame_idx, insn.a)?;
+                self.host.set_static(insn.b, val);
                 self.stack[frame_idx].pc += insn.size;
             }
             opcodes::INVOKE_VIRTUAL
@@ -308,6 +415,56 @@ impl Vm {
             }
         }
         Ok(())
+    }
+
+    /// Integer binary operation shared by the 23x / 12x / 22s / 22b forms.
+    /// `op` is always the 23x opcode (0x90–0x9a). Division or remainder by
+    /// zero halts the VM, mirroring an uncaught ArithmeticException.
+    fn int_binop(&mut self, op: u8, lhs: i32, rhs: i32) -> Result<i32> {
+        let v = match op {
+            opcodes::ADD_INT => lhs.wrapping_add(rhs),
+            opcodes::SUB_INT => lhs.wrapping_sub(rhs),
+            opcodes::MUL_INT => lhs.wrapping_mul(rhs),
+            opcodes::DIV_INT => {
+                if rhs == 0 {
+                    return Err(self.arith_fault());
+                }
+                lhs.wrapping_div(rhs)
+            }
+            opcodes::REM_INT => {
+                if rhs == 0 {
+                    return Err(self.arith_fault());
+                }
+                lhs.wrapping_rem(rhs)
+            }
+            opcodes::AND_INT => lhs & rhs,
+            opcodes::OR_INT => lhs | rhs,
+            opcodes::XOR_INT => lhs ^ rhs,
+            // Dalvik masks shift distances to 5 bits.
+            opcodes::SHL_INT => lhs.wrapping_shl((rhs & 0x1f) as u32),
+            opcodes::SHR_INT => lhs.wrapping_shr((rhs & 0x1f) as u32),
+            opcodes::USHR_INT => ((lhs as u32).wrapping_shr((rhs & 0x1f) as u32)) as i32,
+            _ => 0,
+        };
+        Ok(v)
+    }
+
+    fn arith_fault(&mut self) -> AndroidError {
+        self.halted = true;
+        self.halt_reason = Some("ArithmeticException: / by zero".into());
+        AndroidError::Vm("ArithmeticException: / by zero".into())
+    }
+
+    /// True when field `idx` is `Ljava/lang/System;->out:Ljava/io/PrintStream;`.
+    fn is_system_out(&self, field_idx: u32) -> bool {
+        match self.dex.fields.get(field_idx as usize) {
+            Some(f) => {
+                f.class == "Ljava/lang/System;"
+                    && f.name == "out"
+                    && f.type_desc == "Ljava/io/PrintStream;"
+            }
+            None => false,
+        }
     }
 
     fn do_invoke(&mut self, frame_idx: usize, insn: &Insn) -> Result<()> {
@@ -369,6 +526,21 @@ fn pc_i32(pc: usize) -> i32 {
     pc as i32
 }
 
+/// Apply the load-time narrowing of the sub-int field opcodes: boolean
+/// reads mask to 0/1, byte/short sign-extend, char zero-extends. Object and
+/// plain int loads pass through unchanged.
+fn narrow_field_value(op: u8, v: Value) -> Value {
+    let n = v.as_int();
+    let out = match op {
+        opcodes::IGET_BOOLEAN | opcodes::SGET_BOOLEAN => n & 1,
+        opcodes::IGET_BYTE | opcodes::SGET_BYTE => n as i8 as i32,
+        opcodes::IGET_CHAR | opcodes::SGET_CHAR => n as u16 as i32,
+        opcodes::IGET_SHORT | opcodes::SGET_SHORT => n as i16 as i32,
+        _ => return v,
+    };
+    Value::Int(out)
+}
+
 fn collect_arg_regs(insn: &Insn) -> Vec<u32> {
     let n = insn.a as usize;
     let regs = [insn.c, insn.d, insn.e, insn.f, insn.g];
@@ -384,4 +556,86 @@ fn find_encoded(dex: &DexFile, method_idx: u32) -> Option<&EncodedMethod> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::android::dex::DexFile;
+
+    fn empty_vm() -> Vm {
+        Vm::new(DexFile {
+            data: Vec::new(),
+            strings: Vec::new(),
+            types: Vec::new(),
+            protos: Vec::new(),
+            fields: Vec::new(),
+            methods: Vec::new(),
+            classes: Vec::new(),
+        })
+    }
+
+    #[test]
+    fn binop_full_int_family() {
+        let mut vm = empty_vm();
+        assert_eq!(vm.int_binop(opcodes::DIV_INT, 100, 7).unwrap(), 14);
+        assert_eq!(vm.int_binop(opcodes::REM_INT, 100, 7).unwrap(), 2);
+        assert_eq!(vm.int_binop(opcodes::REM_INT, -100, 7).unwrap(), -2);
+        assert_eq!(vm.int_binop(opcodes::AND_INT, 0b1100, 0b1010).unwrap(), 0b1000);
+        assert_eq!(vm.int_binop(opcodes::OR_INT, 0b1100, 0b1010).unwrap(), 0b1110);
+        assert_eq!(vm.int_binop(opcodes::XOR_INT, 0b1100, 0b1010).unwrap(), 0b0110);
+        // JVM/Dalvik overflow edge: MIN / -1 wraps to MIN, MIN % -1 is 0.
+        assert_eq!(
+            vm.int_binop(opcodes::DIV_INT, i32::MIN, -1).unwrap(),
+            i32::MIN
+        );
+        assert_eq!(vm.int_binop(opcodes::REM_INT, i32::MIN, -1).unwrap(), 0);
+    }
+
+    #[test]
+    fn binop_shift_distance_is_masked() {
+        let mut vm = empty_vm();
+        assert_eq!(vm.int_binop(opcodes::SHL_INT, 1, 33).unwrap(), 2);
+        assert_eq!(vm.int_binop(opcodes::SHR_INT, -16, 2).unwrap(), -4);
+        assert_eq!(vm.int_binop(opcodes::USHR_INT, -16, 2).unwrap(), 0x3fff_fffc);
+    }
+
+    #[test]
+    fn binop_div_by_zero_halts_vm() {
+        let mut vm = empty_vm();
+        assert!(vm.int_binop(opcodes::DIV_INT, 1, 0).is_err());
+        assert!(vm.halted);
+        assert!(vm.halt_reason.as_deref().unwrap().contains("zero"));
+        let mut vm = empty_vm();
+        assert!(vm.int_binop(opcodes::REM_INT, 1, 0).is_err());
+        assert!(vm.halted);
+    }
+
+    #[test]
+    fn narrow_field_value_variants() {
+        assert_eq!(
+            narrow_field_value(opcodes::IGET_BYTE, Value::Int(0x1ff)),
+            Value::Int(-1)
+        );
+        assert_eq!(
+            narrow_field_value(opcodes::IGET_CHAR, Value::Int(0x1_ffff)),
+            Value::Int(0xffff)
+        );
+        assert_eq!(
+            narrow_field_value(opcodes::SGET_SHORT, Value::Int(0x8000)),
+            Value::Int(-32768)
+        );
+        assert_eq!(
+            narrow_field_value(opcodes::SGET_BOOLEAN, Value::Int(7)),
+            Value::Int(1)
+        );
+        assert_eq!(
+            narrow_field_value(opcodes::IGET, Value::Int(0x1ff)),
+            Value::Int(0x1ff)
+        );
+        assert_eq!(
+            narrow_field_value(opcodes::IGET_OBJECT, Value::Obj(3)),
+            Value::Obj(3)
+        );
+    }
 }

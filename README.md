@@ -12,6 +12,16 @@
 
 Browser-native ARM emulator in Rust/WebAssembly, with a **constrained APK/DEX HLE runner**. The long-term goal is richer Android support. Today you can run bare-metal ARM binaries, explore Linux boot plumbing, and run a small hello APK through Dalvik HLE (not full ART/AOSP).
 
+## This fork
+
+Fork of [nishal21/NekoDroid](https://github.com/nishal21/NekoDroid) (MIT),
+developed by shunichi19990314-oss to push browser-native APK execution
+further. **Milestone 1** completed the integer arithmetic family
+(div/rem/bitwise/shifts + all `lit8`/`lit16` forms) and made instance and
+static field access real instead of stubbed — see
+[MILESTONE.md](MILESTONE.md) for details and what's next. Live demo:
+<https://shunichi19990314-oss.github.io/NekoDroid/>
+
 ## What works today
 
 - ARMv7-era CPU core (ARM + Thumb), pipeline-accurate PC reads

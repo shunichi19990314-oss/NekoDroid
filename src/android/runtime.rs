@@ -154,6 +154,72 @@ mod tests {
     }
 
     #[test]
+    fn ops_dex_exercises_arith_and_fields() {
+        use crate::android::dex::DexFile;
+        use crate::android::fixture;
+        use crate::android::hle::Value;
+        use crate::android::interp::Vm;
+
+        let bytes = fixture::build_ops_dex().expect("ops dex");
+        let dex = DexFile::parse(&bytes).expect("parse");
+        assert_eq!(dex.fields.len(), 2, "counter + value field ids");
+        let mut vm = Vm::new(dex);
+        vm.call_method("Lcom/nekodroid/Ops;", "main", &[Value::Obj(0)])
+            .expect("call");
+        let _ = vm.run_batch(10_000).expect("run");
+        assert!(vm.halted, "halt reason: {:?}", vm.halt_reason);
+        assert_eq!(
+            vm.host.logs,
+            vec![
+                "164".to_string(),
+                "78".to_string(),
+                "15".to_string(),
+                "10".to_string()
+            ],
+            "lit-arith chain, field round-trips, and loop sum"
+        );
+    }
+
+    #[test]
+    fn dalvik_lit_and_field_decode() {
+        use crate::android::decode;
+        use crate::android::opcodes;
+
+        // add-int/lit8 v3, v3, #1
+        let insn = decode::decode(&[0x03d8, 0x0103], 0).unwrap();
+        assert_eq!(insn.op, opcodes::ADD_INT_LIT8);
+        assert_eq!((insn.a, insn.b, insn.c as i32), (3, 3, 1));
+        assert_eq!(insn.size, 2);
+
+        // mul-int/lit16 v6, v6, #-3
+        let insn = decode::decode(&[0x06d2, 6, 0xfffd], 0).unwrap();
+        assert_eq!(insn.op, opcodes::MUL_INT_LIT16);
+        assert_eq!((insn.a, insn.b, insn.c as i32), (6, 6, -3));
+        assert_eq!(insn.size, 3);
+
+        // iget v3, v1, field@9
+        let insn = decode::decode(&[0x1352, 9], 0).unwrap();
+        assert_eq!(insn.op, opcodes::IGET);
+        assert_eq!((insn.a, insn.b, insn.c), (3, 1, 9));
+
+        // sput-boolean v5, field@7
+        let insn = decode::decode(&[0x0568, 7], 0).unwrap();
+        assert_eq!(insn.op, opcodes::SPUT_BOOLEAN);
+        assert_eq!((insn.a, insn.b), (5, 7));
+
+        // goto/32 +0x20000
+        let insn = decode::decode(&[0x002a, 0x0000, 0x0002], 0).unwrap();
+        assert_eq!(insn.op, opcodes::GOTO_32);
+        assert_eq!(insn.b as i32, 0x20000);
+        assert_eq!(insn.size, 3);
+
+        // if-lez v2, +5
+        let insn = decode::decode(&[0x023d, 5], 0).unwrap();
+        assert_eq!(insn.op, opcodes::IF_LEZ);
+        assert_eq!((insn.a, insn.b as i32), (2, 5));
+    }
+
+    #[test]
     fn arith_dex_prints_five() {
         use crate::android::dex::DexFile;
         use crate::android::fixture;

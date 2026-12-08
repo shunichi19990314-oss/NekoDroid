@@ -152,6 +152,104 @@ pub fn build_arith_dex() -> Result<Vec<u8>> {
     Ok(b.finish())
 }
 
+/// Build a DEX exercising the milestone-1 opcode batch: int/lit arithmetic,
+/// real instance/static fields, and a counted loop. `main` prints, in order:
+/// `164` (lit8 add/div/shl chain), `78` (iput/iget round-trip + lit8),
+/// `15` (sput/sget round-trip + lit16 mul), `10` (loop sum 1..=4).
+pub fn build_ops_dex() -> Result<Vec<u8>> {
+    let mut b = DexBuilder::new();
+    let s_main = b.string("main");
+    let s_init = b.string("<init>");
+    let s_print_int = b.string("printInt");
+    let s_counter = b.string("counter");
+    let s_value = b.string("value");
+    let s_shorty_v = b.string("V");
+    let s_shorty_i = b.string("VI");
+    let s_shorty_va = b.string("V[L");
+
+    let t_ops = b.type_of("Lcom/nekodroid/Ops;");
+    let t_object = b.type_of("Ljava/lang/Object;");
+    let t_hle = b.type_of("Lnekodroid/Hle;");
+    let t_string_arr = b.type_of("[Ljava/lang/String;");
+    let t_void = b.type_of("V");
+    let t_int = b.type_of("I");
+
+    let p_void = b.proto(s_shorty_v, t_void, &[]);
+    let p_print_int = b.proto(s_shorty_i, t_void, &[t_int]);
+    let p_main = b.proto(s_shorty_va, t_void, &[t_string_arr]);
+
+    let f_counter = b.field(t_ops, t_int, s_counter);
+    let f_value = b.field(t_ops, t_int, s_value);
+
+    let m_print_int = b.method(t_hle, p_print_int, s_print_int);
+    let m_main = b.method(t_ops, p_main, s_main);
+    let m_init = b.method(t_ops, p_void, s_init);
+
+    let insns = vec![
+        0x0013, 100, // const/16 v0, #100
+        0x00d8, 0x1700, // add-int/lit8 v0, v0, #23   -> 123
+        0x00db, 0x0300, // div-int/lit8 v0, v0, #3    -> 41
+        0x00e0, 0x0200, // shl-int/lit8 v0, v0, #2    -> 164
+        0x1071, m_print_int as u16, 0x0000, // printInt(v0)
+        0x0122, t_ops as u16, // new-instance v1, Ops
+        0x1070, m_init as u16, 0x0001, // invoke-direct {v1}, <init>
+        0x0213, 77, // const/16 v2, #77
+        0x1259, f_value as u16, // iput v2, v1, value
+        0x1352, f_value as u16, // iget v3, v1, value
+        0x03d8, 0x0103, // add-int/lit8 v3, v3, #1    -> 78
+        0x1359, f_value as u16, // iput v3, v1, value
+        0x1452, f_value as u16, // iget v4, v1, value
+        0x1071, m_print_int as u16, 0x0004, // printInt(v4)
+        0x5512, // const/4 v5, #5
+        0x0567, f_counter as u16, // sput v5, counter
+        0x0660, f_counter as u16, // sget v6, counter
+        0x06d2, 6, 3, // mul-int/lit16 v6, v6, #3     -> 15
+        0x1071, m_print_int as u16, 0x0006, // printInt(v6)
+        0x0012, // const/4 v0, #0  (sum)
+        0x1112, // const/4 v1, #1  (i)
+        0x10b0, // loop: add-int/2addr v0, v1
+        0x01d8, 0x0101, // add-int/lit8 v1, v1, #1
+        0x5212, // const/4 v2, #5
+        0x2134, 0xfffc, // if-lt v1, v2, loop (-4)
+        0x1071, m_print_int as u16, 0x0000, // printInt(v0)
+        0x000e, // return-void
+    ];
+
+    let code_main = CodeBlob {
+        registers_size: 8,
+        ins_size: 1,
+        outs_size: 1,
+        insns,
+    };
+    let code_init = CodeBlob {
+        registers_size: 1,
+        ins_size: 1,
+        outs_size: 0,
+        insns: vec![0x000e],
+    };
+
+    b.add_class_with_fields(
+        t_ops,
+        t_object,
+        vec![
+            EncodedMeth {
+                method_idx: m_init,
+                access_flags: 0x10001,
+                code: Some(code_init),
+            },
+            EncodedMeth {
+                method_idx: m_main,
+                access_flags: 0x0009,
+                code: Some(code_main),
+            },
+        ],
+        vec![f_counter],
+        vec![f_value],
+    );
+
+    Ok(b.finish())
+}
+
 pub fn build_hello_apk() -> Result<Vec<u8>> {
     let dex = build_hello_dex()?;
     let mut cursor = std::io::Cursor::new(Vec::new());
@@ -194,7 +292,9 @@ struct DexBuilder {
     types: Vec<u32>, // string idx
     type_index: BTreeMap<String, u32>,
     protos: Vec<(u32, u32, Vec<u16>)>, // shorty, return, params type idxs
-    methods: Vec<(u16, u16, u32)>,     // class, proto, name
+    fields: Vec<(u16, u16, u32)>,      // class type idx, field type idx, name string idx
+    field_index: BTreeMap<(u32, u32, u32), u32>,
+    methods: Vec<(u16, u16, u32)>, // class, proto, name
     classes: Vec<ClassBuild>,
 }
 
@@ -202,6 +302,8 @@ struct ClassBuild {
     class_idx: u32,
     superclass_idx: u32,
     methods: Vec<EncodedMeth>,
+    static_fields: Vec<u32>,
+    instance_fields: Vec<u32>,
 }
 
 impl DexBuilder {
@@ -212,6 +314,8 @@ impl DexBuilder {
             types: Vec::new(),
             type_index: BTreeMap::new(),
             protos: Vec::new(),
+            fields: Vec::new(),
+            field_index: BTreeMap::new(),
             methods: Vec::new(),
             classes: Vec::new(),
         }
@@ -251,11 +355,35 @@ impl DexBuilder {
         i
     }
 
+    fn field(&mut self, class: u32, ty: u32, name: u32) -> u32 {
+        let key = (class, ty, name);
+        if let Some(&i) = self.field_index.get(&key) {
+            return i;
+        }
+        let i = self.fields.len() as u32;
+        self.fields.push((class as u16, ty as u16, name));
+        self.field_index.insert(key, i);
+        i
+    }
+
     fn add_class(&mut self, class_idx: u32, superclass_idx: u32, methods: Vec<EncodedMeth>) {
+        self.add_class_with_fields(class_idx, superclass_idx, methods, Vec::new(), Vec::new());
+    }
+
+    fn add_class_with_fields(
+        &mut self,
+        class_idx: u32,
+        superclass_idx: u32,
+        methods: Vec<EncodedMeth>,
+        static_fields: Vec<u32>,
+        instance_fields: Vec<u32>,
+    ) {
         self.classes.push(ClassBuild {
             class_idx,
             superclass_idx,
             methods,
+            static_fields,
+            instance_fields,
         });
     }
 
@@ -316,10 +444,11 @@ impl DexBuilder {
         for c in &self.classes {
             align4(&mut data_section);
             class_data_offs.push(data_section.len() as u32);
-            write_uleb128(&mut data_section, 0); // static fields
-            write_uleb128(&mut data_section, 0); // instance fields
+            write_uleb128(&mut data_section, c.static_fields.len() as u32);
+            write_uleb128(&mut data_section, c.instance_fields.len() as u32);
             write_uleb128(&mut data_section, c.methods.len() as u32);
             write_uleb128(&mut data_section, 0); // virtual
+            write_class_field_entries(&mut data_section, c);
             let mut last = 0u32;
             // sort by method_idx for diff encoding
             let mut methods = c.methods.clone();
@@ -345,7 +474,7 @@ impl DexBuilder {
         let string_ids_size = self.strings.len() as u32;
         let type_ids_size = self.types.len() as u32;
         let proto_ids_size = self.protos.len() as u32;
-        let field_ids_size = 0u32;
+        let field_ids_size = self.fields.len() as u32;
         let method_ids_size = self.methods.len() as u32;
         let class_defs_size = self.classes.len() as u32;
 
@@ -406,10 +535,11 @@ impl DexBuilder {
         for c in &self.classes {
             align4(&mut data_section);
             class_data_offs.push(data_off + data_section.len() as u32);
-            write_uleb128(&mut data_section, 0);
-            write_uleb128(&mut data_section, 0);
+            write_uleb128(&mut data_section, c.static_fields.len() as u32);
+            write_uleb128(&mut data_section, c.instance_fields.len() as u32);
             write_uleb128(&mut data_section, c.methods.len() as u32);
             write_uleb128(&mut data_section, 0);
+            write_class_field_entries(&mut data_section, c);
             let mut methods = c.methods.clone();
             methods.sort_by_key(|m| m.method_idx);
             let mut last = 0u32;
@@ -462,6 +592,12 @@ impl DexBuilder {
             write_u32(&mut out, base + 4, *ret);
             write_u32(&mut out, base + 8, proto_param_offs[i]);
         }
+        for (i, (class, ty, name)) in self.fields.iter().enumerate() {
+            let base = field_ids_off as usize + i * 8;
+            out[base..base + 2].copy_from_slice(&class.to_le_bytes());
+            out[base + 2..base + 4].copy_from_slice(&ty.to_le_bytes());
+            write_u32(&mut out, base + 4, *name);
+        }
         for (i, (class, proto, name)) in self.methods.iter().enumerate() {
             let base = method_ids_off as usize + i * 8;
             out[base..base + 2].copy_from_slice(&class.to_le_bytes());
@@ -487,6 +623,23 @@ impl DexBuilder {
         write_u32(&mut out, 8, checksum);
 
         out
+    }
+}
+
+/// Encode the field entries of a class_data item (the four size counts are
+/// written by the caller first, per the DEX layout): static entries, then
+/// instance entries, each as (field_idx_diff, access_flags) pairs sorted by
+/// field idx.
+fn write_class_field_entries(data: &mut Vec<u8>, c: &ClassBuild) {
+    for (idxs, access) in [(&c.static_fields, 0x9u32), (&c.instance_fields, 0x1u32)] {
+        let mut sorted = idxs.clone();
+        sorted.sort_unstable();
+        let mut last = 0u32;
+        for f in sorted {
+            write_uleb128(data, f - last);
+            last = f;
+            write_uleb128(data, access);
+        }
     }
 }
 
