@@ -23,3 +23,19 @@ Added in milestone 14:
   `cmp-long` and a `const-wide/high16`. Sources and build script:
   `examples/real-binop/`. Rebuild with
   `examples/real-binop/build.sh`; do not hand-edit.
+
+Added in milestone 15:
+
+- `editor.apk` — a **third-party** real-world APK, the first one
+  not built for this project: **Editor 1.98** (versionCode 198) by
+  Bill Farmer, package `org.billthefarmer.editor`, **GPL-3.0**
+  (redistribution of the binary is permitted under the GPL, which
+  is why it may live here as a fixture). Source:
+  https://github.com/billthefarmer/editor — downloaded from
+  https://f-droid.org/repo/org.billthefarmer.editor_198.apk
+  (269,122 bytes; single `classes.dex`, no native libraries, no
+  Kotlin, no Play Services). Used by
+  `thirdparty_editor_apk_launches_and_counts_words` in
+  `src/android/runtime.rs`: `onCreate` completes, the blank editor
+  screen renders, and typing drives the app's own TextWatcher →
+  `java.util.regex` word count into its ActionBar custom view.

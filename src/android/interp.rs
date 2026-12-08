@@ -172,6 +172,17 @@ impl Vm {
                         break;
                     }
                 }
+                // Milestone 15 (found launching a third-party APK): a
+                // <clinit> that runs to completion on an otherwise
+                // empty stack leaves `halted` set by pop_frame's
+                // empty-stack stop, with no halt reason. That benign
+                // stop is not a failure — clear it, or callers that
+                // check `halted` after initialization (the activity
+                // launcher, the superclass chain above) would abandon
+                // the launch / skip the subclass initializer.
+                if self.halt_reason.is_none() && self.stack.len() == depth {
+                    self.halted = false;
+                }
             }
         }
         self.initializing.remove(class);
@@ -1073,7 +1084,16 @@ impl Vm {
                 if is_null(obj) {
                     return Err(npe_throw("field read on a null reference"));
                 }
-                let v = self.host.get_field(obj, insn.c);
+                // Framework value objects (Configuration, milestone
+                // 15) carry host-defined field values; the field
+                // index resolves through this DEX's field table.
+                let v = match self.dex.fields.get(insn.c as usize) {
+                    Some(fid) => self
+                        .host
+                        .framework_field_value(obj, &fid.class, &fid.name)
+                        .unwrap_or_else(|| self.host.get_field(obj, insn.c)),
+                    None => self.host.get_field(obj, insn.c),
+                };
                 self.set_reg(frame_idx, insn.a, narrow_field_value(op, v))?;
                 self.stack[frame_idx].pc += insn.size;
             }
@@ -3266,6 +3286,16 @@ fn builtin_parent(class: &str) -> Option<&'static str> {
         "Ljava/util/AbstractList;" => "Ljava/util/AbstractCollection;",
         "Ljava/util/AbstractSet;" => "Ljava/util/AbstractCollection;",
         "Ljava/util/ArrayList;" => "Ljava/util/AbstractList;",
+        "Ljava/util/Arrays$ArrayList;" => "Ljava/util/AbstractList;",
+        "Ljava/util/concurrent/ThreadPoolExecutor;" => {
+            "Ljava/util/concurrent/AbstractExecutorService;"
+        }
+        "Ljava/util/concurrent/AbstractExecutorService;" => "Ljava/lang/Object;",
+        "Ljava/util/concurrent/FutureTask;" => "Ljava/lang/Object;",
+        "Landroid/app/ActionBar;" => "Ljava/lang/Object;",
+        "Landroid/text/SpannableStringBuilder;" => "Ljava/lang/Object;",
+        "Ljava/util/regex/Pattern;" => "Ljava/lang/Object;",
+        "Ljava/util/regex/Matcher;" => "Ljava/lang/Object;",
         "Ljava/util/HashSet;" => "Ljava/util/AbstractSet;",
         "Ljava/util/AbstractMap;" => "Ljava/lang/Object;",
         "Ljava/util/HashMap;" => "Ljava/util/AbstractMap;",
@@ -3339,6 +3369,29 @@ fn builtin_interfaces(class: &str) -> &'static [&'static str] {
             "Ljava/lang/Cloneable;",
             "Ljava/io/Serializable;",
         ],
+        "Ljava/util/Arrays$ArrayList;" => &[
+            "Ljava/util/List;",
+            "Ljava/util/RandomAccess;",
+            "Ljava/io/Serializable;",
+        ],
+        "Ljava/util/concurrent/ThreadPoolExecutor;" => {
+            &["Ljava/util/concurrent/ExecutorService;"]
+        }
+        "Ljava/util/concurrent/ExecutorService;" => {
+            &["Ljava/util/concurrent/Executor;"]
+        }
+        "Ljava/util/concurrent/FutureTask;" => {
+            &["Ljava/util/concurrent/RunnableFuture;"]
+        }
+        "Ljava/util/concurrent/RunnableFuture;" => &[
+            "Ljava/util/concurrent/Future;",
+            "Ljava/lang/Runnable;",
+        ],
+        "Landroid/text/SpannableStringBuilder;" => &[
+            "Landroid/text/Editable;",
+            "Ljava/lang/CharSequence;",
+        ],
+        "Landroid/text/Editable;" => &["Ljava/lang/CharSequence;"],
         "Ljava/util/HashMap;" => &[
             "Ljava/util/Map;",
             "Ljava/lang/Cloneable;",

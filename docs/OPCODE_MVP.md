@@ -643,3 +643,67 @@ Unimplemented opcodes log op+pc and halt the VM cleanly.
   `decrementExact` — raising catchable `ArithmeticException` on
   overflow). Still stubbed in `Math`: `ulp`, `nextUp`/
   `nextDown`/`nextAfter`, `getExponent`, `scalb`, `IEEEremainder`.
+
+## Milestone 15 — first third-party APK (Editor from F-Droid), java.util.regex
+
+No opcode changes this milestone; the work is the generic HLE
+surface a real-world app touches before its first frame, plus a
+real regex engine. Proof: `testdata/editor.apk` — **Editor
+1.98** by Bill Farmer (`org.billthefarmer.editor`, GPL-3.0,
+269,122 bytes, single dex, no `.so`, no Kotlin, no Play
+Services), committed under its GPL redistribution terms. The
+test `thirdparty_editor_apk_launches_and_counts_words` asserts:
+package/launcher resolve, `onCreate` returns normally, the
+blank-editor first screen (ScrollView → EditText) renders, and
+typing `hello world from nekodroid` drives the app's own
+TextWatcher → regex word count so its ActionBar custom view
+reads `4\n26` (4 words, 26 chars).
+
+- [x] **Launch-path fixes**: a `<clinit>` completing on an empty
+  stack no longer leaves the VM `halted` into `enter_activity`
+  (and a superclass `<clinit>` no longer suppresses a subclass
+  one); the launcher activity receives a synthesized system
+  launch `Intent` (component + `MAIN`), so `getIntent()` is
+  never null; `Intent` data/type state and a minimal
+  `android.net.Uri` (parse/toString/scheme/host/path/
+  lastPathSegment).
+- [x] **Resources/preferences/configuration**: `Resources.
+  getStringArray`/`getTextArray` through the arsc table;
+  `java.util.Arrays.asList` as a live array-backed list
+  (structural mutators throw `UnsupportedOperationException`);
+  `PreferenceManager.getDefaultSharedPreferences` (the
+  `<package>_preferences` store) and `getStringSet`/`putStringSet`;
+  a shared `Resources.getConfiguration()` object with field
+  reads (uiMode, orientation, densityDpi, dp sizes, fontScale)
+  resolved by an interpreter IGET hook.
+- [x] **ActionBar + concurrency + view plumbing**: a real
+  `android.app.ActionBar` (title/subtitle, display flags,
+  `setCustomView(int)` inflating the layout for real);
+  `java.util.concurrent` executors queueing submitted runnables
+  on the host queue the runtime drains between entry points,
+  with `Future` semantics; `View.getViewTreeObserver()` as a
+  no-op-listener handle; `View.post`/`postDelayed`/
+  `removeCallbacks` on the same queue; `TextView.length()`.
+- [x] **TextWatcher delivery**: `EditText.getText()` returns a
+  live `Editable` handle on the view; `set_view_text` (the one
+  text-mutation choke point) queues a change only when the text
+  actually changed, and the runtime delivers
+  `beforeTextChanged`/`onTextChanged`/`afterTextChanged` in
+  Android order with whole-text-replacement arguments.
+- [x] **`java.util.regex` engine** (`src/android/regex.rs`):
+  backtracking matcher over UTF-16 units (Java indices);
+  classes, `\d\s\w` kinds and negations, `\b`/`\B`, anchors
+  (`\A \z \Z`, MULTILINE `^`/`$`), `\Q…\E`, hex/unicode/octal
+  escapes, greedy/lazy quantifiers incl. `{n,m}` (possessive
+  treated as greedy), groups, alternation, backreferences,
+  inline + scoped flags. `Pattern.compile` never fails —
+  out-of-subset constructs (lookahead/behind, `\p{…}`, named
+  groups, `&&`, astral literals) compile to never-matching and
+  log. Full `Pattern`/`Matcher` HLE incl. `split` with JDK
+  limit semantics and `replaceAll`/`replaceFirst` with `$n`
+  expansion; `String.matches`/`replaceAll`/`replaceFirst`
+  routed through the engine (lite fallback for out-of-subset
+  patterns). 7 engine unit tests.
+- [ ] **Not yet**: menus (`onCreateOptionsMenu` undriven),
+  implicit intents / SAF, SQLite, canvas/WebView, Kotlin
+  stdlib — the ranked third-party blockers in MILESTONE.md.

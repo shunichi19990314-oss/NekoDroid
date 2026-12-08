@@ -9,6 +9,7 @@ pub mod fixture;
 pub mod hle;
 pub mod interp;
 pub mod opcodes;
+pub mod regex;
 pub mod res;
 pub mod runtime;
 

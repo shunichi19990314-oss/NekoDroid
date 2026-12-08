@@ -1177,3 +1177,186 @@ insert throw), and the Math additions. Tests: 239 → 244.
   intents, launch modes, remaining lifecycle callbacks,
   disk-persisted SharedPreferences, layout geometry —
   unchanged from before.
+
+## Milestone 15 — first third-party APK: Editor (F-Droid) launches, renders, counts words
+
+Milestones 1–14 ran nine APKs built with the real toolchain but
+written *for* this runtime. This milestone points the runner at
+an app nobody wrote for it: a real-world F-Droid application,
+chosen cold against fixed criteria and fixed only with generic
+improvements.
+
+### Target selection (verified from the artifact, not the listing)
+
+**Editor 1.98** (versionCode 198) by Bill Farmer —
+`org.billthefarmer.editor`, 269,122 bytes, downloaded from
+`https://f-droid.org/repo/org.billthefarmer.editor_198.apk`.
+Verified against the criteria from the APK itself: GPL-3.0
+(license checked in the source repo — redistribution permitted,
+so the binary is committed to `testdata/` with attribution in
+`testdata/README.md`), a single `classes.dex` (272,892 bytes,
+~208 classes), **zero** `.so` files, **zero** `Lkotlin/`
+references in the dex, no Play Services / Firebase strings, one
+launcher activity (`org.billthefarmer.editor.Editor`),
+targetSdk 35.
+
+Backup pick, verified against the same criteria but not
+attempted: `org.billthefarmer.diary` 1.105 (238,619 bytes, also
+GPL, also by Bill Farmer). Apps with native libraries, Kotlin
+stdlib, or Play Services were excluded by the criteria up
+front — the known example is whoo (`app.whoo`), which needs
+both native code and Play Services and is out of reach for this
+architecture regardless of effort here.
+
+### Attempt log — every halt was generic
+
+The probe harness lives on as `tests/thirdparty_probe.rs`
+(`THIRDPARTY_APK=<path>` runs any APK through it). Editor's
+`onCreate` produced eight successive halts; each fix is a
+general capability, none is Editor-specific:
+
+1. **Launch silently did nothing.** A `<clinit>` that completes
+   on an empty VM stack leaves `halted=true` (benign, no reason)
+   via `pop_frame`, so `enter_activity` abandoned the launch —
+   and a subclass `<clinit>` could be skipped when its
+   superclass had one. `ensure_initialized` now clears `halted`
+   when there is no halt reason and the stack is back at the
+   entry depth.
+2. **NPE in `List.indexOf`** — `Resources.getStringArray(int)`
+   was unimplemented and `java.util.Arrays.asList` missing.
+   Both are real now: string arrays resolve through the arsc
+   table, and `Arrays$ArrayList` is a live array-backed list
+   (write-through `get`/`set`, `UnsupportedOperationException`
+   on structural mutation, exactly like the JDK).
+3. **NPE in `SharedPreferences.getBoolean`** —
+   `PreferenceManager.getDefaultSharedPreferences(Context)`
+   implemented (the `<package>_preferences` store, on the
+   existing prefs machinery), plus `getStringSet`/`putStringSet`.
+4. **Field read on null** — `Resources.getConfiguration()`
+   returned null and the app read `Configuration.uiMode`. A
+   shared Configuration object now exists, with honest field
+   values (portrait, 360×640dp, densityDpi 320, fontScale 1.0,
+   …) resolved by an IGET hook in the interpreter.
+5. **NPE in `ActionBar.setSubtitle`** — a real `ActionBar`
+   object: title/subtitle state, display-flag setters, and
+   `setCustomView(int)` genuinely inflating the layout resource
+   so the app can read its own custom view back. Same batch:
+   `java.util.concurrent` executors — submitted runnables queue
+   on the host and the runtime drains them between entry points
+   (the single-threaded HLE's honest slice of a worker thread),
+   with `Future` get/isDone/cancel semantics.
+6. **NPE in `ViewTreeObserver.addOnGlobalLayoutListener`** —
+   `View.getViewTreeObserver()` returns a real handle whose
+   listener methods are no-ops (there is no layout pass to fire
+   them) and whose `isAlive` is true.
+7. **NPE in `Intent.getData`** — `getIntent()` was null for the
+   launcher activity. `enter_activity` now synthesizes the
+   system launch intent (component = the activity, action
+   `MAIN`), `Intent` gained real `data`/`type` state, and a
+   minimal `android.net.Uri` (parse/toString/scheme/host/path/
+   lastPathSegment) exists.
+
+   **With that, `onCreate` completes cleanly (halt reason
+   `None`).** Editor's first screen is a genuinely blank editor
+   — ScrollView → View → EditText (resource name `text`), empty
+   text — so the runner renders exactly what the app shows.
+
+8. **Interaction halt: NPE on `Pattern.matcher`** — typing into
+   the EditText fires the app's `TextWatcher` chain (itself new
+   this milestone: watchers are delivered `beforeTextChanged`/
+   `onTextChanged`/`afterTextChanged` in Android order, with
+   the live `Editable` an EditText's `getText()` now returns,
+   plus `View.post`/`postDelayed` on the runnable queue). The
+   watcher's word counter reads the static field
+   `Editor.WORD_PATTERN` — null, because `Pattern.compile` was
+   a stub. Every static `Pattern` in the app (word count,
+   search, the whole syntax-highlight set) was null for the
+   same reason.
+
+### java.util.regex — a real engine
+
+`src/android/regex.rs` (~1,000 lines with tests): a backtracking
+engine over UTF-16 code units, so `Matcher.start()`/`end()`
+return Java indices. Grammar: literals, `.`, character classes
+(ranges, negation, embedded `\d\s\w`), the negated kinds,
+`\b`/`\B`, `\A`/`\z`/`\Z`, `^`/`$` (MULTILINE-aware),
+`\Q…\E`, hex/unicode/octal escapes, greedy and lazy
+quantifiers (`*`, `+`, `?`, `{n}`, `{n,}`, `{n,m}`; possessive
+parsed, treated as greedy), capturing groups, `(?:…)`,
+alternation, backreferences `\1`–`\9`, and inline flags
+`(?i)(?s)(?m)(?x)(?u)` including scoped `(?flags:…)`.
+`Pattern.compile` **never fails**: a construct outside the
+subset (lookahead/lookbehind, `\p{…}`, named/atomic groups,
+`&&` class intersection, astral literals) compiles to a
+never-matching pattern and logs a line, so a highlighter
+pattern degrades silently instead of breaking a `<clinit>`.
+HLE surface: `Pattern.compile`/`matcher`/`matches`/`split`
+(JDK limit semantics, ported faithfully)/`pattern`/`flags`/
+`quote`, the `Matcher` state machine (`find` with Java's
+empty-match advance, `matches`, `lookingAt`, `start`/`end`/
+`group` with real `IllegalStateException`/
+`IndexOutOfBoundsException`, `groupCount`, `reset`,
+`replaceAll`/`replaceFirst` with `$n` expansion), and
+`String.matches`/`replaceAll`/`replaceFirst` routed through
+the engine (falling back to the milestone-11 lite replacer for
+out-of-subset patterns). Also fixed on the way: `TextView.
+length()` (UTF-16 length of the current text).
+
+### Result
+
+`thirdparty_editor_apk_launches_and_counts_words`
+(`src/android/runtime.rs`) asserts the whole arc: package and
+launcher resolve; `onCreate` returns normally; the content tree
+holds the editor EditText; typing `hello world from nekodroid`
+runs the app's own watcher chain to completion and the
+ActionBar's custom view — a TextView the app inflated and
+updates with `String.format(Locale, "%d\n%d", words, length)` —
+reads **`4\n26`**: 4 words by the app's own `\w+` pattern, 26
+characters by its own `length()` call. Tests: 244 → 252 (7
+regex-engine unit tests + the Editor test).
+
+### Honest status — what of Editor still does not run
+
+- **Menus.** `onCreateOptionsMenu` is not driven by the
+  runner, so Editor's menu actions (open/save/find/settings)
+  are unreachable; the first screen and typing are the
+  exercised surface.
+- **File open/save.** Editor's file flows go through implicit
+  intents / the Storage Access Framework — implicit intents
+  remain unsupported (milestone-9 boundary, unchanged).
+- **Syntax highlighting** runs the same watcher path with much
+  larger patterns (alternation, backreferences, lazy
+  quantifiers, `(?s)`); they compile, and any pattern outside
+  the engine subset degrades to never-matching rather than
+  failing — highlighting fidelity is not asserted by the test.
+- Rendering remains the text view-tree: no layout geometry, no
+  scrolling, no canvas.
+
+### Ranked remaining blockers for third-party apps generally
+
+1. **Kotlin stdlib** — most modern F-Droid apps are Kotlin;
+   `kotlin.*` runtime classes (collections, coroutines) are
+   absent. The single biggest gate.
+2. **Native `.so` libraries** — excluded by architecture (no
+   JNI); a large share of real apps ship at least one.
+3. **Menus + the options-menu lifecycle**, then the wider
+   lifecycle (`onResume`/`onPause` are still not driven as
+   Android drives them).
+4. **Implicit intents / Storage Access Framework** — file
+   pickers and share flows.
+5. **SQLite / Room** — no database engine slice yet.
+6. **Canvas/custom-view drawing and WebView** — whole
+   subsystems, deliberately untouched.
+7. `getSystemService` breadth, disk-persisted
+   SharedPreferences, layout geometry — unchanged from the
+   milestone-14 list.
+
+### Next (milestone 16 candidates)
+
+- Drive `onCreateOptionsMenu` + menu-item click delivery, and
+  re-run Editor against it (its find/replace UI lives there).
+- A second third-party app of a different shape (the verified
+  backup, Diary, is the natural candidate) to find the next
+  generic wall.
+- `java.util.TreeSet`; `MethodHandles.Lookup` — unchanged from
+  before.

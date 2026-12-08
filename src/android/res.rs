@@ -45,6 +45,13 @@ impl Resources {
         self.table.string(id)
     }
 
+    /// The entries of a `<string-array>` resource (fork milestone
+    /// 15): what `Resources.getStringArray(int)` returns. Empty when
+    /// the ID is not a string-array entry.
+    pub fn string_array(&self, id: u32) -> Vec<String> {
+        self.table.string_array(id)
+    }
+
     /// (type name, entry name) of a resource ID, e.g.
     /// `("layout", "main")` — what `R.layout.main` refers to.
     pub fn name_of(&self, id: u32) -> Option<(&str, &str)> {

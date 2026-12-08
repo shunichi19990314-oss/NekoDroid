@@ -93,6 +93,7 @@ impl AppRuntime {
         // run_batch, which drains again — this call covers the
         // launch_activity path, whose onCreate already ran.
         self.drain_navigation();
+        self.drain_deferred();
         self.refresh();
         Ok(())
     }
@@ -141,6 +142,17 @@ impl AppRuntime {
         if self.vm.halted {
             return Ok(());
         }
+        // The launcher activity is started by the system with a
+        // real (MAIN) intent, never a null one — apps call
+        // `getIntent().getData()` unguarded in onCreate (milestone
+        // 15, found with a third-party APK).
+        let intent = match intent {
+            Some(i) => Some(i),
+            None => Some(self.vm.host.alloc_intent(
+                Some(class.to_string()),
+                Some("android.intent.action.MAIN".to_string()),
+            )),
+        };
         let this = self.vm.host.alloc_instance(class.to_string());
         self.vm.host.push_activity(this, intent, request_code, caller);
         // Real Android instantiates an Activity by running its
@@ -896,8 +908,131 @@ impl AppRuntime {
         // activity's onCreate runs as part of the drain, not counted
         // in `ran`.
         self.drain_navigation();
+        self.drain_deferred();
         self.refresh();
         Ok(ran)
+    }
+
+    /// Drain the deferred-work queues until both are empty (fork
+    /// milestone 15): executor/posted runnables and TextWatcher
+    /// notifications feed each other (a watcher posts a runnable;
+    /// a runnable sets text), so they drain in alternation, bounded
+    /// like the individual drains.
+    fn drain_deferred(&mut self) {
+        for _ in 0..32 {
+            if self.vm.halt_reason.is_some() {
+                return;
+            }
+            if self.vm.host.pending_runnables.is_empty()
+                && self.vm.host.pending_text_changes.is_empty()
+            {
+                return;
+            }
+            self.drain_runnables();
+            self.drain_text_changes();
+            self.drain_navigation();
+        }
+    }
+
+    /// Deliver queued `TextWatcher` callbacks (fork milestone 15):
+    /// for each change, every registered watcher gets
+    /// `beforeTextChanged(old, 0, oldLen, newLen)`,
+    /// `onTextChanged(new, 0, oldLen, newLen)` and
+    /// `afterTextChanged(editable)` — the Android order and
+    /// arguments for a whole-text replacement (what `setText` is).
+    /// A callback the watcher's class does not override is skipped
+    /// (`call_if_overridden`): the `TextWatcher` defaults are
+    /// no-ops. A faulting callback stops the drain.
+    fn drain_text_changes(&mut self) {
+        for _ in 0..64 {
+            if self.vm.halt_reason.is_some() {
+                return;
+            }
+            let Some(change) = self.vm.host.pending_text_changes.first().cloned()
+            else {
+                return;
+            };
+            self.vm.host.pending_text_changes.remove(0);
+            let old_len = change.old_text.encode_utf16().count() as i32;
+            let new_len = change.new_text.encode_utf16().count() as i32;
+            let old_seq = self.vm.host.alloc_string(change.old_text.clone());
+            let new_seq = self.vm.host.alloc_string(change.new_text.clone());
+            let editable = self.vm.host.editable_for(change.view);
+            for watcher in &change.watchers {
+                let w = *watcher;
+                self.vm.halted = false;
+                if self.vm.call_if_overridden(
+                    w,
+                    "beforeTextChanged",
+                    &["Ljava/lang/CharSequence;", "I", "I", "I"],
+                    "V",
+                    &[w, old_seq, Value::Int(0), Value::Int(old_len), Value::Int(new_len)],
+                ) {
+                    let _ = self.vm.run_batch(100_000);
+                }
+                if self.vm.halt_reason.is_some() {
+                    return;
+                }
+                self.vm.halted = false;
+                if self.vm.call_if_overridden(
+                    w,
+                    "onTextChanged",
+                    &["Ljava/lang/CharSequence;", "I", "I", "I"],
+                    "V",
+                    &[w, new_seq, Value::Int(0), Value::Int(old_len), Value::Int(new_len)],
+                ) {
+                    let _ = self.vm.run_batch(100_000);
+                }
+                if self.vm.halt_reason.is_some() {
+                    return;
+                }
+                self.vm.halted = false;
+                if self.vm.call_if_overridden(
+                    w,
+                    "afterTextChanged",
+                    &["Landroid/text/Editable;"],
+                    "V",
+                    &[w, editable],
+                ) {
+                    let _ = self.vm.run_batch(100_000);
+                }
+                if self.vm.halt_reason.is_some() {
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Run the runnables HLE executors queued during the last batch
+    /// (fork milestone 15). There is no worker thread in the HLE, so
+    /// queued work runs here, between host entry points — the same
+    /// drain pattern as navigation. Each task's `run()` (or a
+    /// Callable's `call()`) is dispatched on its own object; a task
+    /// that faults stops the drain, like an uncaught exception on a
+    /// real worker thread stops that task. The loop is bounded so a
+    /// self-requeuing task cannot hang the host.
+    fn drain_runnables(&mut self) {
+        for _ in 0..64 {
+            if self.vm.halt_reason.is_some() {
+                return;
+            }
+            let Some(task) = self.vm.host.pending_runnables.first().copied() else {
+                return;
+            };
+            self.vm.host.pending_runnables.remove(0);
+            self.vm.halted = false;
+            let dispatched = self
+                .vm
+                .call_object_method(task, "run", &[], "V", &[task])
+                .or_else(|_| {
+                    self.vm
+                        .call_object_method(task, "call", &[], "Ljava/lang/Object;", &[task])
+                });
+            if dispatched.is_ok() {
+                let _ = self.vm.run_batch(100_000);
+            }
+            self.drain_navigation();
+        }
     }
 
     pub fn logs_text(&self) -> String {
@@ -2254,6 +2389,91 @@ mod tests {
                  f=3.75/3.375 d=3.75/3.375 cmp=1"
             ),
             "logs were: {}",
+            rt.logs_text()
+        );
+    }
+
+    #[test]
+    fn thirdparty_editor_apk_launches_and_counts_words() {
+        // Milestone 15: the first THIRD-PARTY real-world APK —
+        // Editor 1.98 by Bill Farmer (org.billthefarmer.editor,
+        // GPL-3.0, 269,122 bytes, single classes.dex, no native
+        // libraries, no Kotlin, no Play Services), downloaded from
+        // F-Droid (https://f-droid.org/repo/org.billthefarmer.editor_198.apk)
+        // and committed to testdata under its GPL redistribution
+        // terms (see testdata/README.md). It is not a fixture built
+        // for this runtime: its onCreate walks SharedPreferences,
+        // the default SharedPreferences store, the Configuration,
+        // a real ActionBar with an inflated custom view, an
+        // executor, a ViewTreeObserver and the launch Intent before
+        // it ever sets a content view — each of those was a halt
+        // the milestone fixed generically (see MILESTONE.md).
+        let bytes = std::fs::read("testdata/editor.apk")
+            .expect("testdata/editor.apk (Editor 1.98 from F-Droid, GPL-3.0)");
+        let mut rt = AppRuntime::load(&bytes).expect("load editor apk");
+        assert_eq!(rt.apk.package_name, "org.billthefarmer.editor");
+        assert_eq!(
+            rt.apk.launcher_activity.as_deref(),
+            Some("Lorg/billthefarmer/editor/Editor;")
+        );
+
+        rt.launch().expect("launch");
+        let _ = rt.run_batch(100_000).expect("run");
+        assert!(rt.vm.halted, "halt reason: {:?}", rt.vm.halt_reason);
+        assert_eq!(
+            rt.vm.halt_reason, None,
+            "Editor.onCreate returns normally; logs: {}",
+            rt.logs_text()
+        );
+
+        // The first screen is a genuinely blank editor: a
+        // ScrollView wrapping an empty EditText (resource name
+        // "text"). There is no text to render until the user types
+        // — content_view_text is None because every line is empty.
+        let edit_id = rt
+            .apk
+            .resources
+            .as_ref()
+            .and_then(|res| res.id_of("id", "text"))
+            .map(|id| id as i32)
+            .expect("the editor EditText id resolves from resources");
+        assert_eq!(rt.vm.host.content_view_text(), None);
+
+        // Interaction: typing into the EditText fires the app's
+        // TextWatcher chain, whose afterTextChanged counts words
+        // with the static java.util.regex.Pattern the class
+        // initializer compiled ("\w+") and formats
+        // "%d\n%d" (word count, EditText.length()) with
+        // String.format(Locale, …) into the ActionBar's custom
+        // view. 4 words, 26 characters.
+        assert!(rt.set_view_text(edit_id, "hello world from nekodroid"));
+        let _ = rt.run_batch(100_000).expect("run after typing");
+        assert_eq!(
+            rt.vm.halt_reason, None,
+            "text watcher chain returns normally; logs: {}",
+            rt.logs_text()
+        );
+        assert_eq!(
+            rt.vm.host.content_view_text().as_deref(),
+            Some("hello world from nekodroid")
+        );
+        use crate::android::hle::HleObject;
+        let custom_text = rt.vm.host.action_bars.values().find_map(|bar| {
+            let slot = match bar {
+                Value::Obj(i) => (*i - 1) as usize,
+                _ => return None,
+            };
+            match &rt.vm.host.objects[slot] {
+                HleObject::ActionBar { custom_view, .. } => {
+                    custom_view.and_then(|cv| rt.vm.host.view_text(cv))
+                }
+                _ => None,
+            }
+        });
+        assert_eq!(
+            custom_text.as_deref(),
+            Some("4\n26"),
+            "ActionBar word-count view; logs: {}",
             rt.logs_text()
         );
     }

@@ -30,6 +30,41 @@ pub struct HleHost {
     /// `AppRuntime::load`; backs `Context.getPackageName()` and
     /// `ComponentName` construction. Empty for dex-only fixtures.
     pub package_name: String,
+    /// Per-activity `android.app.ActionBar` objects (fork milestone
+    /// 15), keyed by the activity object's handle: `getActionBar()`
+    /// returns the same bar for the same activity, as the framework
+    /// does.
+    pub action_bars: std::collections::HashMap<u32, Value>,
+    /// Runnables handed to an HLE executor (fork milestone 15). HLE
+    /// methods cannot run DEX code, so `execute`/`submit` queue here
+    /// and the runtime drains the queue between host entry points
+    /// (`AppRuntime::drain_runnables`) — the same pattern as
+    /// `pending_start` navigation.
+    pub pending_runnables: Vec<Value>,
+    /// The shared `android.view.ViewTreeObserver` (fork milestone
+    /// 15): one per host rather than one per view root; listener
+    /// registration on it is inert (no layout pass ever fires).
+    pub view_tree_observer: Option<Value>,
+    /// `TextWatcher`s registered per view (fork milestone 15),
+    /// keyed by the view object's handle.
+    pub text_watchers: std::collections::HashMap<u32, Vec<Value>>,
+    /// The live `Editable` of each EditText (fork milestone 15),
+    /// keyed by the view object's handle: `getText()` returns the
+    /// same object every time, as Android's does.
+    pub view_editables: std::collections::HashMap<u32, Value>,
+    /// Text changes waiting for watcher delivery (fork milestone
+    /// 15). HLE methods cannot run DEX watcher code, so a change is
+    /// queued here and the runtime delivers
+    /// before/on/afterTextChanged between host entry points — the
+    /// `pending_runnables` pattern again.
+    pub pending_text_changes: Vec<PendingTextChange>,
+    /// The shared `android.content.res.Configuration` object handed
+    /// out by `Resources.getConfiguration()` (fork milestone 15).
+    /// Its well-known fields are answered by
+    /// `framework_field_value`, since instance fields are keyed by
+    /// DEX field index and the values are a property of the
+    /// (emulated) device, not of any one DEX.
+    pub configuration: Option<Value>,
     /// The activity stack (fork milestone 9): one record per started
     /// activity, bottom first. The top record's activity is the one
     /// on screen; `content_view` always holds *its* view tree, and a
@@ -147,6 +182,9 @@ pub enum StoredValue {
     Int(i32),
     Long(i64),
     Bool(bool),
+    /// A `SharedPreferences` string set (milestone 15): insertion
+    /// order, duplicates removed on write, like the real store.
+    StrSet(Vec<String>),
 }
 
 #[derive(Debug, Clone)]
@@ -227,7 +265,22 @@ pub enum HleObject {
         component: Option<String>,
         action: Option<String>,
         extras: std::collections::BTreeMap<String, StoredValue>,
+        /// The data URI (`setData`/`getData`, milestone 15): a
+        /// `Uri` object, or `None` — the launcher intent's data is
+        /// null, which is what file-opening activities branch on.
+        data: Option<Value>,
+        /// The MIME type (`setType`/`getType`, milestone 15).
+        mime_type: Option<String>,
     },
+    /// An `android.net.Uri` (fork milestone 15): the string form;
+    /// scheme/host/path are parsed out of it on demand.
+    Uri(String),
+    /// The live `Editable` of an EditText (fork milestone 15):
+    /// a handle on the view — its character content *is* the
+    /// view's current text, resolved on every read, so a watcher
+    /// that inspects the `Editable` it is handed sees the text as
+    /// it stands at delivery time.
+    EditableText { view: Value },
     /// An `android.content.ComponentName` (fork milestone 9):
     /// package + dotted class name, the shape Android stores.
     ComponentName { pkg: String, cls: String },
@@ -240,6 +293,54 @@ pub enum HleObject {
     /// records the text on the host (`toasts` / `last_toast`) and
     /// logs it — there is no overlay renderer to draw it on.
     Toast { text: String, duration: i32 },
+    /// An `android.app.ActionBar` (fork milestone 15): title,
+    /// subtitle and the custom view (`setCustomView(int)` inflates
+    /// the layout resource into a real view tree, so the
+    /// `getCustomView()` an app then casts and reads is genuine).
+    ActionBar {
+        title: Option<String>,
+        subtitle: Option<String>,
+        custom_view: Option<Value>,
+    },
+    /// A `java.util.concurrent` executor (fork milestone 15): no
+    /// state of its own — submitted runnables queue on the host
+    /// (`pending_runnables`) and the runtime drains them between
+    /// host entry points, which is the closest a single-threaded
+    /// HLE gets to a worker thread.
+    ExecutorService,
+    /// The `Future` an executor's `submit` returns (fork milestone
+    /// 15): the queued runnable plus the result `get()` hands back
+    /// (the value passed to `submit(Runnable, T)`, else null).
+    ExecutorFuture { runnable: Value, result: Value },
+    /// An `android.view.ViewTreeObserver` (fork milestone 15):
+    /// listener registrations are recorded nowhere — there is no
+    /// layout pass to fire them — so the object is a pure handle
+    /// whose methods are no-ops (and `isAlive` is true).
+    ViewTreeObserver,
+    /// A compiled `java.util.regex.Pattern` (fork milestone 15):
+    /// the source text, the Java flag bits, and the compiled form
+    /// from `android::regex`. A pattern using constructs outside
+    /// the engine's subset compiles to a never-matching form —
+    /// `Pattern.compile` must not break an app's `<clinit>` over a
+    /// pattern it only uses for best-effort syntax highlighting.
+    RegexPattern {
+        source: String,
+        flags: i32,
+        compiled: std::rc::Rc<crate::android::regex::Regex>,
+    },
+    /// A `java.util.regex.Matcher` (fork milestone 15): the
+    /// pattern object, a snapshot of the input text (Java copies
+    /// the CharSequence's characters when the matcher is created
+    /// or reset, so a later edit does not change what this matcher
+    /// searches), the position the next `find` starts from, and
+    /// the current match (`group`/`start`/`end` read it and raise
+    /// `IllegalStateException` while it is `None`).
+    RegexMatcher {
+        pattern: Value,
+        text: String,
+        search_pos: usize,
+        current: Option<crate::android::regex::Match>,
+    },
     /// An `android.content.SharedPreferences` handle (fork milestone
     /// 9): just the file name; the data lives in `HleHost::prefs`,
     /// shared across activities for the whole session.
@@ -263,6 +364,13 @@ pub enum HleObject {
     /// vector. Elements are VM `Value`s, so app-defined objects,
     /// strings and boxed numbers all live here unchanged.
     ArrayList(Vec<Value>),
+    /// The fixed-size list `java.util.Arrays.asList` returns (fork
+    /// milestone 15, for third-party APKs): a live view of the array
+    /// object behind the value — `get`/`set` read and write the
+    /// array itself, and the structural mutators (`add`/`remove`/
+    /// `clear`) raise `UnsupportedOperationException`, exactly like
+    /// `java.util.Arrays$ArrayList`.
+    ArrayBackedList(Value),
     /// A `java.util.HashMap` (fork milestone 11): key/value pairs in
     /// insertion order (real `HashMap` order is unspecified; an
     /// insertion-ordered scan is the `LinkedHashMap` shape and keeps
@@ -503,6 +611,17 @@ impl BoxedValue {
     }
 }
 
+/// A text change queued for `TextWatcher` delivery (fork
+/// milestone 15): the view, a snapshot of its watchers, and the
+/// old/new text (the callback arguments are computed from these).
+#[derive(Debug, Clone)]
+pub struct PendingTextChange {
+    pub view: Value,
+    pub watchers: Vec<Value>,
+    pub old_text: String,
+    pub new_text: String,
+}
+
 /// What a `CollectionIter` walks (fork milestone 11). The `Value`
 /// is the backing collection object; iteration is index-based over
 /// its *live* storage, so it observes the same fail-fast-ish shape
@@ -712,6 +831,28 @@ impl HleHost {
                 Some("Landroid/content/res/Resources;".to_string())
             }
             HleObject::Toast { .. } => Some("Landroid/widget/Toast;".to_string()),
+            HleObject::ActionBar { .. } => {
+                Some("Landroid/app/ActionBar;".to_string())
+            }
+            HleObject::ExecutorService => {
+                Some("Ljava/util/concurrent/ThreadPoolExecutor;".to_string())
+            }
+            HleObject::ExecutorFuture { .. } => {
+                Some("Ljava/util/concurrent/FutureTask;".to_string())
+            }
+            HleObject::ViewTreeObserver => {
+                Some("Landroid/view/ViewTreeObserver;".to_string())
+            }
+            HleObject::RegexPattern { .. } => {
+                Some("Ljava/util/regex/Pattern;".to_string())
+            }
+            HleObject::RegexMatcher { .. } => {
+                Some("Ljava/util/regex/Matcher;".to_string())
+            }
+            HleObject::Uri(_) => Some("Landroid/net/Uri;".to_string()),
+            HleObject::EditableText { .. } => {
+                Some("Landroid/text/SpannableStringBuilder;".to_string())
+            }
             HleObject::ArrayAdapter { .. } => {
                 Some("Landroid/widget/ArrayAdapter;".to_string())
             }
@@ -733,6 +874,9 @@ impl HleHost {
             }
             HleObject::Boxed(b) => Some(b.class_desc().to_string()),
             HleObject::ArrayList(_) => Some("Ljava/util/ArrayList;".to_string()),
+            HleObject::ArrayBackedList(_) => {
+                Some("Ljava/util/Arrays$ArrayList;".to_string())
+            }
             HleObject::HashMap(_) => Some("Ljava/util/HashMap;".to_string()),
             HleObject::HashSet(_) => Some("Ljava/util/HashSet;".to_string()),
             HleObject::LinkedList(_) => Some("Ljava/util/LinkedList;".to_string()),
@@ -885,6 +1029,8 @@ impl HleHost {
             component,
             action,
             extras: std::collections::BTreeMap::new(),
+            data: None,
+            mime_type: None,
         });
         Value::Obj(self.objects.len() as u32)
     }
@@ -1185,6 +1331,7 @@ impl HleHost {
             HleObject::ArrayList(elems)
             | HleObject::HashSet(elems)
             | HleObject::LinkedList(elems) => Some(elems.clone()),
+            HleObject::ArrayBackedList(arr) => Some(self.array_elems(*arr)),
             HleObject::MapKeys(map) => self.map_keys(*map),
             HleObject::MapValues(map) => self.map_values(*map),
             _ => None,
@@ -1291,13 +1438,37 @@ impl HleHost {
     /// not a view object.
     pub fn set_view_text_value(&mut self, v: Value, text: &str) -> bool {
         let Some(slot) = self.obj_slot(v) else { return false };
+        let old = match &self.objects[slot] {
+            HleObject::View { text: t, .. } => t.clone().unwrap_or_default(),
+            _ => return false,
+        };
         match &mut self.objects[slot] {
             HleObject::View { text: t, .. } => {
                 *t = Some(text.to_string());
-                true
             }
-            _ => false,
+            _ => unreachable!(),
         }
+        // Queue TextWatcher delivery (fork milestone 15): the
+        // runtime delivers the callbacks between host entry points,
+        // since HLE code cannot run DEX watchers itself.
+        if old != text {
+            let key = match v {
+                Value::Obj(i) => i,
+                _ => 0,
+            };
+            if let Some(watchers) = self.text_watchers.get(&key) {
+                if !watchers.is_empty() {
+                    let watchers = watchers.clone();
+                    self.pending_text_changes.push(PendingTextChange {
+                        view: v,
+                        watchers,
+                        old_text: old,
+                        new_text: text.to_string(),
+                    });
+                }
+            }
+        }
+        true
     }
 
     /// Depth-first search of a view tree for the view with resource
@@ -1524,6 +1695,20 @@ impl HleHost {
         }
     }
 
+    /// The elements of a *list-shaped* object (`ArrayList`,
+    /// `LinkedList`, the array-backed `Arrays.asList` view), cloned;
+    /// `None` for anything else. Backs the `AbstractList` equals
+    /// contract, which is defined over any `List` implementation.
+    fn list_elements_of(&self, v: Value) -> Option<Vec<Value>> {
+        match &self.objects[self.obj_slot(v)?] {
+            HleObject::ArrayList(elems) | HleObject::LinkedList(elems) => {
+                Some(elems.clone())
+            }
+            HleObject::ArrayBackedList(arr) => Some(self.array_elems(*arr)),
+            _ => None,
+        }
+    }
+
     /// The elements of any collection-shaped object (list, set, the
     /// map views), cloned; `None` for non-collections. What
     /// `ArrayList(Collection)` copies and `String.join` walks.
@@ -1532,6 +1717,7 @@ impl HleHost {
             HleObject::ArrayList(elems)
             | HleObject::HashSet(elems)
             | HleObject::LinkedList(elems) => Some(elems.clone()),
+            HleObject::ArrayBackedList(arr) => Some(self.array_elems(*arr)),
             HleObject::MapKeys(map) => self.map_keys(*map),
             HleObject::MapValues(map) => self.map_values(*map),
             HleObject::MapEntries(map) => {
@@ -1612,6 +1798,18 @@ impl HleHost {
         let Some(slot) = self.obj_slot(v) else {
             return false;
         };
+        // The array-backed list writes through to its array (same
+        // length only — its size is fixed).
+        if let HleObject::ArrayBackedList(arr) = &self.objects[slot] {
+            let arr = *arr;
+            if self.array_len(arr) != Some(elems.len() as i32) {
+                return false;
+            }
+            for (i, e) in elems.into_iter().enumerate() {
+                self.array_set(arr, i as i32, e);
+            }
+            return true;
+        }
         match &mut self.objects[slot] {
             HleObject::ArrayList(e) | HleObject::LinkedList(e) => {
                 *e = elems;
@@ -1722,6 +1920,45 @@ impl HleHost {
         }
     }
 
+    /// A field of a framework value object whose contents the host
+    /// defines (fork milestone 15): today that is
+    /// `android.content.res.Configuration`, whose public fields apps
+    /// read directly (`config.uiMode`, `config.fontScale`, …). The
+    /// interpreter resolves the DEX field index to a (class, name)
+    /// pair and asks here before falling back to per-instance
+    /// storage. The emulated device is a portrait phone in day mode:
+    /// `uiMode` = UI_MODE_TYPE_NORMAL | UI_MODE_NIGHT_NO (0x11),
+    /// `fontScale` = 1.0, `orientation` = ORIENTATION_PORTRAIT.
+    /// `None` for anything else (the caller uses instance storage).
+    pub fn framework_field_value(
+        &self,
+        obj: Value,
+        class: &str,
+        name: &str,
+    ) -> Option<Value> {
+        if class != "Landroid/content/res/Configuration;" {
+            return None;
+        }
+        let slot = self.obj_slot(obj)?;
+        match &self.objects[slot] {
+            HleObject::Instance { class: c, .. }
+                if c == "Landroid/content/res/Configuration;" => {}
+            _ => return None,
+        }
+        match name {
+            "uiMode" => Some(Value::Int(0x11)),
+            "fontScale" => Some(Value::Int(1.0f32.to_bits() as i32)),
+            "orientation" => Some(Value::Int(1)),
+            "keyboardHidden" | "hardKeyboardHidden" => Some(Value::Int(1)),
+            "screenLayout" => Some(Value::Int(0x02)),
+            "screenWidthDp" => Some(Value::Int(360)),
+            "screenHeightDp" => Some(Value::Int(640)),
+            "smallestScreenWidthDp" => Some(Value::Int(360)),
+            "densityDpi" => Some(Value::Int(320)),
+            _ => None,
+        }
+    }
+
     /// Read an instance field by DEX field index. Unset fields read as 0,
     /// matching JVM default field values.
     pub fn get_field(&self, obj: Value, field_idx: u32) -> Value {
@@ -1801,10 +2038,28 @@ impl HleHost {
         match self.obj_slot(v) {
             Some(slot) => match &self.objects[slot] {
                 HleObject::String(s) | HleObject::StringBuilder(s) => Some(s.clone()),
+                HleObject::EditableText { view } => self.view_text(*view),
                 _ => None,
             },
             None => None,
         }
+    }
+
+    /// The live `Editable` object of an EditText view (fork
+    /// milestone 15), created on first ask and shared afterwards,
+    /// as Android's `getText()` identity requires.
+    pub fn editable_for(&mut self, view: Value) -> Value {
+        let key = match view {
+            Value::Obj(i) => i,
+            _ => 0,
+        };
+        if let Some(e) = self.view_editables.get(&key) {
+            return *e;
+        }
+        self.objects.push(HleObject::EditableText { view });
+        let e = Value::Obj(self.objects.len() as u32);
+        self.view_editables.insert(key, e);
+        e
     }
 
     /// Whether `v` is a null reference. DEX code materialises null
@@ -1877,6 +2132,10 @@ impl HleHost {
                     }
                     HleObject::Boxed(b) => b.java_string(),
                     HleObject::ArrayList(elems) => self.collection_to_string(elems),
+                    HleObject::ArrayBackedList(arr) => {
+                        let elems = self.array_elems(*arr);
+                        self.collection_to_string(&elems)
+                    }
                     HleObject::HashSet(elems) => self.collection_to_string(elems),
                     HleObject::LinkedList(elems) => self.collection_to_string(elems),
                     HleObject::HashMap(pairs) | HleObject::TreeMap(pairs) => {
@@ -1938,6 +2197,31 @@ impl HleHost {
                         s
                     }
                     HleObject::Formatter(buf) => buf.clone(),
+                    HleObject::ActionBar { title, .. } => {
+                        format!(
+                            "ActionBar[{}]@{:x}",
+                            title.as_deref().unwrap_or(""),
+                            slot + 1
+                        )
+                    }
+                    HleObject::ExecutorService => {
+                        format!("ThreadPoolExecutor@{:x}", slot + 1)
+                    }
+                    HleObject::ExecutorFuture { .. } => {
+                        format!("FutureTask@{:x}", slot + 1)
+                    }
+                    HleObject::ViewTreeObserver => {
+                        format!("ViewTreeObserver@{:x}", slot + 1)
+                    }
+                    // Pattern.toString() is the pattern source.
+                    HleObject::RegexPattern { source, .. } => source.clone(),
+                    HleObject::RegexMatcher { text, .. } => {
+                        format!("Matcher[{text}]@{:x}", slot + 1)
+                    }
+                    HleObject::Uri(s) => s.clone(),
+                    HleObject::EditableText { view } => {
+                        self.view_text(*view).unwrap_or_default()
+                    }
                     HleObject::Null => "null".to_string(),
                 },
                 None => "null".to_string(),
@@ -2147,6 +2431,12 @@ impl HleHost {
         if let Some(v) = self.try_invoke_formatter(method, args) {
             return Some(v);
         }
+        if let Some(v) = self.try_invoke_concurrent(method, args) {
+            return Some(v);
+        }
+        if let Some(v) = self.try_invoke_regex(method, args) {
+            return Some(v);
+        }
 
         // View constructors (milestone 5): convert the fresh instance
         // into a view object so the widget surface below can see it.
@@ -2227,6 +2517,7 @@ impl HleHost {
         match method.class.as_str() {
             "Landroid/os/Bundle;" => return self.try_invoke_bundle(method, args),
             "Landroid/content/Intent;" => return self.try_invoke_intent(method, args),
+            "Landroid/net/Uri;" => return self.try_invoke_uri(method, args),
             "Landroid/content/ComponentName;" => {
                 return self.try_invoke_component_name(method, args)
             }
@@ -2234,6 +2525,23 @@ impl HleHost {
                 return self.try_invoke_resources(method, args)
             }
             "Landroid/widget/Toast;" => return self.try_invoke_toast(method, args),
+            "Landroid/app/ActionBar;" => {
+                return self.try_invoke_action_bar(method, args)
+            }
+            "Landroid/view/ViewTreeObserver;" => {
+                // Listener registration is inert (no layout pass);
+                // every method is a no-op, `isAlive` is true.
+                let recv = *args.first()?;
+                let slot = self.obj_slot(recv)?;
+                if !matches!(self.objects[slot], HleObject::ViewTreeObserver) {
+                    return None;
+                }
+                return Some(Value::Int(if method.name == "isAlive" {
+                    1
+                } else {
+                    0
+                }));
+            }
             "Landroid/content/SharedPreferences;" => {
                 return self.try_invoke_prefs(method, args)
             }
@@ -2241,6 +2549,20 @@ impl HleHost {
                 return self.try_invoke_prefs_editor(method, args)
             }
             "Ljava/lang/Class;" => return self.try_invoke_class(method, args),
+            // Milestone 15: `PreferenceManager.getDefaultSharedPreferences`
+            // is how most pre-AndroidX apps get their prefs. The
+            // default store's name is `<package>_preferences`, the
+            // same store `getSharedPreferences` with that name sees.
+            "Landroid/preference/PreferenceManager;"
+                if method.name == "getDefaultSharedPreferences" =>
+            {
+                let prefs_name = format!("{}_preferences", self.package_name);
+                self.prefs.entry(prefs_name.clone()).or_default();
+                self.objects.push(HleObject::SharedPreferences {
+                    name: prefs_name,
+                });
+                return Some(Value::Obj(self.objects.len() as u32));
+            }
             _ => {}
         }
         self.try_invoke_context(method, args)
@@ -2261,6 +2583,574 @@ impl HleHost {
             }
             _ => None,
         }
+    }
+
+    /// `android.app.ActionBar` (fork milestone 15): the title and
+    /// subtitle are stored as text; `setCustomView(int)` inflates
+    /// the layout resource into a real view tree (what apps like a
+    /// text editor use for a word-count view in the bar), and
+    /// `getCustomView` returns it. Display-flag setters are no-ops —
+    /// there is no bar renderer; the bar's *text* is its observable
+    /// surface here.
+    fn try_invoke_action_bar(
+        &mut self,
+        method: &MethodId,
+        args: &[Value],
+    ) -> Option<Value> {
+        let recv = *args.first()?;
+        let slot = self.obj_slot(recv)?;
+        if !matches!(self.objects[slot], HleObject::ActionBar { .. }) {
+            return None;
+        }
+        match method.name.as_str() {
+            "setTitle" | "setSubtitle" => {
+                let text = self.toast_text_arg(*args.get(1)?);
+                if let HleObject::ActionBar {
+                    title, subtitle, ..
+                } = &mut self.objects[slot]
+                {
+                    if method.name == "setTitle" {
+                        *title = Some(text);
+                    } else {
+                        *subtitle = Some(text);
+                    }
+                }
+                Some(Value::Int(0))
+            }
+            "getTitle" | "getSubtitle" => {
+                let text = match &self.objects[slot] {
+                    HleObject::ActionBar {
+                        title, subtitle, ..
+                    } => {
+                        if method.name == "getTitle" {
+                            title.clone()
+                        } else {
+                            subtitle.clone()
+                        }
+                    }
+                    _ => unreachable!(),
+                };
+                match text {
+                    Some(t) => Some(self.alloc_string(t)),
+                    None => Some(Value::Obj(0)),
+                }
+            }
+            "setCustomView" => {
+                let arg = *args.get(1)?;
+                let view = match arg {
+                    Value::Int(layout_id) if layout_id > 0 => {
+                        self.inflate_layout(layout_id as u32)
+                    }
+                    Value::Obj(_) => Some(arg),
+                    _ => None,
+                };
+                if let HleObject::ActionBar { custom_view, .. } =
+                    &mut self.objects[slot]
+                {
+                    *custom_view = view;
+                }
+                Some(Value::Int(0))
+            }
+            "getCustomView" => {
+                let view = match &self.objects[slot] {
+                    HleObject::ActionBar { custom_view, .. } => *custom_view,
+                    _ => unreachable!(),
+                };
+                Some(view.unwrap_or(Value::Obj(0)))
+            }
+            "isShowing" => Some(Value::Int(1)),
+            "getHeight" => Some(Value::Int(0)),
+            "getNavigationMode" => Some(Value::Int(0)),
+            "getSelectedNavigationIndex" => Some(Value::Int(0)),
+            "getNavigationItemCount" => Some(Value::Int(0)),
+            "show" | "hide" | "setDisplayShowCustomEnabled"
+            | "setDisplayHomeAsUpEnabled" | "setDisplayShowTitleEnabled"
+            | "setDisplayShowHomeEnabled" | "setDisplayUseLogoEnabled"
+            | "setDisplayOptions" | "setHomeButtonEnabled" | "setIcon"
+            | "setLogo" | "setBackgroundDrawable" | "setNavigationMode"
+            | "setListNavigationCallbacks" | "setSelectedNavigationItem"
+            | "setHomeAsUpIndicator" | "setElevation" => Some(Value::Int(0)),
+            _ => None,
+        }
+    }
+
+    /// `java.util.concurrent` executors (fork milestone 15): the
+    /// `Executors` factory statics hand out a real executor object;
+    /// `execute`/`submit` queue the runnable on the host and the
+    /// runtime drains the queue between host entry points (there is
+    /// no worker thread in an HLE). `submit` returns a Future whose
+    /// `get()` yields the result argument and whose `isDone` tracks
+    /// the queue. Scheduling (`schedule`, delays) is not modelled.
+    fn try_invoke_concurrent(
+        &mut self,
+        method: &MethodId,
+        args: &[Value],
+    ) -> Option<Value> {
+        let name = method.name.as_str();
+        if method.class == "Ljava/util/concurrent/Executors;" {
+            return match name {
+                "newSingleThreadExecutor" | "newCachedThreadPool"
+                | "newFixedThreadPool" | "newSingleThreadScheduledExecutor"
+                | "newScheduledThreadPool" | "newWorkStealingPool" => {
+                    self.objects.push(HleObject::ExecutorService);
+                    Some(Value::Obj(self.objects.len() as u32))
+                }
+                _ => None,
+            };
+        }
+        let recv = *args.first()?;
+        let slot = self.obj_slot(recv)?;
+        match &self.objects[slot] {
+            HleObject::ExecutorService => match name {
+                "execute" => {
+                    let r = *args.get(1)?;
+                    if r != Value::Obj(0) {
+                        self.pending_runnables.push(r);
+                    }
+                    Some(Value::Int(0))
+                }
+                "submit" => {
+                    let task = *args.get(1)?;
+                    let result = if method.proto.parameters.len() >= 2 {
+                        *args.get(2)?
+                    } else {
+                        Value::Obj(0)
+                    };
+                    if task != Value::Obj(0) {
+                        self.pending_runnables.push(task);
+                    }
+                    self.objects.push(HleObject::ExecutorFuture {
+                        runnable: task,
+                        result,
+                    });
+                    Some(Value::Obj(self.objects.len() as u32))
+                }
+                "shutdown" => Some(Value::Int(0)),
+                "shutdownNow" => {
+                    self.pending_runnables.clear();
+                    Some(self.alloc_array_elems_typed(
+                        Vec::new(),
+                        Some("Ljava/lang/Runnable;".to_string()),
+                    ))
+                }
+                "isShutdown" | "isTerminated" => Some(Value::Int(0)),
+                "awaitTermination" => Some(Value::Int(1)),
+                _ => None,
+            },
+            HleObject::ExecutorFuture { runnable, result } => {
+                let (runnable, result) = (*runnable, *result);
+                match name {
+                    "get" => Some(result),
+                    "isDone" => Some(Value::Int(
+                        if self.pending_runnables.contains(&runnable) {
+                            0
+                        } else {
+                            1
+                        },
+                    )),
+                    "isCancelled" => Some(Value::Int(0)),
+                    "cancel" => {
+                        let before = self.pending_runnables.len();
+                        self.pending_runnables.retain(|r| *r != runnable);
+                        Some(Value::Int(
+                            if self.pending_runnables.len() != before {
+                                1
+                            } else {
+                                0
+                            },
+                        ))
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// The compiled form behind a `Pattern` object.
+    fn regex_compiled(
+        &self,
+        pattern: Value,
+    ) -> Option<std::rc::Rc<crate::android::regex::Regex>> {
+        match &self.objects[self.obj_slot(pattern)?] {
+            HleObject::RegexPattern { compiled, .. } => Some(compiled.clone()),
+            _ => None,
+        }
+    }
+
+    /// `java.util.regex` (fork milestone 15): `Pattern.compile`
+    /// (always succeeds — a pattern outside the engine's subset
+    /// compiles to a never-matching form and is logged), `matcher`,
+    /// `split`, and the `Matcher` state machine (`find`/`matches`/
+    /// `lookingAt`/`group`/`start`/`end`/`reset`/`replaceAll`/
+    /// `replaceFirst`) over the backtracking engine in
+    /// `android::regex`. Third-party apps lean on this from
+    /// `<clinit>` on (Editor's static word/highlight patterns were
+    /// the milestone-15 wall: every one of them was null).
+    fn try_invoke_regex(&mut self, method: &MethodId, args: &[Value]) -> Option<Value> {
+        let name = method.name.as_str();
+        match method.class.as_str() {
+            "Ljava/util/regex/Pattern;" => match name {
+                "compile" => {
+                    let src = self.string_content(*args.first()?)?;
+                    let flags = if method.proto.parameters.len() > 1 {
+                        args.get(1).map(|v| v.as_int()).unwrap_or(0)
+                    } else {
+                        0
+                    };
+                    let compiled = crate::android::regex::Regex::compile(&src, flags);
+                    if !compiled.supported() {
+                        self.log_line(format!(
+                            "regex: pattern outside the engine subset, \
+                             degrades to never-matching: {src}"
+                        ));
+                    }
+                    self.objects.push(HleObject::RegexPattern {
+                        source: src,
+                        flags,
+                        compiled: std::rc::Rc::new(compiled),
+                    });
+                    Some(Value::Obj(self.objects.len() as u32))
+                }
+                "matches" => {
+                    // Static: matches(String regex, CharSequence input).
+                    let src = self.string_content(*args.first()?)?;
+                    let input = args
+                        .get(1)
+                        .and_then(|v| self.string_content(*v))
+                        .unwrap_or_default();
+                    let re = crate::android::regex::Regex::compile(&src, 0);
+                    let units: Vec<u16> = input.encode_utf16().collect();
+                    Some(Value::Int(if re.matches_all(&units).is_some() {
+                        1
+                    } else {
+                        0
+                    }))
+                }
+                "quote" => {
+                    let src = self.string_content(*args.first()?)?;
+                    let quoted = if src.contains("\\E") {
+                        src.clone()
+                    } else {
+                        format!("\\Q{src}\\E")
+                    };
+                    Some(self.alloc_string(quoted))
+                }
+                "matcher" => {
+                    let recv = *args.first()?;
+                    self.regex_compiled(recv)?;
+                    let input = args
+                        .get(1)
+                        .and_then(|v| self.string_content(*v))
+                        .unwrap_or_default();
+                    self.objects.push(HleObject::RegexMatcher {
+                        pattern: recv,
+                        text: input,
+                        search_pos: 0,
+                        current: None,
+                    });
+                    Some(Value::Obj(self.objects.len() as u32))
+                }
+                "pattern" => {
+                    let recv = *args.first()?;
+                    match &self.objects[self.obj_slot(recv)?] {
+                        HleObject::RegexPattern { source, .. } => {
+                            let s = source.clone();
+                            Some(self.alloc_string(s))
+                        }
+                        _ => None,
+                    }
+                }
+                "flags" => {
+                    let recv = *args.first()?;
+                    match &self.objects[self.obj_slot(recv)?] {
+                        HleObject::RegexPattern { flags, .. } => {
+                            Some(Value::Int(*flags))
+                        }
+                        _ => None,
+                    }
+                }
+                "split" => {
+                    let recv = *args.first()?;
+                    let compiled = self.regex_compiled(recv)?;
+                    let input = args
+                        .get(1)
+                        .and_then(|v| self.string_content(*v))
+                        .unwrap_or_default();
+                    let limit = if method.proto.parameters.len() > 1 {
+                        args.get(2).map(|v| v.as_int()).unwrap_or(0)
+                    } else {
+                        0
+                    };
+                    let units: Vec<u16> = input.encode_utf16().collect();
+                    let pieces = regex_split(&units, &compiled, limit);
+                    let mut vals = Vec::with_capacity(pieces.len());
+                    for p in pieces {
+                        vals.push(self.alloc_string(p));
+                    }
+                    Some(self.alloc_array_elems_typed(
+                        vals,
+                        Some("Ljava/lang/String;".to_string()),
+                    ))
+                }
+                _ => None,
+            },
+            "Ljava/util/regex/Matcher;" => {
+                let recv = *args.first()?;
+                match name {
+                    "find" => {
+                        let from = if method.proto.parameters.is_empty() {
+                            None
+                        } else {
+                            Some(args.get(1)?.as_int())
+                        };
+                        self.matcher_find(recv, from)
+                    }
+                    "matches" => self.matcher_anchor(recv, true),
+                    "lookingAt" => self.matcher_anchor(recv, false),
+                    "start" | "end" | "group" => {
+                        let group = if method.proto.parameters.is_empty() {
+                            0
+                        } else {
+                            args.get(1).map(|v| v.as_int()).unwrap_or(0)
+                        };
+                        self.matcher_group_part(recv, name, group)
+                    }
+                    "groupCount" => {
+                        let (_, compiled) = self.matcher_parts(recv)?;
+                        Some(Value::Int(compiled.group_count() as i32))
+                    }
+                    "pattern" => {
+                        let (pattern, _) = self.matcher_parts(recv)?;
+                        Some(pattern)
+                    }
+                    "reset" => {
+                        let slot = self.obj_slot(recv)?;
+                        let new_text = if method.proto.parameters.is_empty() {
+                            None
+                        } else {
+                            Some(
+                                args.get(1)
+                                    .and_then(|v| self.string_content(*v))
+                                    .unwrap_or_default(),
+                            )
+                        };
+                        if let HleObject::RegexMatcher {
+                            text,
+                            search_pos,
+                            current,
+                            ..
+                        } = &mut self.objects[slot]
+                        {
+                            if let Some(t) = new_text {
+                                *text = t;
+                            }
+                            *search_pos = 0;
+                            *current = None;
+                        } else {
+                            return None;
+                        }
+                        Some(recv)
+                    }
+                    "replaceAll" | "replaceFirst" => {
+                        let replacement = self.string_content(*args.get(1)?)?;
+                        self.matcher_replace(recv, &replacement, name == "replaceFirst")
+                    }
+                    "quoteReplacement" => {
+                        let s = self.string_content(*args.first()?)?;
+                        let mut out = String::with_capacity(s.len());
+                        for ch in s.chars() {
+                            if ch == '$' || ch == '\\' {
+                                out.push('\\');
+                            }
+                            out.push(ch);
+                        }
+                        Some(self.alloc_string(out))
+                    }
+                    "toString" => {
+                        let (_, text, _, _) = self.matcher_state(recv)?;
+                        Some(self.alloc_string(text))
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// (pattern value, compiled form) behind a Matcher object.
+    fn matcher_parts(
+        &self,
+        recv: Value,
+    ) -> Option<(Value, std::rc::Rc<crate::android::regex::Regex>)> {
+        let pattern = match &self.objects[self.obj_slot(recv)?] {
+            HleObject::RegexMatcher { pattern, .. } => *pattern,
+            _ => return None,
+        };
+        let compiled = self.regex_compiled(pattern)?;
+        Some((pattern, compiled))
+    }
+
+    /// (pattern, text, search_pos, current) snapshot of a Matcher.
+    fn matcher_state(
+        &self,
+        recv: Value,
+    ) -> Option<(Value, String, usize, Option<crate::android::regex::Match>)> {
+        match &self.objects[self.obj_slot(recv)?] {
+            HleObject::RegexMatcher {
+                pattern,
+                text,
+                search_pos,
+                current,
+            } => Some((*pattern, text.clone(), *search_pos, current.clone())),
+            _ => None,
+        }
+    }
+
+    /// `Matcher.find()` / `find(int)`: Java semantics — the next
+    /// search starts at the previous match's end, or one past it
+    /// when that match was empty; a failed search clears the
+    /// current match. `find(int)` raises
+    /// `IndexOutOfBoundsException` for an out-of-range start.
+    fn matcher_find(&mut self, recv: Value, from: Option<i32>) -> Option<Value> {
+        let slot = self.obj_slot(recv)?;
+        let (_, compiled) = self.matcher_parts(recv)?;
+        let (_, text, search_pos, _) = self.matcher_state(recv)?;
+        let units: Vec<u16> = text.encode_utf16().collect();
+        let start = match from {
+            Some(n) => {
+                if n < 0 || n as usize > units.len() {
+                    self.raise_exception(
+                        "Ljava/lang/IndexOutOfBoundsException;",
+                        format!("Illegal start index: {n}"),
+                    );
+                    return Some(Value::Int(0));
+                }
+                n as usize
+            }
+            None => search_pos,
+        };
+        let found = if start <= units.len() {
+            compiled.find_from(&units, start)
+        } else {
+            None
+        };
+        if let HleObject::RegexMatcher {
+            search_pos: sp,
+            current,
+            ..
+        } = &mut self.objects[slot]
+        {
+            if let Some(m) = &found {
+                *sp = if m.end > m.start { m.end } else { m.end + 1 };
+            }
+            *current = found.clone();
+        }
+        Some(Value::Int(if found.is_some() { 1 } else { 0 }))
+    }
+
+    /// `Matcher.matches()` (whole input) / `lookingAt()` (prefix).
+    fn matcher_anchor(&mut self, recv: Value, whole: bool) -> Option<Value> {
+        let slot = self.obj_slot(recv)?;
+        let (_, compiled) = self.matcher_parts(recv)?;
+        let (_, text, _, _) = self.matcher_state(recv)?;
+        let units: Vec<u16> = text.encode_utf16().collect();
+        let found = if whole {
+            compiled.matches_all(&units)
+        } else {
+            compiled.looking_at(&units)
+        };
+        if let HleObject::RegexMatcher {
+            search_pos,
+            current,
+            ..
+        } = &mut self.objects[slot]
+        {
+            *current = found.clone();
+            *search_pos = 0;
+        }
+        Some(Value::Int(if found.is_some() { 1 } else { 0 }))
+    }
+
+    /// `Matcher.start([int])` / `end([int])` / `group([int])`:
+    /// read the current match, raising `IllegalStateException`
+    /// when there is none and `IndexOutOfBoundsException` for a
+    /// group the pattern does not have — both are exceptions real
+    /// apps catch, so they must be real.
+    fn matcher_group_part(
+        &mut self,
+        recv: Value,
+        name: &str,
+        group: i32,
+    ) -> Option<Value> {
+        let (_, text, _, current) = self.matcher_state(recv)?;
+        let units: Vec<u16> = text.encode_utf16().collect();
+        let fail = |this: &mut Self, class: &str, msg: String| {
+            this.raise_exception(class, msg);
+            Some(if name == "group" {
+                Value::Obj(0)
+            } else {
+                Value::Int(0)
+            })
+        };
+        let Some(m) = current else {
+            return fail(
+                self,
+                "Ljava/lang/IllegalStateException;",
+                "No match found".to_string(),
+            );
+        };
+        if group < 0 || group as usize >= m.caps.len() {
+            return fail(
+                self,
+                "Ljava/lang/IndexOutOfBoundsException;",
+                format!("No group {group}"),
+            );
+        }
+        match name {
+            "start" => Some(Value::Int(match m.caps[group as usize] {
+                Some((s, _)) => s as i32,
+                None => -1,
+            })),
+            "end" => Some(Value::Int(match m.caps[group as usize] {
+                Some((_, e)) => e as i32,
+                None => -1,
+            })),
+            _ => match m.caps[group as usize] {
+                Some((s, e)) => {
+                    let slice = String::from_utf16_lossy(&units[s..e]);
+                    Some(self.alloc_string(slice))
+                }
+                None => Some(Value::Obj(0)),
+            },
+        }
+    }
+
+    /// `Matcher.replaceAll` / `replaceFirst`: substitute every
+    /// (or the first) match, expanding `$n` group references and
+    /// `\` escapes in the replacement, then reset the matcher like
+    /// Java does.
+    fn matcher_replace(
+        &mut self,
+        recv: Value,
+        replacement: &str,
+        first_only: bool,
+    ) -> Option<Value> {
+        let slot = self.obj_slot(recv)?;
+        let (_, compiled) = self.matcher_parts(recv)?;
+        let (_, text, _, _) = self.matcher_state(recv)?;
+        let units: Vec<u16> = text.encode_utf16().collect();
+        let out = regex_replace(&units, &compiled, replacement, first_only);
+        if let HleObject::RegexMatcher {
+            search_pos,
+            current,
+            ..
+        } = &mut self.objects[slot]
+        {
+            *search_pos = 0;
+            *current = None;
+        }
+        Some(self.alloc_string(out))
     }
 
     /// Resolve a Toast text argument: a CharSequence value's string
@@ -2842,6 +3732,8 @@ impl HleHost {
                     component: None,
                     action: None,
                     extras: std::collections::BTreeMap::new(),
+                    data: None,
+                    mime_type: None,
                 };
                 Some(slot)
             }
@@ -2994,10 +3886,21 @@ impl HleHost {
             let mut component: Option<String> = None;
             let mut action: Option<String> = None;
             let mut extras = std::collections::BTreeMap::new();
+            let mut data: Option<Value> = None;
+            let mut mime_type: Option<String> = None;
             match params.first().map(|s| s.as_str()) {
                 None => {}
                 Some("Ljava/lang/String;") => {
                     action = args.get(1).and_then(|v| self.string_content(*v));
+                    // Intent(String action, Uri uri) — the 3-arg form
+                    // (action, uri, context, class) also starts here;
+                    // only the data URI is picked up.
+                    if params.len() >= 2
+                        && params[1] == "Landroid/net/Uri;"
+                    {
+                        let uri = *args.get(2)?;
+                        data = if uri == Value::Obj(0) { None } else { Some(uri) };
+                    }
                 }
                 Some("Landroid/content/Context;") => {
                     component = args.get(2).and_then(|v| self.class_descriptor(*v));
@@ -3008,11 +3911,15 @@ impl HleHost {
                             component: c,
                             action: a,
                             extras: e,
+                            data: d,
+                            mime_type: t,
                         } = &self.objects[s]
                         {
                             component = c.clone();
                             action = a.clone();
                             extras = e.clone();
+                            data = *d;
+                            mime_type = t.clone();
                         }
                     }
                 }
@@ -3024,6 +3931,8 @@ impl HleHost {
                     component,
                     action,
                     extras,
+                    data,
+                    mime_type,
                 },
             ) {
                 Some(Value::Int(0))
@@ -3164,6 +4073,107 @@ impl HleHost {
                 }
                 _ => Some(Value::Obj(0)),
             },
+            // Milestone 15: data URI and MIME type round-trip.
+            "getData" => match &self.objects[slot] {
+                HleObject::Intent { data, .. } => {
+                    Some(data.unwrap_or(Value::Obj(0)))
+                }
+                _ => Some(Value::Obj(0)),
+            },
+            "setData" => {
+                let uri = *args.get(1)?;
+                if let HleObject::Intent { data, .. } = &mut self.objects[slot] {
+                    *data = if uri == Value::Obj(0) { None } else { Some(uri) };
+                }
+                Some(recv)
+            }
+            "getType" => match &self.objects[slot] {
+                HleObject::Intent {
+                    mime_type: Some(t),
+                    ..
+                } => {
+                    let t = t.clone();
+                    Some(self.alloc_string(t))
+                }
+                _ => Some(Value::Obj(0)),
+            },
+            "setType" => {
+                let t = args.get(1).and_then(|v| self.string_content(*v));
+                if let HleObject::Intent { mime_type, .. } = &mut self.objects[slot] {
+                    *mime_type = t;
+                }
+                Some(recv)
+            }
+            "setDataAndType" => {
+                let uri = *args.get(1)?;
+                let t = args.get(2).and_then(|v| self.string_content(*v));
+                if let HleObject::Intent {
+                    data, mime_type, ..
+                } = &mut self.objects[slot]
+                {
+                    *data = if uri == Value::Obj(0) { None } else { Some(uri) };
+                    *mime_type = t;
+                }
+                Some(recv)
+            }
+            _ => None,
+        }
+    }
+
+    /// `android.net.Uri` (fork milestone 15): `parse` plus the
+    /// scheme/host/path accessors, computed from the string form.
+    /// Opaque URIs (`mailto:…`) have no path, like the real class.
+    fn try_invoke_uri(
+        &mut self,
+        method: &MethodId,
+        args: &[Value],
+    ) -> Option<Value> {
+        let name = method.name.as_str();
+        if name == "parse" {
+            let s = self.string_content(*args.first()?)?;
+            self.objects.push(HleObject::Uri(s));
+            return Some(Value::Obj(self.objects.len() as u32));
+        }
+        let recv = *args.first()?;
+        let slot = self.obj_slot(recv)?;
+        let text = match &self.objects[slot] {
+            HleObject::Uri(s) => s.clone(),
+            _ => return None,
+        };
+        match name {
+            "toString" => Some(self.alloc_string(text)),
+            "getScheme" => match text.split(':').next() {
+                Some(s) if s.len() < text.len() => {
+                    Some(self.alloc_string(s.to_string()))
+                }
+                _ => Some(Value::Obj(0)),
+            },
+            "getPath" | "getEncodedPath" => match uri_path(&text) {
+                Some(p) => Some(self.alloc_string(p)),
+                None => Some(Value::Obj(0)),
+            },
+            "getHost" => match uri_host(&text) {
+                Some(h) => Some(self.alloc_string(h)),
+                None => Some(Value::Obj(0)),
+            },
+            "getLastPathSegment" => match uri_path(&text) {
+                Some(p) => {
+                    let seg = p.rsplit('/').next().unwrap_or("").to_string();
+                    if seg.is_empty() {
+                        Some(Value::Obj(0))
+                    } else {
+                        Some(self.alloc_string(seg))
+                    }
+                }
+                None => Some(Value::Obj(0)),
+            },
+            "getSchemeSpecificPart" => {
+                let ssp = text
+                    .split_once(':')
+                    .map(|(_, rest)| rest.to_string())
+                    .unwrap_or_default();
+                Some(self.alloc_string(ssp))
+            }
             _ => None,
         }
     }
@@ -3283,6 +4293,44 @@ impl HleHost {
                     .unwrap_or_default();
                 Some(self.alloc_string(text))
             }
+            // Milestone 15: `getConfiguration` returns the host's
+            // shared Configuration object; its fields are answered
+            // by `framework_field_value`.
+            "getConfiguration" => {
+                if let Some(cfg) = self.configuration {
+                    return Some(cfg);
+                }
+                let cfg = self.alloc_instance(
+                    "Landroid/content/res/Configuration;".to_string(),
+                );
+                self.configuration = Some(cfg);
+                Some(cfg)
+            }
+            // Milestone 15 (third-party APKs): `getStringArray` /
+            // `getTextArray` resolve a `<string-array>` entry through
+            // the resource table into a real `String[]`. An unknown
+            // ID yields an empty array (real Android throws
+            // NotFoundException; see getString above).
+            "getStringArray" | "getTextArray"
+                if method.proto.parameters.first().map(|s| s.as_str()) == Some("I") =>
+            {
+                let id = args.get(1)?.as_int() as u32;
+                let items = self
+                    .resources
+                    .as_ref()
+                    .map(|r| r.string_array(id))
+                    .unwrap_or_default();
+                let mut elems = Vec::with_capacity(items.len());
+                for s in items {
+                    elems.push(self.alloc_string(s));
+                }
+                Some(
+                    self.alloc_array_elems_typed(
+                        elems,
+                        Some("Ljava/lang/String;".to_string()),
+                    ),
+                )
+            }
             _ => None,
         }
     }
@@ -3351,6 +4399,23 @@ impl HleHost {
                     _ => Some(Value::Int(if def { 1 } else { 0 })),
                 }
             }
+            // Milestone 15: getStringSet returns a real HashSet of
+            // the stored strings; when the key is absent the
+            // caller's default set is returned, as Android does.
+            "getStringSet" => {
+                let key = self.string_content(*args.get(1)?)?;
+                match self.prefs_get(&prefs_name, &key) {
+                    Some(StoredValue::StrSet(items)) => {
+                        let mut elems = Vec::with_capacity(items.len());
+                        for s in items {
+                            elems.push(self.alloc_string(s));
+                        }
+                        self.objects.push(HleObject::HashSet(elems));
+                        Some(Value::Obj(self.objects.len() as u32))
+                    }
+                    _ => Some(*args.get(2)?),
+                }
+            }
             _ => None,
         }
     }
@@ -3376,6 +4441,30 @@ impl HleHost {
         }
         let name = method.name.as_str();
         match name {
+            "putStringSet" => {
+                let key = self.string_content(*args.get(1)?)?;
+                // A null set removes the key (Android semantics);
+                // otherwise snapshot the set's strings, deduped.
+                let set_arg = *args.get(2)?;
+                let val = if set_arg == Value::Obj(0) {
+                    None
+                } else {
+                    let elems = self.collection_elements(set_arg)?;
+                    let mut items: Vec<String> = Vec::new();
+                    for e in elems {
+                        if let Some(s) = self.string_content(e) {
+                            if !items.contains(&s) {
+                                items.push(s);
+                            }
+                        }
+                    }
+                    Some(StoredValue::StrSet(items))
+                };
+                if let HleObject::PrefsEditor { staged, .. } = &mut self.objects[slot] {
+                    staged.insert(key, val);
+                }
+                Some(recv)
+            }
             "putString" | "putInt" | "putLong" | "putBoolean" | "remove" => {
                 let key = self.string_content(*args.get(1)?)?;
                 let val = match name {
@@ -3513,6 +4602,27 @@ impl HleHost {
                 self.objects.push(HleObject::AndroidResources);
                 Some(Value::Obj(self.objects.len() as u32))
             }
+            // Milestone 15: each activity owns an ActionBar object
+            // (created on first ask, like the framework's); third-
+            // party apps call setSubtitle/setCustomView on it during
+            // onCreate and would NPE on a null bar.
+            "getActionBar" => {
+                let key = match recv {
+                    Value::Obj(i) => i,
+                    _ => 0,
+                };
+                if let Some(bar) = self.action_bars.get(&key) {
+                    return Some(*bar);
+                }
+                self.objects.push(HleObject::ActionBar {
+                    title: None,
+                    subtitle: None,
+                    custom_view: None,
+                });
+                let bar = Value::Obj(self.objects.len() as u32);
+                self.action_bars.insert(key, bar);
+                Some(bar)
+            }
             "getPackageName" => {
                 let pkg = self.package_name.clone();
                 Some(self.alloc_string(pkg))
@@ -3561,18 +4671,82 @@ impl HleHost {
         }
         match name {
             "setText" => {
-                let text = args
-                    .get(1)
-                    .and_then(|v| self.string_content(*v))
-                    .unwrap_or_default();
-                if let HleObject::View { text: t, .. } = &mut self.objects[slot] {
-                    *t = Some(text);
-                }
+                // Overloads: (CharSequence), (int resId),
+                // (CharSequence, BufferType), (char[], int, int).
+                let text = if method.proto.parameters.first().map(|s| s.as_str())
+                    == Some("I")
+                {
+                    let id = args.get(1)?.as_int();
+                    self.resources
+                        .as_ref()
+                        .and_then(|r| r.string(id as u32))
+                        .unwrap_or_default()
+                } else {
+                    args.get(1)
+                        .and_then(|v| self.string_content(*v))
+                        .unwrap_or_default()
+                };
+                self.set_view_text_value(recv, &text);
                 Some(Value::Int(0))
             }
             "getText" => {
+                // An EditText's text is a live Editable (milestone
+                // 15); a plain TextView's is a snapshot CharSequence.
+                let is_edit = match &self.objects[slot] {
+                    HleObject::View { class, .. } => class.contains("EditText"),
+                    _ => false,
+                };
+                if is_edit {
+                    Some(self.editable_for(recv))
+                } else {
+                    let text = self.view_text(recv).unwrap_or_default();
+                    Some(self.alloc_string(text))
+                }
+            }
+            "length" => {
+                // TextView.length(): the UTF-16 length of the
+                // current text (milestone 15 — Editor's word-count
+                // display reads it next to the regex word count).
                 let text = self.view_text(recv).unwrap_or_default();
-                Some(self.alloc_string(text))
+                Some(Value::Int(text.encode_utf16().count() as i32))
+            }
+            "addTextChangedListener" => {
+                let watcher = *args.get(1)?;
+                if watcher != Value::Obj(0) {
+                    let key = match recv {
+                        Value::Obj(i) => i,
+                        _ => 0,
+                    };
+                    self.text_watchers.entry(key).or_default().push(watcher);
+                }
+                Some(Value::Int(0))
+            }
+            "removeTextChangedListener" => {
+                let watcher = *args.get(1)?;
+                let key = match recv {
+                    Value::Obj(i) => i,
+                    _ => 0,
+                };
+                if let Some(list) = self.text_watchers.get_mut(&key) {
+                    list.retain(|w| *w != watcher);
+                }
+                Some(Value::Int(0))
+            }
+            // View.post / postDelayed queue on the host's runnable
+            // queue (milestone 15): the delay is not modelled — the
+            // runtime drains posted runnables at the next host entry
+            // point. removeCallbacks dequeues, as on Android.
+            "post" | "postDelayed" => {
+                let r = *args.get(1)?;
+                if r != Value::Obj(0) {
+                    self.pending_runnables.push(r);
+                }
+                Some(Value::Int(1))
+            }
+            "removeCallbacks" => {
+                let r = *args.get(1)?;
+                self.pending_runnables.retain(|q| *q != r);
+                Some(Value::Int(1))
             }
             "addView" => {
                 let child = *args.get(1)?;
@@ -3645,6 +4819,19 @@ impl HleHost {
                 Some(Value::Int(0))
             }
             "getId" => Some(Value::Int(self.view_id(recv).unwrap_or(-1))),
+            // Milestone 15: every view hands out the host's shared
+            // ViewTreeObserver (real Android has one per view root;
+            // listener registration is inert here because there is
+            // no layout pass to fire it).
+            "getViewTreeObserver" => {
+                if let Some(obs) = self.view_tree_observer {
+                    return Some(obs);
+                }
+                self.objects.push(HleObject::ViewTreeObserver);
+                let obs = Value::Obj(self.objects.len() as u32);
+                self.view_tree_observer = Some(obs);
+                Some(obs)
+            }
             "findViewById" => {
                 let id = args.get(1).map(|v| v.as_int()).unwrap_or(-1);
                 Some(self.find_view_by_id(recv, id).unwrap_or(Value::Obj(0)))
@@ -4085,15 +5272,30 @@ impl HleHost {
                     }
                 }
             }
+            "matches" => {
+                // String.matches runs the real regex engine
+                // (milestone 15); before that it fell through to
+                // the generic stub and returned null.
+                let pattern = self.string_content(*args.get(1)?)?;
+                let re = crate::android::regex::Regex::compile(&pattern, 0);
+                let units: Vec<u16> = s.encode_utf16().collect();
+                Some(Value::Int(if re.matches_all(&units).is_some() {
+                    1
+                } else {
+                    0
+                }))
+            }
             "replaceAll" | "replaceFirst" => {
                 let pattern = self.string_content(*args.get(1)?)?;
                 let replacement = self.string_content(*args.get(2)?)?;
-                let out = replace_regex_lite(
-                    &s,
-                    &pattern,
-                    &replacement,
-                    name == "replaceFirst",
-                );
+                let first_only = name == "replaceFirst";
+                // Milestone 15: the real engine handles the
+                // pattern; patterns outside its subset keep the
+                // milestone-11 lite replacer.
+                let out = replace_with_engine(&s, &pattern, &replacement, first_only)
+                    .unwrap_or_else(|| {
+                        replace_regex_lite(&s, &pattern, &replacement, first_only)
+                    });
                 Some(self.alloc_string(out))
             }
             "split" => {
@@ -4657,6 +5859,23 @@ impl HleHost {
             }
         }
 
+        // java.util.Arrays statics (milestone 15): `asList` is the
+        // one third-party code reaches for constantly — it returns
+        // the fixed-size array-backed list (see ArrayBackedList).
+        // Only the reference-array form is modelled: passing a
+        // primitive array (where Java makes the array itself the
+        // single element) is not — it would expose the primitives
+        // as elements, so such a call site is vanishingly rare in
+        // real code (it is almost always a bug there too).
+        if class == "Ljava/util/Arrays;" && name == "asList" {
+            let arr = *args.first()?;
+            if self.obj_slot(arr).is_none() {
+                return None;
+            }
+            self.objects.push(HleObject::ArrayBackedList(arr));
+            return Some(Value::Obj(self.objects.len() as u32));
+        }
+
         if name == "<init>" {
             return self.collection_init(method, args);
         }
@@ -4672,6 +5891,7 @@ impl HleHost {
         if !matches!(
             self.objects[slot],
             HleObject::ArrayList(_)
+                | HleObject::ArrayBackedList(_)
                 | HleObject::HashMap(_)
                 | HleObject::HashSet(_)
                 | HleObject::LinkedList(_)
@@ -4695,31 +5915,21 @@ impl HleHost {
                 if recv == other {
                     return Some(Value::Int(1));
                 }
+                // Lists compare element-wise (AbstractList.equals),
+                // whatever their backing — ArrayList, LinkedList and
+                // the array-backed Arrays.asList view are all equal
+                // to a List with the same elements (milestone 15).
+                if let Some(mine) = self.list_elements_of(recv) {
+                    let eq = self.list_elements_of(other).is_some_and(|theirs| {
+                        mine.len() == theirs.len()
+                            && mine
+                                .iter()
+                                .zip(theirs.iter())
+                                .all(|(a, b)| self.values_equal(*a, *b))
+                    });
+                    return Some(Value::Int(if eq { 1 } else { 0 }));
+                }
                 let eq = match &self.objects[slot] {
-                    HleObject::ArrayList(e) => match self.obj_slot(other) {
-                        Some(os) => match &self.objects[os] {
-                            HleObject::ArrayList(o) => {
-                                e.len() == o.len()
-                                    && e.iter()
-                                        .zip(o.iter())
-                                        .all(|(a, b)| self.values_equal(*a, *b))
-                            }
-                            _ => false,
-                        },
-                        None => false,
-                    },
-                    HleObject::LinkedList(e) => match self.obj_slot(other) {
-                        Some(os) => match &self.objects[os] {
-                            HleObject::LinkedList(o) => {
-                                e.len() == o.len()
-                                    && e.iter()
-                                        .zip(o.iter())
-                                        .all(|(a, b)| self.values_equal(*a, *b))
-                            }
-                            _ => false,
-                        },
-                        None => false,
-                    },
                     HleObject::HashSet(e) => match self.obj_slot(other) {
                         Some(os) => match &self.objects[os] {
                             HleObject::HashSet(o) => {
@@ -4778,6 +5988,12 @@ impl HleHost {
                             acc.wrapping_mul(31).wrapping_add(self.value_hash(*v))
                         })
                     }
+                    HleObject::ArrayBackedList(arr) => {
+                        let elems = self.array_elems(*arr);
+                        elems.iter().fold(1i32, |acc, v| {
+                            acc.wrapping_mul(31).wrapping_add(self.value_hash(*v))
+                        })
+                    }
                     HleObject::HashSet(e) => e
                         .iter()
                         .fold(0i32, |acc, v| acc.wrapping_add(self.value_hash(*v))),
@@ -4803,6 +6019,9 @@ impl HleHost {
 
         match &self.objects[slot] {
             HleObject::ArrayList(_) => self.invoke_array_list(recv, method, args),
+            HleObject::ArrayBackedList(_) => {
+                self.invoke_array_backed_list(recv, method, args)
+            }
             HleObject::HashSet(_) => self.invoke_hash_set(recv, method, args),
             HleObject::HashMap(_) => self.invoke_hash_map(recv, method, args),
             HleObject::LinkedList(_) => self.invoke_linked_list(recv, method, args),
@@ -4937,6 +6156,127 @@ impl HleHost {
             String::new(),
         );
         Value::Obj(0)
+    }
+
+    /// The `java.util.Arrays$ArrayList` surface (milestone 15):
+    /// reads and `set` go through to the backing array; structural
+    /// mutators raise `UnsupportedOperationException`, as the real
+    /// fixed-size list does.
+    fn invoke_array_backed_list(
+        &mut self,
+        recv: Value,
+        method: &MethodId,
+        args: &[Value],
+    ) -> Option<Value> {
+        let name = method.name.as_str();
+        let slot = self.obj_slot(recv)?;
+        let arr = match &self.objects[slot] {
+            HleObject::ArrayBackedList(a) => *a,
+            _ => return None,
+        };
+        let elems = self.array_elems(arr);
+        match name {
+            "size" => Some(Value::Int(elems.len() as i32)),
+            "isEmpty" => Some(Value::Int(if elems.is_empty() { 1 } else { 0 })),
+            "get" => {
+                let idx = args.get(1)?.as_int();
+                match elems.get(idx as usize) {
+                    Some(v) => Some(*v),
+                    None => {
+                        self.raise_index_oob(idx, elems.len());
+                        Some(Value::Obj(0))
+                    }
+                }
+            }
+            "set" => {
+                let idx = args.get(1)?.as_int();
+                let v = *args.get(2)?;
+                match elems.get(idx as usize) {
+                    Some(old) => {
+                        let old = *old;
+                        self.array_set(arr, idx, v);
+                        Some(old)
+                    }
+                    None => {
+                        self.raise_index_oob(idx, elems.len());
+                        Some(Value::Obj(0))
+                    }
+                }
+            }
+            "indexOf" => {
+                let target = *args.get(1)?;
+                let pos = elems.iter().position(|x| self.values_equal(*x, target));
+                Some(Value::Int(pos.map(|i| i as i32).unwrap_or(-1)))
+            }
+            "lastIndexOf" => {
+                let target = *args.get(1)?;
+                let pos = elems.iter().rposition(|x| self.values_equal(*x, target));
+                Some(Value::Int(pos.map(|i| i as i32).unwrap_or(-1)))
+            }
+            "contains" => {
+                let target = *args.get(1)?;
+                let found = elems.iter().any(|x| self.values_equal(*x, target));
+                Some(Value::Int(if found { 1 } else { 0 }))
+            }
+            "containsAll" => {
+                let other = self.collection_elements(*args.get(1)?)?;
+                let all = other
+                    .iter()
+                    .all(|t| elems.iter().any(|x| self.values_equal(*x, *t)));
+                Some(Value::Int(if all { 1 } else { 0 }))
+            }
+            "iterator" | "listIterator" => {
+                Some(self.alloc_iterator(IterSource::ListOf(recv)))
+            }
+            "toArray" => {
+                if method.proto.parameters.is_empty() {
+                    Some(self.alloc_array_elems_typed(
+                        elems,
+                        Some("Ljava/lang/Object;".to_string()),
+                    ))
+                } else {
+                    // toArray(T[]): fill the given array when it is
+                    // big enough (null-terminating after the last
+                    // element, per the Collection contract), else
+                    // allocate one of the same component type.
+                    let target = *args.get(1)?;
+                    if (self.array_len(target).unwrap_or(0) as usize) >= elems.len() {
+                        for (i, e) in elems.iter().enumerate() {
+                            self.array_set(target, i as i32, *e);
+                        }
+                        if (self.array_len(target).unwrap_or(0) as usize) > elems.len() {
+                            self.array_set(target, elems.len() as i32, Value::Obj(0));
+                        }
+                        Some(target)
+                    } else {
+                        let comp = self.array_component(target);
+                        Some(self.alloc_array_elems_typed(elems, comp))
+                    }
+                }
+            }
+            "sort" => {
+                // List.sort(null) is natural ordering; a real
+                // Comparator needs DEX dispatch (not modelled — the
+                // call falls through to the stub, as documented).
+                let cmp = args.get(1).copied().unwrap_or(Value::Obj(0));
+                if cmp != Value::Obj(0) {
+                    return None;
+                }
+                let mut sorted = elems;
+                sorted.sort_by(|a, b| self.natural_cmp(*a, *b));
+                self.list_replace_all(recv, sorted);
+                Some(Value::Int(0))
+            }
+            "add" | "addAll" | "remove" | "removeAll" | "retainAll" | "clear"
+            | "removeIf" | "replaceAll" => {
+                self.raise_exception(
+                    "Ljava/lang/UnsupportedOperationException;",
+                    String::new(),
+                );
+                Some(Value::Int(0))
+            }
+            _ => None,
+        }
     }
 
     fn invoke_array_list(
@@ -5846,6 +7186,9 @@ impl HleHost {
             HleObject::ArrayList(e) | HleObject::HashSet(e) | HleObject::LinkedList(e) => {
                 e.len()
             }
+            HleObject::ArrayBackedList(arr) => {
+                self.array_len(*arr).unwrap_or(0) as usize
+            }
             HleObject::HashMap(p) | HleObject::TreeMap(p) => p.len(),
             _ => 0,
         }
@@ -5861,6 +7204,9 @@ impl HleHost {
                     HleObject::ArrayList(e)
                     | HleObject::HashSet(e)
                     | HleObject::LinkedList(e) => e.get(idx).copied(),
+                    HleObject::ArrayBackedList(arr) => {
+                        self.array_get(*arr, idx as i32)
+                    }
                     _ => None,
                 }
             }
@@ -5941,6 +7287,18 @@ impl HleHost {
                 Some(elem)
             }
             "remove" => {
+                // The Arrays.asList view's iterator cannot remove
+                // (fixed-size list) — real Java throws
+                // UnsupportedOperationException (milestone 15).
+                if self.obj_slot(source.backing()).is_some_and(|s| {
+                    matches!(self.objects[s], HleObject::ArrayBackedList(_))
+                }) {
+                    self.raise_exception(
+                        "Ljava/lang/UnsupportedOperationException;",
+                        String::new(),
+                    );
+                    return Some(Value::Int(0));
+                }
                 match last_ret {
                     None => {
                         self.raise_exception(
@@ -7183,6 +8541,32 @@ fn char_text(n: i32) -> String {
 /// in an invoke into one 64-bit value. The VM has no wide `Value` yet, so
 /// HLE entry points that take a wide parameter reassemble it at the
 /// boundary instead of reading only the low half.
+/// The path of a hierarchical URI string (`scheme://auth/path`),
+/// without the query/fragment. `None` for opaque URIs.
+fn uri_path(text: &str) -> Option<String> {
+    let rest = text.split_once("://")?.1;
+    let path_start = rest.find('/')?;
+    let path = &rest[path_start..];
+    let end = path
+        .find(['?', '#'])
+        .unwrap_or(path.len());
+    Some(path[..end].to_string())
+}
+
+/// The host of a hierarchical URI string's authority
+/// (`scheme://user@host:port/path`), without userinfo/port.
+fn uri_host(text: &str) -> Option<String> {
+    let rest = text.split_once("://")?.1;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let host_port = authority.rsplit('@').next()?;
+    let host = host_port.split(':').next()?;
+    if host.is_empty() {
+        None
+    } else {
+        Some(host.to_string())
+    }
+}
+
 fn wide_pair(args: &[Value], start: usize) -> i64 {
     let lo = args.get(start).map(|v| v.as_int()).unwrap_or(0);
     let hi = args.get(start + 1).map(|v| v.as_int()).unwrap_or(0);
@@ -8001,6 +9385,150 @@ fn split_java(text: &str, pattern: &str, limit: i32) -> Vec<String> {
 /// Java `String.replaceAll` / `replaceFirst` over the regex-lite
 /// subset. The replacement is literal except that `\\` and `\$`
 /// unescape (group references are not interpreted — documented).
+/// Expand a Java regex replacement string against a match: `$n`
+/// group references (a non-participating or missing group expands
+/// to nothing) and `\` escapes (the next character is literal)
+/// (fork milestone 15, shared by `Matcher.replaceAll` and
+/// `String.replaceAll`).
+fn expand_replacement(
+    replacement: &str,
+    text: &[u16],
+    m: &crate::android::regex::Match,
+) -> String {
+    let chars: Vec<char> = replacement.chars().collect();
+    let mut out = String::new();
+    let mut i = 0;
+    while i < chars.len() {
+        match chars[i] {
+            '\\' => {
+                if i + 1 < chars.len() {
+                    out.push(chars[i + 1]);
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            '$' => {
+                let mut j = i + 1;
+                let mut num: usize = 0;
+                let mut any = false;
+                while j < chars.len() && chars[j].is_ascii_digit() {
+                    num = num * 10 + (chars[j] as usize - '0' as usize);
+                    any = true;
+                    j += 1;
+                }
+                if any {
+                    if let Some(Some((s, e))) = m.caps.get(num) {
+                        out.push_str(&String::from_utf16_lossy(&text[*s..*e]));
+                    }
+                    i = j;
+                } else {
+                    out.push('$');
+                    i += 1;
+                }
+            }
+            c => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
+/// Replace every (or the first) match of `re` in `units`,
+/// expanding the replacement per match — the shared core of
+/// `Matcher.replaceAll` / `String.replaceAll` (milestone 15).
+fn regex_replace(
+    units: &[u16],
+    re: &crate::android::regex::Regex,
+    replacement: &str,
+    first_only: bool,
+) -> String {
+    let mut out = String::new();
+    let mut index = 0usize;
+    let mut search = 0usize;
+    loop {
+        let Some(m) = re.find_from(units, search) else {
+            break;
+        };
+        out.push_str(&String::from_utf16_lossy(&units[index..m.start]));
+        out.push_str(&expand_replacement(replacement, units, &m));
+        index = m.end;
+        if first_only {
+            break;
+        }
+        search = if m.end > m.start { m.end } else { m.end + 1 };
+    }
+    out.push_str(&String::from_utf16_lossy(&units[index..]));
+    out
+}
+
+/// `String.replaceAll` / `replaceFirst` through the real regex
+/// engine (milestone 15); `None` when the pattern is outside the
+/// engine's subset, so the caller falls back to the milestone-11
+/// lite replacer.
+fn replace_with_engine(
+    text: &str,
+    pattern: &str,
+    replacement: &str,
+    first_only: bool,
+) -> Option<String> {
+    let re = crate::android::regex::Regex::compile(pattern, 0);
+    if !re.supported() {
+        return None;
+    }
+    let units: Vec<u16> = text.encode_utf16().collect();
+    Some(regex_replace(&units, &re, replacement, first_only))
+}
+
+/// `java.util.regex.Pattern.split` (milestone 15): a faithful
+/// port of the JDK algorithm — limit > 0 caps the piece count
+/// (the last piece keeps the unsplit remainder), limit == 0
+/// drops trailing empty pieces (possibly all of them), limit < 0
+/// keeps them; a zero-width match at the very start never yields
+/// a leading empty piece, and when no piece was cut (`index`
+/// never moved) the whole input is the single piece.
+fn regex_split(
+    units: &[u16],
+    re: &crate::android::regex::Regex,
+    limit: i32,
+) -> Vec<String> {
+    let mut pieces: Vec<String> = Vec::new();
+    let mut index = 0usize;
+    let mut search = 0usize;
+    let match_limited = limit > 0;
+    while search <= units.len() {
+        let Some(m) = re.find_from(units, search) else {
+            break;
+        };
+        // Advance exactly like Matcher.find does after a match.
+        search = if m.end > m.start { m.end } else { m.end + 1 };
+        if !match_limited || (pieces.len() as i32) < limit - 1 {
+            if index == 0 && m.start == 0 && m.end == 0 {
+                continue;
+            }
+            pieces.push(String::from_utf16_lossy(&units[index..m.start]));
+            index = m.end;
+        } else if pieces.len() as i32 == limit - 1 {
+            pieces.push(String::from_utf16_lossy(&units[index..]));
+            index = m.end;
+        }
+    }
+    if index == 0 {
+        return vec![String::from_utf16_lossy(units)];
+    }
+    if !match_limited || (pieces.len() as i32) < limit {
+        pieces.push(String::from_utf16_lossy(&units[index..]));
+    }
+    if limit == 0 {
+        while pieces.last().is_some_and(|p| p.is_empty()) {
+            pieces.pop();
+        }
+    }
+    pieces
+}
+
 fn replace_regex_lite(
     text: &str,
     pattern: &str,
