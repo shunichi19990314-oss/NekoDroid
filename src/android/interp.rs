@@ -1717,6 +1717,16 @@ impl Vm {
             ("Landroid/widget/Toast;", "LENGTH_SHORT") => 0,
             ("Landroid/widget/Toast;", "LENGTH_LONG") => 1,
             ("Landroid/content/Context;", "MODE_PRIVATE") => 0,
+            // DialogInterface button codes (milestone 12): dialog
+            // listeners switch on these, and `click_dialog` delivers
+            // them, so they must read as the real constants.
+            ("Landroid/content/DialogInterface;", "BUTTON_POSITIVE") => -1,
+            ("Landroid/content/DialogInterface;", "BUTTON_NEGATIVE") => -2,
+            ("Landroid/content/DialogInterface;", "BUTTON_NEUTRAL") => -3,
+            ("Landroid/app/AlertDialog;", "BUTTON_POSITIVE") => -1,
+            ("Landroid/app/AlertDialog;", "BUTTON_NEGATIVE") => -2,
+            ("Landroid/app/AlertDialog;", "BUTTON_NEUTRAL") => -3,
+            ("Landroid/R$layout;", "simple_list_item_1") => 0x0109_000a,
             ("Landroid/view/View;", "VISIBLE") => 0,
             ("Landroid/view/View;", "INVISIBLE") => 4,
             ("Landroid/view/View;", "GONE") => 8,
@@ -2339,6 +2349,60 @@ impl Vm {
         true
     }
 
+    /// Call `toString()` on `recv` from the host and return the
+    /// resulting string — but only when a DEX class in the receiver's
+    /// hierarchy actually overrides it (fork milestone 12). Used by
+    /// the runtime to render `ListView` rows for app-defined item
+    /// types: HLE code cannot run DEX synchronously, so the
+    /// resolution happens here, between batches, and the result is
+    /// cached on the host (`HleHost::row_texts`). Returns `None`
+    /// when the class does not override `toString` (the caller then
+    /// uses the default `Class@hash` rendering), when the receiver
+    /// has no DEX class, or when the override throws — a throwing
+    /// `toString` would crash a real render pass; here it degrades
+    /// to the default rendering and the halt state is cleared, so
+    /// row resolution can never take the app down.
+    pub fn call_to_string(&mut self, recv: Value) -> Option<String> {
+        let class = self.host.class_of(recv)?;
+        let probe = crate::android::dex::MethodId {
+            class: class.clone(),
+            proto: crate::android::dex::ProtoId {
+                shorty: "L".to_string(),
+                return_type: "Ljava/lang/String;".to_string(),
+                parameters: Vec::new(),
+            },
+            name: "toString".to_string(),
+        };
+        let em = self.resolve_dispatch(&class, &probe)?;
+        let code = em.code.clone()?;
+        if em.access_flags & 0x0400 != 0 {
+            return None; // abstract declaration only — no override body
+        }
+        // The defining class must be a DEX class of the app (any
+        // framework toString is HLE territory, already covered by
+        // the host's value_of_string).
+        let defining = self.dex.methods.get(em.method_idx as usize)?.class.clone();
+        if defining == "Ljava/lang/Object;" {
+            return None;
+        }
+        if self.push_frame(em.method_idx, code, &[recv], 0).is_err() {
+            return None;
+        }
+        self.halted = false;
+        self.halt_reason = None;
+        let _ = self.run_batch(100_000);
+        if self.halt_reason.is_some() {
+            // The override threw (or hit an unsupported op): swallow
+            // it — rendering must not crash — and restore the idle
+            // halted state the caller expects between batches.
+            self.halt_reason = None;
+            self.halted = true;
+            return None;
+        }
+        let result = self.result;
+        self.host.string_content(result)
+    }
+
     fn reg(&self, frame_idx: usize, idx: u32) -> Result<Value> {
         self.stack
             .get(frame_idx)
@@ -2564,6 +2628,17 @@ fn builtin_parent(class: &str) -> Option<&'static str> {
         "Landroid/widget/EditText;" => "Landroid/widget/TextView;",
         "Landroid/widget/LinearLayout;" => "Landroid/view/ViewGroup;",
         "Landroid/widget/FrameLayout;" => "Landroid/view/ViewGroup;",
+        // List widget chain (milestone 12): setAdapter lives on
+        // AbsListView, so hierarchy walks from a ListView receiver
+        // must pass through it and AdapterView to ViewGroup.
+        "Landroid/widget/ListView;" => "Landroid/widget/AbsListView;",
+        "Landroid/widget/AbsListView;" => "Landroid/widget/AdapterView;",
+        "Landroid/widget/AdapterView;" => "Landroid/view/ViewGroup;",
+        "Landroid/widget/ArrayAdapter;" => "Landroid/widget/BaseAdapter;",
+        "Landroid/widget/BaseAdapter;" => "Ljava/lang/Object;",
+        "Landroid/app/AlertDialog;" => "Landroid/app/Dialog;",
+        "Landroid/app/Dialog;" => "Ljava/lang/Object;",
+        "Landroid/app/AlertDialog$Builder;" => "Ljava/lang/Object;",
         "Landroid/os/Bundle;" => "Ljava/lang/Object;",
         _ => return None,
     })
@@ -2630,6 +2705,20 @@ fn builtin_interfaces(class: &str) -> &'static [&'static str] {
         "Ljava/util/AbstractCollection;" => &["Ljava/util/Collection;"],
         "Ljava/util/AbstractSet;" => &["Ljava/util/Set;"],
         "Ljava/util/AbstractMap;" => &["Ljava/util/Map;"],
+        // Widget adapter/dialog types (milestone 12).
+        "Landroid/widget/ArrayAdapter;" => &[
+            "Landroid/widget/ListAdapter;",
+            "Landroid/widget/SpinnerAdapter;",
+            "Landroid/widget/Filterable;",
+        ],
+        "Landroid/widget/BaseAdapter;" => &[
+            "Landroid/widget/ListAdapter;",
+            "Landroid/widget/SpinnerAdapter;",
+        ],
+        "Landroid/widget/ListAdapter;" => &["Landroid/widget/Adapter;"],
+        "Landroid/widget/SpinnerAdapter;" => &["Landroid/widget/Adapter;"],
+        "Landroid/app/AlertDialog;" => &["Landroid/content/DialogInterface;"],
+        "Landroid/app/Dialog;" => &["Landroid/content/DialogInterface;"],
         _ => &[],
     }
 }
@@ -2653,6 +2742,12 @@ fn builtin_is_interface(class: &str) -> bool {
             | "Ljava/util/ListIterator;"
             | "Ljava/util/Iterable;"
             | "Ljava/util/RandomAccess;"
+            | "Landroid/widget/Adapter;"
+            | "Landroid/widget/ListAdapter;"
+            | "Landroid/widget/SpinnerAdapter;"
+            | "Landroid/widget/Filterable;"
+            | "Landroid/content/DialogInterface;"
+            | "Landroid/widget/AdapterView$OnItemClickListener;"
     )
 }
 

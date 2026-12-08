@@ -2,7 +2,35 @@
 
 NekoDroid's browser APK path is a constrained HLE Dalvik runner. It is not full Android.
 
-## Supported now (Milestone 11)
+## Supported now (Milestone 12)
+
+| APK | Notes |
+|-----|-------|
+| `testdata/real-list.apk` | **A seventh real APK built with the Android SDK toolchain** (sources in `examples/real-list/`; javac at `-source 8`, stated in its README). A notes list: the XML layout's `ListView` is bound to an `ArrayAdapter` constructed over the activity's own `ArrayList` (the adapter writes through to that list). Launch renders `Notes` / `Deleted: 0` / one line per note. Tapping row 1 delivers `onItemClick` and opens an `AlertDialog` built with the fluent `Builder` — rendered as appended text lines (`[dialog] Delete note` / `Delete this note?` / `[Delete] [Cancel]`). Cancel (listener-less negative button) leaves everything unchanged; Delete removes the note from the backing list, the rows re-render and the counter reads `Deleted: 1`. Verified by the Rust test `real_list_apk_lists_notes_and_deletes_via_dialog` |
+
+Milestone 12 adds the **list-shaped framework layer**:
+`android.widget.ArrayAdapter` as a real object (constructors over
+a `List` — with write-through to the list's live storage — over
+an array, or empty; `add`/`addAll`/`insert`/`remove`/`clear`/
+`getCount`/`getItem`/`getItemId`/`getPosition`/
+`notifyDataSetChanged`), `ListView` row rendering (one text line
+per item; an app item's DEX `toString()` override is resolved by
+the runtime between batches and cached), item-click delivery
+(`AppRuntime::click_item` → `onItemClick(parent, view, position,
+id)` in DEX), and `AlertDialog`/`AlertDialog$Builder` with real
+builder state, text-line rendering while shown, and button/item
+click delivery (`click_dialog(which)`, `BUTTON_*` codes or item
+index) followed by dismissal. Honest limits: row rendering is
+text/`toString()`-based — the adapter's row layout resource is
+accepted but never inflated, and a purely DEX-implemented
+`BaseAdapter` subclass does not render rows (an `ArrayAdapter`
+subclass works for the data surface, but its DEX overrides are
+not consulted and its reported class is `ArrayAdapter`); dialog
+`getButton` is not modelled, `setItems` supports the
+`CharSequence[]` form only, and dialogs render as appended text
+lines, not an overlay.
+
+## Supported before (Milestone 11)
 
 | APK | Notes |
 |-----|-------|

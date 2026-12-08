@@ -27,6 +27,9 @@ import init, {
   hle_logs,
   hle_content_text,
   hle_click,
+  hle_click_item,
+  hle_dialog,
+  hle_click_dialog,
   hle_back,
   hle_last_toast,
   run_dalvik_batch,
@@ -1374,6 +1377,78 @@ async function main() {
       };
       showToast();
       apkBody.appendChild(toast);
+      // Milestone 12: dialogs. While the app shows an AlertDialog,
+      // it renders here as a small panel with one button per dialog
+      // button (items dialogs get one button per item); clicking
+      // delivers DialogInterface.OnClickListener in the VM and
+      // dismisses, as in Android.
+      const dialogBox = document.createElement('div');
+      dialogBox.className = 'apk-hle-dialog';
+      dialogBox.style.cssText =
+        'margin: 0 12px 12px; padding: 10px 12px; border: 1px solid rgba(128,128,128,0.5); border-radius: 10px; display: none;';
+      const showDialog = () => {
+        const raw = hle_dialog();
+        if (!raw) {
+          dialogBox.style.display = 'none';
+          dialogBox.replaceChildren();
+          return;
+        }
+        let d: {
+          title: string | null;
+          message: string | null;
+          items: string[] | null;
+          buttons: { which: number; label: string }[];
+        };
+        try {
+          d = JSON.parse(raw);
+        } catch {
+          dialogBox.style.display = 'none';
+          return;
+        }
+        dialogBox.replaceChildren();
+        const head = document.createElement('div');
+        head.style.cssText = 'font-weight: 600; margin-bottom: 4px;';
+        head.textContent = d.title ?? '(dialog)';
+        dialogBox.appendChild(head);
+        if (d.message) {
+          const msg = document.createElement('div');
+          msg.style.cssText = 'margin-bottom: 8px; white-space: pre-wrap;';
+          msg.textContent = d.message;
+          dialogBox.appendChild(msg);
+        }
+        const row = document.createElement('div');
+        const clickWhich = (which: number, label: string) => {
+          const ok = hle_click_dialog(which);
+          apkLogcat.textContent = hle_logs() || '(no logcat)';
+          pre.textContent = hle_content_text() || '(app set no content view)';
+          showToast();
+          showDialog();
+          addLog(
+            ok ? `Dialog "${label}" delivered (HLE)` : `Dialog "${label}": not delivered`,
+            ok ? 'success' : 'system',
+          );
+        };
+        (d.items ?? []).forEach((item, i) => {
+          const b = document.createElement('button');
+          b.type = 'button';
+          b.textContent = item;
+          b.style.cssText = 'margin: 0 8px 6px 0; padding: 6px 14px; cursor: pointer; display: block;';
+          b.addEventListener('click', () => clickWhich(i, item));
+          dialogBox.appendChild(b);
+        });
+        d.buttons.forEach(({ which, label }) => {
+          const b = document.createElement('button');
+          b.type = 'button';
+          b.textContent = label;
+          b.style.cssText = 'margin: 0 8px 0 0; padding: 6px 14px; cursor: pointer;';
+          b.addEventListener('click', () => clickWhich(which, label));
+          row.appendChild(b);
+        });
+        dialogBox.appendChild(row);
+        dialogBox.style.display = '';
+      };
+      showDialog();
+      apkBody.appendChild(dialogBox);
       // Milestone 7: click delivery. The HLE content view is text,
       // so the demo offers one "Tap button" control: it delivers a
       // click to the first view with an OnClickListener (View.NO_ID
@@ -1387,12 +1462,43 @@ async function main() {
         apkLogcat.textContent = hle_logs() || '(no logcat)';
         pre.textContent = hle_content_text() || '(app set no content view)';
         showToast();
+        showDialog();
         addLog(
           ok ? 'Tap delivered to the app\u2019s OnClickListener (HLE)' : 'Tap: no clickable view in the HLE content',
           ok ? 'success' : 'system',
         );
       });
       apkBody.appendChild(tap);
+      // Milestone 12: ListView row taps. The content is text, so a
+      // row is tapped by index: this delivers onItemClick to the
+      // first list with an adapter (View.NO_ID targeting, like the
+      // Tap button) and re-renders — including any dialog the
+      // handler opened.
+      const rowTap = document.createElement('span');
+      const rowIdx = document.createElement('input');
+      rowIdx.type = 'number';
+      rowIdx.value = '0';
+      rowIdx.min = '0';
+      rowIdx.style.cssText = 'width: 3.5em; margin: 0 6px 12px 0; padding: 6px;';
+      const rowBtn = document.createElement('button');
+      rowBtn.type = 'button';
+      rowBtn.textContent = 'Tap row';
+      rowBtn.style.cssText = 'margin: 0 12px 12px 0; padding: 6px 14px; cursor: pointer;';
+      rowBtn.addEventListener('click', () => {
+        const pos = parseInt(rowIdx.value || '0', 10) || 0;
+        const ok = hle_click_item(-1, pos);
+        apkLogcat.textContent = hle_logs() || '(no logcat)';
+        pre.textContent = hle_content_text() || '(app set no content view)';
+        showToast();
+        showDialog();
+        addLog(
+          ok ? `Row ${pos} tap delivered to OnItemClickListener (HLE)` : `Row ${pos}: no list listener in the HLE content`,
+          ok ? 'success' : 'system',
+        );
+      });
+      rowTap.appendChild(rowBtn);
+      rowTap.appendChild(rowIdx);
+      apkBody.appendChild(rowTap);
       // Milestone 9: activity navigation. When the app starts a
       // second activity (startActivity), the stage shows the new
       // screen; "Back" finishes it and restores the covered one.
@@ -1405,6 +1511,7 @@ async function main() {
         apkLogcat.textContent = hle_logs() || '(no logcat)';
         pre.textContent = hle_content_text() || '(app set no content view)';
         showToast();
+        showDialog();
         addLog(
           ok ? 'Back: returned to the previous activity (HLE)' : 'Back: already at the root activity',
           ok ? 'success' : 'system',

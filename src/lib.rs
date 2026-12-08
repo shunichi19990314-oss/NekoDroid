@@ -726,6 +726,98 @@ pub fn hle_click(view_id: i32) -> bool {
     })
 }
 
+/// Deliver a row tap to a `ListView` in the HLE session's content
+/// tree (milestone 12): the list is found by resource ID, or — for
+/// -1 (`View.NO_ID`) — is the first list with an adapter. The
+/// app's `OnItemClickListener` runs in the VM; a dialog it opens
+/// (e.g. a delete confirmation) is visible via `hle_dialog` and in
+/// `hle_content_text`. Returns true when a listener was invoked.
+#[wasm_bindgen]
+pub fn hle_click_item(view_id: i32, position: i32) -> bool {
+    HLE_RT.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        match borrow.as_mut() {
+            Some(rt) => {
+                let ok = rt.click_item(view_id, position);
+                log(&format!(
+                    "HLE click_item(view_id={view_id}, position={position}) dispatched={ok}"
+                ));
+                ok
+            }
+            None => false,
+        }
+    })
+}
+
+/// The HLE session's currently shown dialog (milestone 12) as
+/// JSON: `{"title":…,"message":…,"items":[…],"buttons":[{"which":
+/// -1,"label":"Delete"},…]}`, or an empty string when no dialog is
+/// shown. The dialog's lines also appear at the end of
+/// `hle_content_text`.
+#[wasm_bindgen]
+pub fn hle_dialog() -> String {
+    HLE_RT.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .and_then(|rt| {
+                let dialog = rt.current_dialog()?;
+                let data = rt.vm.host.dialog_data(dialog)?;
+                let esc = |s: &str| {
+                    s.replace('\\', "\\\\")
+                        .replace('"', "\\\"")
+                        .replace('\n', "\\n")
+                };
+                let opt = |o: &Option<String>| match o {
+                    Some(s) => format!("\"{}\"", esc(s)),
+                    None => "null".to_string(),
+                };
+                let items = data
+                    .items
+                    .as_ref()
+                    .map(|items| {
+                        let parts: Vec<String> =
+                            items.iter().map(|i| format!("\"{}\"", esc(i))).collect();
+                        format!("[{}]", parts.join(","))
+                    })
+                    .unwrap_or_else(|| "null".to_string());
+                let buttons: Vec<String> = data
+                    .buttons
+                    .iter()
+                    .map(|b| format!("{{\"which\":{},\"label\":\"{}\"}}", b.which, esc(&b.label)))
+                    .collect();
+                Some(format!(
+                    "{{\"title\":{},\"message\":{},\"items\":{},\"buttons\":[{}]}}",
+                    opt(&data.title),
+                    opt(&data.message),
+                    items,
+                    buttons.join(",")
+                ))
+            })
+            .unwrap_or_default()
+    })
+}
+
+/// Click the HLE session's shown dialog (milestone 12): `which`
+/// is a `DialogInterface.BUTTON_*` code (-1 positive, -2 negative,
+/// -3 neutral) or, for an items dialog, the item index. The
+/// listener runs in the VM and the dialog dismisses, as in
+/// Android. Returns false when no dialog is shown or the dialog
+/// has no such button/item.
+#[wasm_bindgen]
+pub fn hle_click_dialog(which: i32) -> bool {
+    HLE_RT.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        match borrow.as_mut() {
+            Some(rt) => {
+                let ok = rt.click_dialog(which);
+                log(&format!("HLE click_dialog(which={which}) dispatched={ok}"));
+                ok
+            }
+            None => false,
+        }
+    })
+}
+
 /// Press Back in the HLE session (milestone 9): finish the top
 /// activity and restore the covered activity's view tree. Returns
 /// false at the root activity. Inspect `hle_logs` and

@@ -806,3 +806,108 @@ finishing; the clean rerun passes — noted for honesty).
 - Implicit-intent resolution, launch modes, `onStart`/`onStop`/
   `onDestroy`, disk-persisted SharedPreferences, layout
   geometry — unchanged from the milestone-10 list.
+
+## Milestone 12 — ListView + ArrayAdapter + AlertDialog
+
+The list-shaped framework layer. Before this milestone a `ListView`
+rendered nothing (its rows are not child views), an `ArrayAdapter`
+fell through to stub-success, and `AlertDialog.Builder` chains
+returned 0 — so the single most common Android screen shape, a
+list with a confirmation dialog, was beyond the runner.
+
+- **`ArrayAdapter` as a real HLE object** (`HleHost::try_invoke_adapter`):
+  the `(Context, int)`, `(Context, int, int)`, `(Context, int, T[])`
+  and `(Context, int, List)` constructors. Over a `List` the
+  adapter keeps the live reference and **writes through** —
+  `adapter.add(...)` is visible through the app's own list
+  reference and vice versa, as in Android; over an array it owns a
+  copy. The data surface (`add`/`addAll`/`insert`/`remove`/
+  `clear`/`getCount`/`getItem`/`getItemId`/`getPosition`/
+  `isEmpty`/`getContext`/`notifyDataSetChanged`) is real, with a
+  catchable `IndexOutOfBoundsException` from `getItem`/`insert`
+  out of range; `getView` materialises a `TextView` carrying the
+  row text for the rare direct call. The row-layout resource
+  argument (`android.R.layout.simple_list_item_1`) is accepted and
+  ignored: rows render as text. Dispatch is by receiver kind, so
+  `ListAdapter`/`BaseAdapter`/subclass references land here.
+  Documented limits: an app `ArrayAdapter` subclass is converted
+  to the HLE object by the superclass `<init>`, so its reported
+  class is `ArrayAdapter` and its DEX overrides are not consulted;
+  a purely DEX-implemented `BaseAdapter` renders no rows.
+- **`ListView` rendering + item clicks**: the view object gained
+  `adapter` and `on_item_click` fields; the hierarchy table now
+  walks `ListView → AbsListView → AdapterView → ViewGroup`, so
+  `setAdapter` (declared on `AbsListView`) resolves from any
+  reference shape. The text renderer emits one line per adapter
+  item at the list's tree position. Row text is the item's
+  `toString()`: Strings and boxed values render natively; for
+  app-defined items the **runtime** resolves a DEX `toString()`
+  override between batches (`Vm::call_to_string` — HLE cannot run
+  DEX synchronously) and caches it in `HleHost::row_texts`,
+  invalidated per item by `notifyDataSetChanged`; no override →
+  the default `Class@hash` shape; a throwing override degrades to
+  the default instead of crashing the render. `AppRuntime::
+  click_item(view_id, position)` (wasm `hle_click_item`) delivers
+  `onItemClick(parent, view, position, id)` through virtual
+  dispatch — the `view` is a lightweight `TextView` carrying the
+  row text, `id` is the position-based `getItemId`.
+- **`AlertDialog` + `AlertDialog$Builder`**: builder setters
+  accumulate real `DialogData` and return the builder for
+  chaining (`setTitle`/`setMessage` in CharSequence and
+  string-resource forms; the three button setters with listeners,
+  `null` listener included; `setItems(CharSequence[])`;
+  `setCancelable`; cancel/dismiss/icon/view setters accepted and
+  ignored). `create()` copies state into a dialog object;
+  `show()` records it on the host (`HleHost::current_dialog`).
+  While shown, the dialog renders as lines appended to the
+  content text — `[dialog] <title>`, message, item rows,
+  `[Label] [Label]` — and the demo shows a panel with real
+  buttons (`hle_dialog` / `hle_click_dialog` exports).
+  `AppRuntime::click_dialog(which)` dispatches
+  `DialogInterface.OnClickListener.onClick(dialog, which)` into
+  DEX (BUTTON_* codes −1/−2/−3, now also in the framework
+  `sget` constant table, or an item index for items dialogs) and
+  then dismisses — Android's order. Not modelled: `getButton`,
+  `setItems(int)`, cancel/dismiss callbacks, overlay geometry.
+  One latent bug fixed on the way: dialog/view listener
+  arguments written by `const/4 0` arrive as `Value::Int(0)`, not
+  `Obj(0)` — a shared `is_null_ref` now identifies both, where
+  the milestone-12 code (and the view listener setters) compare
+  for null.
+- **The seventh real APK** (`examples/real-list/` →
+  `testdata/real-list.apk`, 12,780 bytes; javac `-source 8`): a
+  notes list — header + counter `TextView`s and a `ListView` in
+  XML, an `ArrayAdapter` over the activity's own `ArrayList`,
+  row taps opening the delete-confirmation dialog. The test
+  `real_list_apk_lists_notes_and_deletes_via_dialog` asserts the
+  full arc: launch → `Notes\nDeleted: 0\nBuy milk\nCall mom\nRead book`;
+  tap row 1 → dialog lines appended; Cancel (-2,
+  listener-less) → unchanged; tap row 1 → Delete (-1) → the note
+  is removed from the backing list, rows re-render, counter
+  `Deleted: 1`, dialog dismissed. Two new HLE unit tests cover
+  the adapter data surface (write-through both directions, array
+  copy semantics, the out-of-range raise) and builder/items
+  dialog state; a new fixture (`build_note_dex`) proves the
+  DEX-`toString` row path end to end (`Note: milk` composed in
+  DEX). The six existing real-APK tests pass unchanged.
+
+Tests: `cargo test --lib` **229 → 233 passing**; `npm run build`
+passes (the demo gained the dialog panel and a Tap-row control).
+
+### Next (milestone 13 candidates)
+
+- Array component-type tracking for `instance-of`/`check-cast`.
+- `invoke-polymorphic` and `const-method-handle`/
+  `const-method-type` execution, if a real APK ever demands
+  them here.
+- A DEX-implemented `BaseAdapter` row path (getCount/getItem/
+  getView driven through the VM between batches), if a real APK
+  demands it.
+- `java.util.LinkedList` / `TreeMap` / `TreeSet`,
+  `StringBuilder` insert/delete/reverse, if a real APK demands
+  them.
+- Menus, `getSystemService`, dialog `getButton` — the next
+  framework stubs real APKs ask for.
+- Implicit-intent resolution, launch modes, `onStart`/`onStop`/
+  `onDestroy`, disk-persisted SharedPreferences, layout
+  geometry — unchanged from the milestone-11 list.

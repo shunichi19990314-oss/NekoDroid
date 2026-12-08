@@ -360,14 +360,107 @@ constantly; previously all of it fell through to stub-success
   `21 x2 = 42`, no toast; type `abc`, click → toast
   `Not a number: abc`, summary unchanged, no halt.
 
-Still missing (milestone 12 candidates): `ListView` +
-`ArrayAdapter` with item-click delivery, `AlertDialog`, array
-component-type tracking for `instance-of`/`check-cast`,
-`invoke-polymorphic`, `const-method-handle`/`const-method-type`
-execution, `java.util.LinkedList` / `TreeMap` / `TreeSet`,
-`StringBuilder` insert/delete/reverse, layout geometry (the
-inflater is text-only), implicit-intent resolution, launch modes
+## Milestone 12 — ListView + ArrayAdapter + AlertDialog
+
+Not opcode work either: the list-shaped framework layer ordinary
+apps reach for after the core library.
+
+- [x] **`android.widget.ArrayAdapter`** as a real object:
+  constructors `(Context, int)`, `(Context, int, int)`,
+  `(Context, int, T[])` and `(Context, int, List)` (plus the
+  4-arg text-view-resource forms). Constructed over a `List`, the
+  adapter **writes through** to the list's live storage, exactly
+  like Android's reference-keeping adapter; over an array it owns
+  a copy. Methods: `add`, `addAll` (Collection and varargs-array
+  forms), `insert`, `remove`, `clear`, `getCount`, `getItem`
+  (out-of-range raises a catchable `IndexOutOfBoundsException`),
+  `getItemId` (position-based, as Android's), `getPosition`,
+  `isEmpty`, `getContext`, `notifyDataSetChanged` /
+  `notifyDataSetInvalidated`, `setNotifyOnChange` (no-op),
+  `getView` / `getDropDownView` (materialise a `TextView` carrying
+  the row text), `getItemViewType` / `getViewTypeCount` /
+  `hasStableIds`. The layout/text-view resource arguments are
+  accepted and ignored — there is no row-layout inflation; rows
+  render as text. Dispatch is by receiver kind, so calls
+  referenced through `ListAdapter` / `BaseAdapter` / an app
+  subclass land here. **Documented limit**: an app subclass of
+  `ArrayAdapter` is converted to the HLE adapter object by
+  ArrayAdapter's `<init>`, so the object's reported class is
+  `ArrayAdapter` and DEX overrides on the subclass (a custom
+  `getView`, say) are not consulted — rendering never calls
+  `getView`. A purely DEX-implemented adapter (an app
+  `BaseAdapter` subclass) is not rendered as rows at all.
+- [x] **`android.widget.ListView`**: `AbsListView.setAdapter` /
+  `getAdapter` bind an adapter object to the view (the hierarchy
+  table now walks `ListView → AbsListView → AdapterView →
+  ViewGroup`). Rendering: one line per adapter item, in order,
+  at the list's position in the view tree. A row's text is the
+  item's `toString()`: `String` items render as themselves, boxed
+  values as their digits, and for app-defined items the runtime
+  resolves a DEX `toString()` override between batches
+  (`Vm::call_to_string`, cached in `HleHost::row_texts` and
+  invalidated per-item by `notifyDataSetChanged`); without an
+  override the default `Class@hash` shape renders. Null items
+  render as an empty row.
+- [x] **Item clicks**: `AdapterView.setOnItemClickListener` is
+  stored on the view; the host's `AppRuntime::click_item(view_id,
+  position)` (wasm: `hle_click_item`) dispatches
+  `onItemClick(parent, view, position, id)` through virtual
+  dispatch into DEX code — lambdas included — with a lightweight
+  `TextView` carrying the row text as the `view` argument and the
+  adapter's `getItemId` as `id`. Navigation and dialog requests
+  the handler makes are honoured before the re-render.
+- [x] **`android.app.AlertDialog` + `AlertDialog$Builder`**: the
+  builder's fluent setters accumulate real state and return the
+  builder (`setTitle` / `setMessage` in `CharSequence` and
+  string-resource forms, `setPositiveButton` /
+  `setNegativeButton` / `setNeutralButton` with listeners —
+  a `null` listener is legal and only dismisses — `setItems`
+  in the `CharSequence[]` form, `setCancelable`;
+  `setOnCancelListener` / `setOnDismissListener` / `setIcon` /
+  `setView` are accepted and ignored). `create()` copies the
+  state into a dialog object; `show()` on either class records
+  the dialog on the host. Post-create `setTitle` / `setMessage`,
+  `dismiss` / `cancel`, `isShowing` are real. **Rendering**: while
+  shown, the dialog's lines are appended to the content text —
+  `[dialog] <title>`, the message, any item rows, and one
+  `[Label] [Label]` button line; the demo shows the same as a
+  panel with clickable buttons (`hle_dialog` / `hle_click_dialog`
+  wasm exports). **Delivery**: `AppRuntime::click_dialog(which)`
+  dispatches the target's
+  `DialogInterface.OnClickListener.onClick(dialog, which)` —
+  `which` is the `BUTTON_*` code (-1/-2/-3, also answered by
+  `sget` from the framework constant table) or, for an items
+  dialog, the item index — then dismisses, Android's order.
+  **Not modelled**: `getButton` (no live Button view is handed
+  back), `setItems(int)` (no string-array resource reader),
+  cancel/dismiss listener callbacks, and any overlay geometry.
+
+- [x] **Seventh real-toolchain proof**: `testdata/real-list.apk`
+  (sources in `examples/real-list/`, javac at `-source 8`). A
+  notes list: the XML layout's `ListView` is bound to an
+  `ArrayAdapter` over the activity's own `ArrayList`; tapping a
+  row opens the confirmation dialog. The Rust test
+  `real_list_apk_lists_notes_and_deletes_via_dialog` asserts:
+  launch → `Notes\nDeleted: 0\nBuy milk\nCall mom\nRead book`;
+  tap row 1 → dialog lines appended (`[dialog] Delete note` /
+  `Delete this note?` / `[Delete] [Cancel]`); Cancel (-2) →
+  unchanged; tap row 1 again, Delete (-1) → `Notes\nDeleted: 1\n
+  Buy milk\nRead book`, dialog dismissed. Two HLE unit tests
+  cover the adapter data surface (write-through both ways, array
+  copy semantics, the out-of-range raise) and the builder/items
+  dialog state, and a fixture test proves the DEX-`toString` row
+  path (`Lcom/nekodroid/Note;` composes `Note: milk` in DEX).
+
+Still missing (milestone 13 candidates): array component-type
+tracking for `instance-of`/`check-cast`, `invoke-polymorphic`,
+`const-method-handle`/`const-method-type` execution,
+`java.util.LinkedList` / `TreeMap` / `TreeSet`, `StringBuilder`
+insert/delete/reverse, layout geometry (the inflater is
+text-only), implicit-intent resolution, launch modes
 (`singleTop`, `CLEAR_TOP`), `onStart`/`onStop`/`onDestroy`,
-persistent (disk-backed) SharedPreferences.
+persistent (disk-backed) SharedPreferences, a DEX-implemented
+`BaseAdapter` row path, dialog `getButton`, menus and
+`getSystemService`.
 
 Unimplemented opcodes log op+pc and halt the VM cleanly.

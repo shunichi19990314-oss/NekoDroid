@@ -889,6 +889,94 @@ pub fn build_exceptions_dex() -> Result<Vec<u8>> {
 ///   Greeter 1, null 0), then a check-cast to TextView inside a try
 ///   whose ClassCastException handler prints `cast-caught`, then
 ///   `done`.
+/// Build a DEX with one app class, `Lcom/nekodroid/Note;`, whose
+/// `toString()` override composes `"Note: milk"` through a real
+/// StringBuilder chain in DEX code (fork milestone 12). Exists to
+/// prove the ListView row-text path: the runtime resolves such an
+/// override through `Vm::call_to_string` because HLE rendering
+/// cannot run DEX code itself.
+pub fn build_note_dex() -> Result<Vec<u8>> {
+    let mut b = DexBuilder::new();
+    let s_init = b.string("<init>");
+    let s_tostring = b.string("toString");
+    let s_append = b.string("append");
+    let s_prefix = b.string("Note: ");
+    let s_word = b.string("milk");
+    let sh_v = b.string("V");
+    let sh_l = b.string("L");
+    let sh_ll = b.string("LL");
+
+    let t_note = b.type_of("Lcom/nekodroid/Note;");
+    let t_object = b.type_of("Ljava/lang/Object;");
+    let t_string = b.type_of("Ljava/lang/String;");
+    let t_sb = b.type_of("Ljava/lang/StringBuilder;");
+    let t_void = b.type_of("V");
+
+    let p_void = b.proto(sh_v, t_void, &[]);
+    let p_str = b.proto(sh_l, t_string, &[]);
+    let p_append = b.proto(sh_ll, t_sb, &[t_string]);
+
+    let m_init = b.method(t_note, p_void, s_init);
+    let m_tostring = b.method(t_note, p_str, s_tostring);
+    let m_sb_init = b.method(t_sb, p_void, s_init);
+    let m_sb_append = b.method(t_sb, p_append, s_append);
+    let m_sb_tostring = b.method(t_sb, p_str, s_tostring);
+
+    // toString code (regs=3: v0 builder, v1 scratch, v2 this):
+    //   new-instance v0, StringBuilder
+    //   invoke-direct {v0}, StringBuilder.<init>
+    //   const-string v1, "Note: "
+    //   invoke-virtual {v0, v1}, append  ; move-result-object v0
+    //   const-string v1, "milk"
+    //   invoke-virtual {v0, v1}, append  ; move-result-object v0
+    //   invoke-virtual {v0}, toString    ; move-result-object v0
+    //   return-object v0
+    let insns: Vec<u16> = vec![
+        0x0022, t_sb as u16, // new-instance v0, StringBuilder
+        0x1070, m_sb_init as u16, 0x0000, // invoke-direct {v0}, <init>
+        0x011a, s_prefix as u16, // const-string v1, "Note: "
+        0x206e, m_sb_append as u16, 0x0010, // invoke-virtual {v0, v1}, append
+        0x000c, // move-result-object v0
+        0x011a, s_word as u16, // const-string v1, "milk"
+        0x206e, m_sb_append as u16, 0x0010, // invoke-virtual {v0, v1}, append
+        0x000c, // move-result-object v0
+        0x106e, m_sb_tostring as u16, 0x0000, // invoke-virtual {v0}, toString
+        0x000c, // move-result-object v0
+        0x0011, // return-object v0
+    ];
+    let code_tostring = CodeBlob {
+        registers_size: 3,
+        ins_size: 1,
+        outs_size: 2,
+        insns,
+    };
+    let code_init = CodeBlob {
+        registers_size: 1,
+        ins_size: 1,
+        outs_size: 0,
+        insns: vec![0x000e], // return-void
+    };
+
+    b.add_class(
+        t_note,
+        t_object,
+        vec![
+            EncodedMeth {
+                method_idx: m_init,
+                access_flags: 0x10001, // public constructor
+                code: Some(code_init),
+            },
+            EncodedMeth {
+                method_idx: m_tostring,
+                access_flags: 0x0001, // public
+                code: Some(code_tostring),
+            },
+        ],
+    );
+
+    Ok(b.finish())
+}
+
 pub fn build_activity_dex() -> Result<Vec<u8>> {
     let mut b = DexBuilder::new();
     let s_main = b.string("main");

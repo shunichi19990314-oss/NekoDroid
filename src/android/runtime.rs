@@ -93,6 +93,7 @@ impl AppRuntime {
         // run_batch, which drains again — this call covers the
         // launch_activity path, whose onCreate already ran.
         self.drain_navigation();
+        self.refresh();
         Ok(())
     }
 
@@ -411,7 +412,7 @@ impl AppRuntime {
             if let Some(top) = self.vm.host.activity_stack.last().map(|s| s.activity) {
                 self.dispatch_lifecycle(top, "onResume", &[], &[]);
             }
-            self.vm.host.refresh_content_text();
+            self.refresh();
         }
     }
 
@@ -469,7 +470,7 @@ impl AppRuntime {
         if let Some(new_top) = self.vm.host.activity_stack.last().map(|s| s.activity) {
             self.dispatch_lifecycle(new_top, "onResume", &[], &[]);
         }
-        self.vm.host.refresh_content_text();
+        self.refresh();
         true
     }
 
@@ -560,7 +561,242 @@ impl AppRuntime {
         // honour it now that the handler's batch has completed, then
         // repaint from whichever activity ended up on top.
         self.drain_navigation();
+        self.refresh();
+        true
+    }
+
+    /// Re-render the content text, first resolving any `ListView`
+    /// row texts that need DEX `toString()` calls (fork milestone
+    /// 12). Every host entry point that runs app code ends with
+    /// this, so what `content_view_text` / the canvas show always
+    /// reflects the latest adapter state.
+    fn refresh(&mut self) {
+        self.resolve_row_texts();
         self.vm.host.refresh_content_text();
+    }
+
+    /// Fill `HleHost::row_texts` for the items of every `ListView`
+    /// in the current content tree whose class overrides `toString`
+    /// in the DEX. HLE rendering cannot run DEX code, so the calls
+    /// happen here, between batches, through `Vm::call_to_string`;
+    /// items without an override keep the host's default rendering.
+    /// Skipped entirely while the VM sits in an error halt.
+    fn resolve_row_texts(&mut self) {
+        if self.vm.halt_reason.is_some() {
+            return;
+        }
+        let Some(root) = self.vm.host.content_view else {
+            return;
+        };
+        let mut lists = Vec::new();
+        self.vm.host.collect_list_views(root, &mut lists);
+        for list_view in lists {
+            let Some(adapter) = self.vm.host.view_adapter(list_view) else {
+                continue;
+            };
+            let Some(items) = self.vm.host.adapter_items(adapter) else {
+                continue;
+            };
+            for item in items {
+                let Value::Obj(idx) = item else { continue };
+                if idx == 0 || self.vm.host.row_texts.contains_key(&idx) {
+                    continue;
+                }
+                if let Some(text) = self.vm.call_to_string(item) {
+                    self.vm.host.row_texts.insert(idx, text);
+                }
+                if self.vm.halt_reason.is_some() {
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Deliver a row tap to a `ListView` in the current content
+    /// tree (fork milestone 12). The list is located by resource
+    /// ID, or — for -1 (`View.NO_ID`) — is the first list with an
+    /// adapter in depth-first order. The row's
+    /// `OnItemClickListener.onItemClick(parent, view, position, id)`
+    /// is dispatched through the VM's virtual dispatch into DEX
+    /// code (the `view` argument is a lightweight `TextView`
+    /// carrying the row's rendered text; `id` is the adapter's
+    /// `getItemId`, which for `ArrayAdapter` is the position). The
+    /// VM runs to completion and navigation/dialog requests the
+    /// handler made are honoured before the content re-renders.
+    /// Returns true when a listener was actually invoked.
+    pub fn click_item(&mut self, view_id: i32, position: i32) -> bool {
+        let Some(root) = self.vm.host.content_view else {
+            self.vm
+                .host
+                .log_line("click_item: no content view".to_string());
+            return false;
+        };
+        let target = if view_id == -1 {
+            let mut lists = Vec::new();
+            self.vm.host.collect_list_views(root, &mut lists);
+            lists.first().copied()
+        } else {
+            self.vm
+                .host
+                .find_view_by_id(root, view_id)
+                .filter(|v| self.vm.host.view_adapter(*v).is_some())
+        };
+        let Some(list_view) = target else {
+            self.vm.host.log_line(format!(
+                "click_item: no ListView with an adapter for id {view_id}"
+            ));
+            return false;
+        };
+        let adapter = self.vm.host.view_adapter(list_view).expect("checked");
+        let Some(item) = self.vm.host.adapter_item(adapter, position) else {
+            self.vm.host.log_line(format!(
+                "click_item: position {position} out of range"
+            ));
+            return false;
+        };
+        let Some(listener) = self.vm.host.view_on_item_click(list_view) else {
+            self.vm.host.log_line(
+                "click_item: ListView has no OnItemClickListener".to_string(),
+            );
+            return false;
+        };
+        let Some(lclass) = self.vm.host.class_of(listener) else {
+            self.vm
+                .host
+                .log_line("click_item: listener has no runtime class".to_string());
+            return false;
+        };
+        // The row view Android would hand the listener is the
+        // inflated row layout; here it is a TextView carrying the
+        // row's rendered text.
+        let row_text = self.vm.host.adapter_row_text(item);
+        let row = self.vm.host.alloc_view("Landroid/widget/TextView;");
+        self.vm.host.set_view_text_value(row, &row_text);
+        self.vm.host.log_line(format!(
+            "click_item: dispatching onItemClick(position={position}) to {}",
+            crate::android::hle::dotted_name(&lclass)
+        ));
+        match self.vm.call_object_method(
+            listener,
+            "onItemClick",
+            &[
+                "Landroid/widget/AdapterView;",
+                "Landroid/view/View;",
+                "I",
+                "J",
+            ],
+            "V",
+            &[
+                listener,
+                list_view,
+                row,
+                Value::Int(position),
+                Value::Wide(position as i64),
+            ],
+        ) {
+            Ok(()) => {
+                let _ = self.vm.run_batch(100_000);
+            }
+            Err(e) => {
+                self.vm
+                    .host
+                    .log_line(format!("click_item: onItemClick dispatch failed: {e}"));
+                return false;
+            }
+        }
+        if let Some(reason) = self.vm.halt_reason.clone() {
+            self.vm
+                .host
+                .log_line(format!("click_item: onItemClick halted: {reason}"));
+        }
+        self.drain_navigation();
+        self.refresh();
+        true
+    }
+
+    /// The dialog currently shown, if any (fork milestone 12).
+    pub fn current_dialog(&self) -> Option<Value> {
+        self.vm.host.current_dialog
+    }
+
+    /// The shown dialog's rendered lines, joined (fork milestone
+    /// 12) — the same text `content_view_text` appends.
+    pub fn dialog_text(&self) -> Option<String> {
+        let dialog = self.vm.host.current_dialog?;
+        let lines = self.vm.host.dialog_lines(dialog);
+        if lines.is_empty() {
+            None
+        } else {
+            Some(lines.join("\n"))
+        }
+    }
+
+    /// Deliver a click to the shown dialog (fork milestone 12):
+    /// `which` is a `DialogInterface.BUTTON_*` code (-1/-2/-3) for
+    /// a button, or an item index for a `setItems` dialog. The
+    /// target's `DialogInterface.OnClickListener.onClick(dialog,
+    /// which)` is dispatched into DEX code through virtual
+    /// dispatch, the VM runs to completion, and the dialog is then
+    /// dismissed — Android's order (a listener-less button just
+    /// dismisses). Returns false when no dialog is shown or the
+    /// dialog has no button/item for `which`.
+    pub fn click_dialog(&mut self, which: i32) -> bool {
+        let Some(dialog) = self.vm.host.current_dialog else {
+            self.vm
+                .host
+                .log_line("click_dialog: no dialog is shown".to_string());
+            return false;
+        };
+        let Some(listener) = self.vm.host.dialog_click_target(dialog, which) else {
+            self.vm.host.log_line(format!(
+                "click_dialog: dialog has no button/item for which={which}"
+            ));
+            return false;
+        };
+        if let Some(listener) = listener {
+            let Some(lclass) = self.vm.host.class_of(listener) else {
+                self.vm.host.log_line(
+                    "click_dialog: listener has no runtime class".to_string(),
+                );
+                return false;
+            };
+            self.vm.host.log_line(format!(
+                "click_dialog: dispatching onClick(which={which}) to {}",
+                crate::android::hle::dotted_name(&lclass)
+            ));
+            match self.vm.call_object_method(
+                listener,
+                "onClick",
+                &["Landroid/content/DialogInterface;", "I"],
+                "V",
+                &[listener, dialog, Value::Int(which)],
+            ) {
+                Ok(()) => {
+                    let _ = self.vm.run_batch(100_000);
+                }
+                Err(e) => {
+                    self.vm
+                        .host
+                        .log_line(format!("click_dialog: onClick dispatch failed: {e}"));
+                    return false;
+                }
+            }
+            if let Some(reason) = self.vm.halt_reason.clone() {
+                self.vm
+                    .host
+                    .log_line(format!("click_dialog: onClick halted: {reason}"));
+            }
+        } else {
+            self.vm.host.log_line(format!(
+                "click_dialog: which={which} has no listener; dismissing only"
+            ));
+        }
+        // Android dismisses the dialog after a button/item click,
+        // whatever the listener did (unless it already dismissed —
+        // or replaced — the dialog itself).
+        self.vm.host.dismiss_dialog(dialog);
+        self.drain_navigation();
+        self.refresh();
         true
     }
 
@@ -576,7 +812,7 @@ impl AppRuntime {
         };
         let ok = self.vm.host.set_view_text_value(view, text);
         if ok {
-            self.vm.host.refresh_content_text();
+            self.refresh();
         }
         ok
     }
@@ -598,6 +834,7 @@ impl AppRuntime {
         // activity's onCreate runs as part of the drain, not counted
         // in `ran`.
         self.drain_navigation();
+        self.refresh();
         Ok(ran)
     }
 
@@ -1556,6 +1793,168 @@ mod tests {
         );
         let logs = rt.logs_text();
         assert!(logs.contains("toast: Not a number: abc"), "logs were: {logs}");
+    }
+
+    #[test]
+    fn real_list_apk_lists_notes_and_deletes_via_dialog() {
+        // Milestone 12: a seventh real-toolchain APK
+        // (examples/real-list/) — a notes list. A ListView in the
+        // XML layout is bound to an ArrayAdapter constructed over
+        // the activity's own ArrayList; tapping a row opens an
+        // AlertDialog (fluent Builder) whose positive button
+        // removes the note from that same list (the adapter reads
+        // through to it), bumps a deletion counter, and the list
+        // re-renders. The negative button has a null listener and
+        // only dismisses.
+        let bytes = std::fs::read("testdata/real-list.apk")
+            .expect("testdata/real-list.apk (rebuild: examples/real-list/build.sh)");
+        let mut rt = AppRuntime::load(&bytes).expect("load real list apk");
+        assert_eq!(rt.apk.package_name, "com.nekodroid.reallist");
+        assert_eq!(
+            rt.apk.launcher_activity.as_deref(),
+            Some("Lcom/nekodroid/reallist/MainActivity;")
+        );
+
+        let res = rt.apk.resources.as_ref().expect("resources.arsc parsed");
+        let list_id = res.id_of("id", "notes_list").expect("R.id.notes_list") as i32;
+        let count_id = res.id_of("id", "count").expect("R.id.count") as i32;
+
+        // 1. Launch: header, counter, and one rendered line per
+        //    adapter item, in list order.
+        rt.launch().expect("launch");
+        let _ = rt.run_batch(100_000).expect("run");
+        assert_eq!(
+            rt.vm.halt_reason,
+            None,
+            "onCreate returns normally; logs: {}",
+            rt.logs_text()
+        );
+        assert_eq!(
+            rt.vm.host.content_view_text().as_deref(),
+            Some("Notes\nDeleted: 0\nBuy milk\nCall mom\nRead book"),
+            "logs were: {}",
+            rt.logs_text()
+        );
+        assert_eq!(rt.current_dialog(), None);
+
+        // 2. Tap row 1 ("Call mom"): the item-click listener runs
+        //    and the confirmation dialog is shown — its lines are
+        //    appended to the rendered content.
+        assert!(
+            rt.click_item(list_id, 1),
+            "row click; logs: {}",
+            rt.logs_text()
+        );
+        assert_eq!(rt.vm.halt_reason, None, "logs: {}", rt.logs_text());
+        assert!(rt.current_dialog().is_some(), "dialog recorded as shown");
+        assert_eq!(
+            rt.dialog_text().as_deref(),
+            Some("[dialog] Delete note\nDelete this note?\n[Delete] [Cancel]"),
+            "logs were: {}",
+            rt.logs_text()
+        );
+        assert_eq!(
+            rt.vm.host.content_view_text().as_deref(),
+            Some(
+                "Notes\nDeleted: 0\nBuy milk\nCall mom\nRead book\n\
+                 [dialog] Delete note\nDelete this note?\n[Delete] [Cancel]"
+            ),
+            "logs were: {}",
+            rt.logs_text()
+        );
+
+        // 3. Cancel (BUTTON_NEGATIVE = -2, listener-less): the
+        //    dialog dismisses and nothing changes.
+        assert!(rt.click_dialog(-2), "cancel; logs: {}", rt.logs_text());
+        assert_eq!(rt.vm.halt_reason, None, "logs: {}", rt.logs_text());
+        assert_eq!(rt.current_dialog(), None);
+        assert_eq!(
+            rt.vm.host.content_view_text().as_deref(),
+            Some("Notes\nDeleted: 0\nBuy milk\nCall mom\nRead book")
+        );
+        assert_eq!(rt.view_text(count_id).as_deref(), Some("Deleted: 0"));
+
+        // 4. Tap row 1 again and confirm (BUTTON_POSITIVE = -1):
+        //    the listener removes "Call mom" from the backing list,
+        //    the adapter's rows shrink, the counter moves, and the
+        //    dialog is gone.
+        assert!(
+            rt.click_item(list_id, 1),
+            "row click again; logs: {}",
+            rt.logs_text()
+        );
+        assert!(rt.current_dialog().is_some());
+        assert!(rt.click_dialog(-1), "delete; logs: {}", rt.logs_text());
+        assert_eq!(rt.vm.halt_reason, None, "logs: {}", rt.logs_text());
+        assert_eq!(rt.current_dialog(), None);
+        assert_eq!(
+            rt.vm.host.content_view_text().as_deref(),
+            Some("Notes\nDeleted: 1\nBuy milk\nRead book"),
+            "logs were: {}",
+            rt.logs_text()
+        );
+        assert_eq!(rt.view_text(count_id).as_deref(), Some("Deleted: 1"));
+
+        // 5. Out-of-range rows and dialog clicks with no dialog are
+        //    refused, not crashes.
+        assert!(!rt.click_item(list_id, 5), "position past the end");
+        assert!(!rt.click_dialog(-1), "no dialog to click");
+
+        let logs = rt.logs_text();
+        assert!(
+            logs.contains("click_item: dispatching onItemClick(position=1)"),
+            "logs were: {logs}"
+        );
+        assert!(
+            logs.contains("dialog: show [dialog] Delete note | Delete this note? | [Delete] [Cancel]"),
+            "logs were: {logs}"
+        );
+        assert!(
+            logs.contains("click_dialog: dispatching onClick(which=-1)"),
+            "logs were: {logs}"
+        );
+        assert!(logs.contains("dialog: dismiss"), "logs were: {logs}");
+    }
+
+    #[test]
+    fn list_row_text_uses_dex_to_string_override() {
+        // Milestone 12: a ListView item whose class overrides
+        // toString() in the DEX renders with that override, not the
+        // default Class@hash shape. HLE rendering cannot run DEX,
+        // so the runtime resolves the override between batches via
+        // Vm::call_to_string and caches it in HleHost::row_texts,
+        // which adapter_row_text prefers.
+        use crate::android::dex::DexFile;
+        use crate::android::interp::Vm;
+
+        let bytes = fixture::build_note_dex().expect("note dex");
+        let dex = DexFile::parse(&bytes).expect("parse note dex");
+        let mut vm = Vm::new(dex);
+
+        let note = vm.host.alloc_instance("Lcom/nekodroid/Note;".to_string());
+        // The override really runs: its StringBuilder chain composes
+        // the text in DEX code.
+        assert_eq!(vm.call_to_string(note).as_deref(), Some("Note: milk"));
+        assert_eq!(vm.halt_reason, None);
+
+        // A class without an override resolves to None, and a
+        // String item needs no resolution at all.
+        let plain = vm.host.alloc_instance("Ljava/lang/Object;".to_string());
+        assert_eq!(vm.call_to_string(plain), None);
+        let s = vm.host.alloc_string("plain".to_string());
+        assert_eq!(vm.call_to_string(s), None);
+
+        // Uncached, the note renders in the default shape; once the
+        // runtime's resolution is cached, the renderer prefers it.
+        assert!(
+            vm.host.adapter_row_text(note).starts_with("com.nekodroid.Note@"),
+            "default shape was: {}",
+            vm.host.adapter_row_text(note)
+        );
+        let Value::Obj(idx) = note else { unreachable!() };
+        vm.host.row_texts.insert(idx, "Note: milk".to_string());
+        assert_eq!(vm.host.adapter_row_text(note), "Note: milk");
+        assert_eq!(vm.host.adapter_row_text(s), "plain");
     }
 
     #[test]

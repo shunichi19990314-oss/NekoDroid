@@ -73,6 +73,22 @@ pub struct HleHost {
     /// valid doubles in [0, 1) that differ per call but are
     /// reproducible across runs (and tests).
     pub math_random_state: u64,
+    /// The dialog currently shown (fork milestone 12): the
+    /// `AlertDialog` object passed to `show()`, or `None`. A dialog
+    /// is modal here exactly like Android's: while one is recorded,
+    /// its title/message/buttons are appended to the rendered
+    /// content text, and the runtime's `click_dialog` delivers a
+    /// button (or item) click and dismisses it.
+    pub current_dialog: Option<Value>,
+    /// Row-text resolutions for `ListView` items whose class
+    /// overrides `toString()` in the DEX (fork milestone 12), keyed
+    /// by the item's object index. HLE rendering cannot run DEX
+    /// code, so the runtime fills this in between batches
+    /// (`Vm::call_to_string` via `AppRuntime`); the renderer prefers
+    /// an entry here over the host's default `value_of_string`.
+    /// `ArrayAdapter.notifyDataSetChanged` drops the entries of the
+    /// adapter's current items, matching Android's re-render.
+    pub row_texts: std::collections::HashMap<u32, String>,
 }
 
 /// One entry of the activity stack (fork milestone 9).
@@ -144,12 +160,20 @@ pub enum HleObject {
     /// clicks to it through `AppRuntime::click`). `id` is the view's
     /// resource ID (`android:id` / `setId`), or -1 (`View.NO_ID`) for
     /// programmatic views that never got one.
+    ///
+    /// Milestone 12: `adapter` is the adapter bound by
+    /// `AbsListView.setAdapter` (a `ListView`'s rows come from it,
+    /// not from `children`), and `on_item_click` is the
+    /// `AdapterView.OnItemClickListener` the runtime's
+    /// `click_item` delivers row taps to.
     View {
         class: String,
         id: i32,
         text: Option<String>,
         children: Vec<Value>,
         on_click: Option<Value>,
+        adapter: Option<Value>,
+        on_item_click: Option<Value>,
     },
     /// A lambda object created by an `invoke-custom` on
     /// `LambdaMetafactory` (fork milestone 8). The object's runtime
@@ -246,7 +270,59 @@ pub enum HleObject {
     /// A `java.util.Formatter` (fork milestone 11): the accumulated
     /// output of `format(...)` calls; `toString()` reads it back.
     Formatter(String),
+    /// An `android.widget.ArrayAdapter` (fork milestone 12): a real
+    /// item store behind the `ListAdapter` surface. When the adapter
+    /// was constructed over a `java.util.List` (`source` is that list
+    /// object), reads and mutations go through to the list's live
+    /// storage, exactly like Android's adapter, which keeps the
+    /// reference; the array and no-data constructors own `items`
+    /// instead. `context` is the construction context, returned by
+    /// `getContext()`. The layout/text-view resource IDs are accepted
+    /// and ignored — row rendering is text-based (see
+    /// `HleHost::adapter_row_text`).
+    ArrayAdapter {
+        context: Value,
+        source: Option<Value>,
+        items: Vec<Value>,
+    },
+    /// An `android.app.AlertDialog` (fork milestone 12): the state
+    /// an `AlertDialog$Builder` accumulated, copied at `create()`.
+    /// `show()` records the dialog on the host (`current_dialog`);
+    /// the runtime delivers button/item clicks and dismisses it.
+    AlertDialog(DialogData),
+    /// An `android.app.AlertDialog$Builder` (fork milestone 12):
+    /// accumulates `DialogData`; its setters return the builder
+    /// itself, as the fluent API requires.
+    DialogBuilder(DialogData),
     Null,
+}
+
+/// The state of an `AlertDialog` / its builder (fork milestone 12):
+/// title and message (already resolved to strings — the resource-ID
+/// overloads resolve through the resource table at call time), the
+/// buttons in insertion order, and the `setItems` list with its
+/// listener. `cancelable` is recorded but has no observable effect
+/// here (there is no touch-outside / Back-key routing to a dialog;
+/// host Back still finishes the activity).
+#[derive(Debug, Clone, Default)]
+pub struct DialogData {
+    pub title: Option<String>,
+    pub message: Option<String>,
+    pub buttons: Vec<DialogButton>,
+    pub items: Option<Vec<String>>,
+    pub items_listener: Option<Value>,
+    pub cancelable: bool,
+}
+
+/// One dialog button (fork milestone 12): `which` is the
+/// `DialogInterface.BUTTON_*` code (-1 positive, -2 negative,
+/// -3 neutral) the listener receives; a `None` listener is legal
+/// (the button then only dismisses, as in Android).
+#[derive(Debug, Clone)]
+pub struct DialogButton {
+    pub which: i32,
+    pub label: String,
+    pub listener: Option<Value>,
 }
 
 /// A boxed primitive value (fork milestone 11). The variant *is*
@@ -553,6 +629,13 @@ impl HleHost {
                 Some("Landroid/content/res/Resources;".to_string())
             }
             HleObject::Toast { .. } => Some("Landroid/widget/Toast;".to_string()),
+            HleObject::ArrayAdapter { .. } => {
+                Some("Landroid/widget/ArrayAdapter;".to_string())
+            }
+            HleObject::AlertDialog(_) => Some("Landroid/app/AlertDialog;".to_string()),
+            HleObject::DialogBuilder(_) => {
+                Some("Landroid/app/AlertDialog$Builder;".to_string())
+            }
             HleObject::SharedPreferences { .. } => {
                 Some("Landroid/content/SharedPreferences;".to_string())
             }
@@ -799,12 +882,26 @@ impl HleHost {
     fn collect_view_lines(&self, v: Value, out: &mut Vec<String>) {
         let Some(slot) = self.obj_slot(v) else { return };
         if let HleObject::View {
-            text, children, ..
+            text,
+            children,
+            adapter,
+            ..
         } = &self.objects[slot]
         {
             if let Some(t) = text {
                 if !t.is_empty() {
                     out.push(t.clone());
+                }
+            }
+            // A ListView's rows come from its adapter, not from
+            // child views (fork milestone 12): one line per item,
+            // rendered from the item's text (see `adapter_row_text`).
+            if let Some(adapter) = adapter {
+                let adapter = *adapter;
+                if let Some(items) = self.adapter_items(adapter) {
+                    for item in items {
+                        out.push(self.adapter_row_text(item));
+                    }
                 }
             }
             let children = children.clone();
@@ -816,14 +913,184 @@ impl HleHost {
 
     /// The flattened text of the current content view (what the web UI
     /// shows through the canvas/VRAM text path), if one was set.
+    /// While a dialog is shown (fork milestone 12), its lines are
+    /// appended after the view tree's, in the `[dialog] …` shape of
+    /// `dialog_lines`.
     pub fn content_view_text(&self) -> Option<String> {
-        let view = self.content_view?;
-        let lines = self.render_view_lines(view);
+        let mut lines = match self.content_view {
+            Some(view) => self.render_view_lines(view),
+            None => Vec::new(),
+        };
+        if let Some(dialog) = self.current_dialog {
+            lines.extend(self.dialog_lines(dialog));
+        }
         if lines.is_empty() {
             None
         } else {
             Some(lines.join("\n"))
         }
+    }
+
+    /// The rendered lines of a shown dialog (fork milestone 12):
+    /// `[dialog] <title>`, then the message, then the `setItems`
+    /// rows, then one `[Label] [Label]` line for the buttons. Only
+    /// the parts the dialog actually has appear.
+    pub fn dialog_lines(&self, dialog: Value) -> Vec<String> {
+        let Some(slot) = self.obj_slot(dialog) else {
+            return Vec::new();
+        };
+        let HleObject::AlertDialog(data) = &self.objects[slot] else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        if let Some(title) = &data.title {
+            out.push(format!("[dialog] {title}"));
+        }
+        if let Some(message) = &data.message {
+            out.push(message.clone());
+        }
+        if let Some(items) = &data.items {
+            if data.title.is_none() && data.message.is_none() {
+                out.push("[dialog]".to_string());
+            }
+            out.extend(items.iter().cloned());
+        }
+        if !data.buttons.is_empty() {
+            let labels: Vec<String> = data
+                .buttons
+                .iter()
+                .map(|b| format!("[{}]", b.label))
+                .collect();
+            out.push(labels.join(" "));
+        }
+        out
+    }
+
+    /// The adapter bound to a view (`AbsListView.getAdapter`), if any.
+    pub fn view_adapter(&self, v: Value) -> Option<Value> {
+        match &self.objects[self.obj_slot(v)?] {
+            HleObject::View { adapter, .. } => *adapter,
+            _ => None,
+        }
+    }
+
+    /// The `OnItemClickListener` recorded on a view, if any.
+    pub fn view_on_item_click(&self, v: Value) -> Option<Value> {
+        match &self.objects[self.obj_slot(v)?] {
+            HleObject::View { on_item_click, .. } => *on_item_click,
+            _ => None,
+        }
+    }
+
+    /// Depth-first collection of every view in the tree that has an
+    /// adapter bound (the `ListView`s), in render order. Used by the
+    /// runtime to resolve row texts and by `click_item` with no ID.
+    pub fn collect_list_views(&self, root: Value, out: &mut Vec<Value>) {
+        let Some(slot) = self.obj_slot(root) else { return };
+        if let HleObject::View {
+            children, adapter, ..
+        } = &self.objects[slot]
+        {
+            if adapter.is_some() {
+                out.push(root);
+            }
+            let children = children.clone();
+            for child in children {
+                self.collect_list_views(child, out);
+            }
+        }
+    }
+
+    /// The items of an adapter object, cloned: the live contents of
+    /// its source list when it was constructed over one, else its
+    /// own store. `None` when `v` is not an adapter.
+    pub fn adapter_items(&self, v: Value) -> Option<Vec<Value>> {
+        let slot = self.obj_slot(v)?;
+        match &self.objects[slot] {
+            HleObject::ArrayAdapter {
+                source: Some(list),
+                ..
+            } => self.collection_elements_snapshot(*list),
+            HleObject::ArrayAdapter { items, .. } => Some(items.clone()),
+            _ => None,
+        }
+    }
+
+    /// `adapter_items` without the `&mut` the general
+    /// `collection_elements` wants (it allocates entry handles for
+    /// map views; an adapter source is a plain list, so a read-only
+    /// walk suffices).
+    fn collection_elements_snapshot(&self, v: Value) -> Option<Vec<Value>> {
+        match &self.objects[self.obj_slot(v)?] {
+            HleObject::ArrayList(elems) | HleObject::HashSet(elems) => Some(elems.clone()),
+            HleObject::MapKeys(map) => self.map_keys(*map),
+            HleObject::MapValues(map) => self.map_values(*map),
+            _ => None,
+        }
+    }
+
+    /// The number of items an adapter reports (`getCount`).
+    pub fn adapter_count(&self, v: Value) -> Option<usize> {
+        Some(self.adapter_items(v)?.len())
+    }
+
+    /// One adapter item by position (`getItem`); `None` when the
+    /// position is out of range or `v` is not an adapter.
+    pub fn adapter_item(&self, v: Value, position: i32) -> Option<Value> {
+        if position < 0 {
+            return None;
+        }
+        self.adapter_items(v)?
+            .into_iter()
+            .nth(position as usize)
+    }
+
+    /// Replace an adapter's items: written through to the source
+    /// list when there is one (so the app's own list reference sees
+    /// the change, as in Android), else to the adapter's own store.
+    fn adapter_replace_items(&mut self, v: Value, items: Vec<Value>) -> bool {
+        let Some(slot) = self.obj_slot(v) else {
+            return false;
+        };
+        let source = match &self.objects[slot] {
+            HleObject::ArrayAdapter { source, .. } => *source,
+            _ => return false,
+        };
+        if let Some(list) = source {
+            if self.list_replace_all(list, items.clone()) {
+                return true;
+            }
+            // The source is not a replaceable list object after all;
+            // fall back to the adapter's own store.
+        }
+        match &mut self.objects[slot] {
+            HleObject::ArrayAdapter { items: own, .. } => {
+                *own = items;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// The text one adapter row renders as (fork milestone 12):
+    /// the runtime-resolved DEX `toString()` when the item's class
+    /// overrides it (cached in `row_texts`), otherwise the host's
+    /// `value_of_string` — a `String` item renders as itself, a boxed
+    /// number as its digits, and any other object in the default
+    /// `Class@hash` shape. Null items render as the empty line
+    /// Android's default `ArrayAdapter.getView` would leave blank-ish
+    /// (its `toString` call would NPE; the text renderer shows an
+    /// empty row instead of crashing the render).
+    pub fn adapter_row_text(&self, item: Value) -> String {
+        if let Value::Obj(idx) = item {
+            if let Some(text) = self.row_texts.get(&idx) {
+                return text.clone();
+            }
+        }
+        if Self::is_null_ref(item) {
+            return String::new();
+        }
+        self.value_of_string(item)
     }
 
     /// Allocate a view object of the given class (a descriptor) with
@@ -835,6 +1102,8 @@ impl HleHost {
             text: None,
             children: Vec::new(),
             on_click: None,
+            adapter: None,
+            on_item_click: None,
         });
         Value::Obj(self.objects.len() as u32)
     }
@@ -1356,6 +1625,14 @@ impl HleHost {
         }
     }
 
+    /// Whether `v` is a null reference. DEX code materialises null
+    /// as `Value::Obj(0)`, but a `const/4 0` register read as an
+    /// object argument arrives as `Value::Int(0)` — both are null
+    /// (the interpreter's `is_null` makes the same identification).
+    fn is_null_ref(v: Value) -> bool {
+        matches!(v, Value::Obj(0) | Value::Int(0))
+    }
+
     /// Java `String.valueOf(Object)` semantics: null prints as `"null"`,
     /// strings and builders give their contents, ints their decimal form,
     /// and any other object falls back to the default `Class@hash` shape.
@@ -1401,6 +1678,20 @@ impl HleHost {
                     }
                     HleObject::Toast { text, .. } => {
                         format!("Toast[{text}]@{:x}", slot + 1)
+                    }
+                    HleObject::ArrayAdapter { .. } => {
+                        let n = self.adapter_count(v).unwrap_or(0);
+                        format!("ArrayAdapter[count={n}]@{:x}", slot + 1)
+                    }
+                    HleObject::AlertDialog(data) => {
+                        format!(
+                            "AlertDialog[{}]@{:x}",
+                            data.title.as_deref().unwrap_or(""),
+                            slot + 1
+                        )
+                    }
+                    HleObject::DialogBuilder(_) => {
+                        format!("AlertDialog$Builder@{:x}", slot + 1)
                     }
                     HleObject::Boxed(b) => b.java_string(),
                     HleObject::ArrayList(elems) => self.collection_to_string(elems),
@@ -1633,6 +1924,17 @@ impl HleHost {
             return Some(v);
         }
 
+        // Widget data/dialog surface (milestone 12): ArrayAdapter
+        // and AlertDialog(+Builder). Must run before the generic
+        // <init> stub below — their constructors convert the fresh
+        // instance into a real backing object.
+        if let Some(v) = self.try_invoke_adapter(method, args) {
+            return Some(v);
+        }
+        if let Some(v) = self.try_invoke_dialog(method, args) {
+            return Some(v);
+        }
+
         // Core Java library (milestone 11): java.util collections,
         // boxed primitives, java.lang.Math, java.util.Formatter.
         // Must run before the generic <init> stub below — collection
@@ -1840,6 +2142,483 @@ impl HleHost {
                 }
             }
             _ => None,
+        }
+    }
+
+    /// Slot of `v` as an ArrayAdapter object, converting a
+    /// not-yet-constructed `android.widget.ArrayAdapter` instance on
+    /// first use. The instance's own class may be an app subclass of
+    /// ArrayAdapter — conversion still applies (the `<init>` that
+    /// reaches here is ArrayAdapter's), but the object's reported
+    /// class becomes ArrayAdapter itself, so DEX overrides declared
+    /// on the subclass (e.g. a custom `getView`) are not consulted;
+    /// row rendering is text-based and never calls `getView`.
+    fn as_adapter(&mut self, v: Value) -> Option<usize> {
+        let slot = self.obj_slot(v)?;
+        match &self.objects[slot] {
+            HleObject::ArrayAdapter { .. } => Some(slot),
+            HleObject::Instance { .. } => {
+                self.objects[slot] = HleObject::ArrayAdapter {
+                    context: Value::Obj(0),
+                    source: None,
+                    items: Vec::new(),
+                };
+                Some(slot)
+            }
+            _ => None,
+        }
+    }
+
+    /// `android.widget.ArrayAdapter` (fork milestone 12): the data
+    /// surface of the `ListAdapter` ordinary list apps use.
+    /// Constructors convert the fresh instance and seed the item
+    /// store — from the live `List` (write-through), from the array,
+    /// or empty. The resource arguments (the row layout and text-view
+    /// IDs, usually `android.R.layout.simple_list_item_1`) are
+    /// accepted and ignored: rows render as text. Dispatch is by
+    /// receiver kind, so calls referenced through `ListAdapter` /
+    /// `BaseAdapter` / a subclass land here too.
+    fn try_invoke_adapter(&mut self, method: &MethodId, args: &[Value]) -> Option<Value> {
+        let name = method.name.as_str();
+        if name == "<init>" {
+            if method.class != "Landroid/widget/ArrayAdapter;" {
+                return None;
+            }
+            let recv = *args.first()?;
+            let slot = self.as_adapter(recv)?;
+            let context = args.get(1).copied().unwrap_or(Value::Obj(0));
+            // The data argument, when present, is the one argument
+            // that is an array or a collection object; the resource
+            // IDs around it are plain ints.
+            let mut source = None;
+            let mut items = Vec::new();
+            for arg in args.iter().skip(2) {
+                match self.obj_slot(*arg) {
+                    Some(s) => match &self.objects[s] {
+                        HleObject::Array { elems, .. } => items = elems.clone(),
+                        HleObject::ArrayList(_) => source = Some(*arg),
+                        _ => {}
+                    },
+                    None => {}
+                }
+            }
+            if let Some(list) = source {
+                if let Some(elems) = self.collection_elements_snapshot(list) {
+                    items = elems;
+                } else {
+                    source = None;
+                }
+            }
+            if let HleObject::ArrayAdapter {
+                context: c,
+                source: s,
+                items: i,
+            } = &mut self.objects[slot]
+            {
+                *c = context;
+                *s = source;
+                *i = items;
+            }
+            return Some(Value::Int(0));
+        }
+
+        let recv = *args.first()?;
+        let slot = self.obj_slot(recv)?;
+        if !matches!(self.objects[slot], HleObject::ArrayAdapter { .. }) {
+            return None;
+        }
+        match name {
+            "getCount" => Some(Value::Int(self.adapter_count(recv)? as i32)),
+            "getItem" => {
+                let pos = args.get(1).map(|v| v.as_int()).unwrap_or(-1);
+                match self.adapter_item(recv, pos) {
+                    Some(item) => Some(item),
+                    None => {
+                        let n = self.adapter_count(recv).unwrap_or(0);
+                        self.raise_exception(
+                            "Ljava/lang/IndexOutOfBoundsException;",
+                            format!("Index {pos} out of bounds for length {n}"),
+                        );
+                        Some(Value::Obj(0))
+                    }
+                }
+            }
+            "getItemId" => {
+                let pos = args.get(1).map(|v| v.as_int()).unwrap_or(0);
+                Some(Value::Wide(pos as i64))
+            }
+            "getPosition" => {
+                let target = *args.get(1)?;
+                let items = self.adapter_items(recv)?;
+                let pos = items
+                    .iter()
+                    .position(|it| self.values_equal(*it, target))
+                    .map(|p| p as i32)
+                    .unwrap_or(-1);
+                Some(Value::Int(pos))
+            }
+            "add" => {
+                let item = *args.get(1)?;
+                let mut items = self.adapter_items(recv)?;
+                items.push(item);
+                self.adapter_replace_items(recv, items);
+                Some(Value::Int(0))
+            }
+            "addAll" => {
+                let extra = *args.get(1)?;
+                let mut items = self.adapter_items(recv)?;
+                match self.obj_slot(extra) {
+                    Some(s) => match &self.objects[s] {
+                        HleObject::Array { elems, .. } => items.extend(elems.iter().copied()),
+                        _ => {
+                            let elems = self.collection_elements_snapshot(extra)?;
+                            items.extend(elems);
+                        }
+                    },
+                    None => return None,
+                }
+                self.adapter_replace_items(recv, items);
+                Some(Value::Int(0))
+            }
+            "insert" => {
+                let item = *args.get(1)?;
+                let pos = args.get(2).map(|v| v.as_int()).unwrap_or(-1);
+                let mut items = self.adapter_items(recv)?;
+                if pos < 0 || pos as usize > items.len() {
+                    let n = items.len();
+                    self.raise_exception(
+                        "Ljava/lang/IndexOutOfBoundsException;",
+                        format!("Index {pos} out of bounds for length {n}"),
+                    );
+                } else {
+                    items.insert(pos as usize, item);
+                    self.adapter_replace_items(recv, items);
+                }
+                Some(Value::Int(0))
+            }
+            "remove" => {
+                let target = *args.get(1)?;
+                let mut items = self.adapter_items(recv)?;
+                if let Some(pos) = items.iter().position(|it| self.values_equal(*it, target)) {
+                    items.remove(pos);
+                    self.adapter_replace_items(recv, items);
+                }
+                Some(Value::Int(0))
+            }
+            "clear" => {
+                self.adapter_replace_items(recv, Vec::new());
+                Some(Value::Int(0))
+            }
+            "isEmpty" => Some(Value::Int(if self.adapter_count(recv)? == 0 {
+                1
+            } else {
+                0
+            })),
+            "getContext" => match &self.objects[slot] {
+                HleObject::ArrayAdapter { context, .. } => Some(*context),
+                _ => None,
+            },
+            // A data change invalidates the resolved DEX-toString
+            // row texts of the adapter's items; the renderer then
+            // re-reads them (the runtime re-resolves overrides on
+            // its next refresh).
+            "notifyDataSetChanged" | "notifyDataSetInvalidated" => {
+                if let Some(items) = self.adapter_items(recv) {
+                    for item in items {
+                        if let Value::Obj(idx) = item {
+                            self.row_texts.remove(&idx);
+                        }
+                    }
+                }
+                Some(Value::Int(0))
+            }
+            "setNotifyOnChange" => Some(Value::Int(0)),
+            // Row views are materialised on demand as a TextView
+            // carrying the row text — enough for the rare app code
+            // that calls getView itself; the list renderer does not
+            // go through here (it renders items as text directly).
+            "getView" | "getDropDownView" => {
+                let pos = args.get(1).map(|v| v.as_int()).unwrap_or(-1);
+                let item = self.adapter_item(recv, pos)?;
+                let text = self.adapter_row_text(item);
+                let view = self.alloc_view("Landroid/widget/TextView;");
+                self.set_view_text_value(view, &text);
+                Some(view)
+            }
+            "getItemViewType" => Some(Value::Int(0)),
+            "getViewTypeCount" => Some(Value::Int(1)),
+            "hasStableIds" => Some(Value::Int(0)),
+            _ => None,
+        }
+    }
+
+    /// Resolve a dialog text argument: a `CharSequence` gives its
+    /// string content; an `int` is a string-resource ID resolved
+    /// through the resource table (the `setTitle(int)` overloads).
+    fn dialog_text_arg(&mut self, v: Value) -> Option<String> {
+        if let Value::Int(id) = v {
+            if id > 0 {
+                if let Some(res) = self.resources.clone() {
+                    if let Some(s) = res.string(id as u32) {
+                        return Some(s);
+                    }
+                }
+            }
+            return Some(String::new());
+        }
+        self.string_content(v)
+    }
+
+    /// Slot of `v` as a dialog-builder object, converting the fresh
+    /// `AlertDialog$Builder` instance on first use.
+    fn as_builder(&mut self, v: Value) -> Option<usize> {
+        let slot = self.obj_slot(v)?;
+        match &self.objects[slot] {
+            HleObject::DialogBuilder(_) => Some(slot),
+            HleObject::Instance { class, .. }
+                if class == "Landroid/app/AlertDialog$Builder;" =>
+            {
+                self.objects[slot] = HleObject::DialogBuilder(DialogData::default());
+                Some(slot)
+            }
+            _ => None,
+        }
+    }
+
+    /// Slot of `v` as an AlertDialog object, converting the fresh
+    /// instance on first use (the `AlertDialog(Context)` constructor
+    /// path; `Builder.create()` allocates the object directly).
+    fn as_dialog(&mut self, v: Value) -> Option<usize> {
+        let slot = self.obj_slot(v)?;
+        match &self.objects[slot] {
+            HleObject::AlertDialog(_) => Some(slot),
+            HleObject::Instance { class, .. } if class == "Landroid/app/AlertDialog;" => {
+                self.objects[slot] = HleObject::AlertDialog(DialogData::default());
+                Some(slot)
+            }
+            _ => None,
+        }
+    }
+
+    /// Record `dialog` as the shown dialog and log it (fork
+    /// milestone 12). While recorded, `content_view_text` appends
+    /// the dialog's lines to the rendered content.
+    pub fn show_dialog(&mut self, dialog: Value) {
+        self.current_dialog = Some(dialog);
+        let lines = self.dialog_lines(dialog);
+        self.log_line(format!("dialog: show {}", lines.join(" | ")));
+    }
+
+    /// A snapshot of a dialog object's state, for the runtime and
+    /// the web UI. `None` when `v` is not a dialog.
+    pub fn dialog_data(&self, v: Value) -> Option<DialogData> {
+        match &self.objects[self.obj_slot(v)?] {
+            HleObject::AlertDialog(d) => Some(d.clone()),
+            _ => None,
+        }
+    }
+
+    /// What a host dialog click on `which` would deliver to (fork
+    /// milestone 12): for a `setItems` dialog, a non-negative
+    /// `which` inside the item range targets the items listener
+    /// with `which` as the item index; otherwise the button with
+    /// that `DialogInterface.BUTTON_*` code. The payload is the
+    /// listener to dispatch to (`None` = a listener-less button,
+    /// which still dismisses).
+    pub fn dialog_click_target(&self, dialog: Value, which: i32) -> Option<Option<Value>> {
+        let data = self.dialog_data(dialog)?;
+        if let Some(items) = &data.items {
+            if which >= 0 && (which as usize) < items.len() {
+                return Some(data.items_listener);
+            }
+        }
+        data.buttons
+            .iter()
+            .find(|b| b.which == which)
+            .map(|b| b.listener)
+    }
+
+    /// Dismiss the shown dialog, if it is `dialog` (or any dialog
+    /// when `dialog` is null). Logs the dismissal.
+    pub fn dismiss_dialog(&mut self, dialog: Value) {
+        if self.current_dialog == Some(dialog) || Self::is_null_ref(dialog) {
+            if self.current_dialog.take().is_some() {
+                self.log_line("dialog: dismiss".to_string());
+            }
+        }
+    }
+
+    /// `android.app.AlertDialog` + `AlertDialog$Builder` (fork
+    /// milestone 12). The builder accumulates title/message/buttons/
+    /// items; every setter returns the builder for chaining.
+    /// `create()` copies the state into a dialog object; `show()`
+    /// (on either class) records it on the host, where the runtime's
+    /// `click_dialog` can deliver a button or item click and dismiss
+    /// it. Post-create `setTitle`/`setMessage` on the dialog mutate
+    /// the shown state. `getButton` is not modelled (it would hand
+    /// back a live Button view; apps in scope use builder listeners).
+    fn try_invoke_dialog(&mut self, method: &MethodId, args: &[Value]) -> Option<Value> {
+        let name = method.name.as_str();
+        let class = method.class.as_str();
+
+        // Builder branch: referenced through the Builder class, or
+        // the receiver already is a builder object (calls referenced
+        // through a subclass land here too).
+        let is_builder = class == "Landroid/app/AlertDialog$Builder;"
+            || args
+                .first()
+                .and_then(|v| self.obj_slot(*v))
+                .is_some_and(|s| matches!(self.objects[s], HleObject::DialogBuilder(_)));
+        if is_builder {
+            let recv = *args.first()?;
+            if name == "<init>" {
+                let _ = self.as_builder(recv)?;
+                return Some(Value::Int(0));
+            }
+            let slot = self.as_builder(recv)?;
+            match name {
+                "setTitle" => {
+                    let text = self.dialog_text_arg(*args.get(1)?);
+                    if let HleObject::DialogBuilder(d) = &mut self.objects[slot] {
+                        d.title = text;
+                    }
+                    Some(recv)
+                }
+                "setMessage" => {
+                    let text = self.dialog_text_arg(*args.get(1)?);
+                    if let HleObject::DialogBuilder(d) = &mut self.objects[slot] {
+                        d.message = text;
+                    }
+                    Some(recv)
+                }
+                "setPositiveButton" | "setNegativeButton" | "setNeutralButton" => {
+                    let which = match name {
+                        "setPositiveButton" => -1,
+                        "setNegativeButton" => -2,
+                        _ => -3,
+                    };
+                    let label = self.dialog_text_arg(*args.get(1)?)?;
+                    let listener = match args.get(2).copied() {
+                        Some(l) if !Self::is_null_ref(l) => Some(l),
+                        _ => None,
+                    };
+                    if let HleObject::DialogBuilder(d) = &mut self.objects[slot] {
+                        d.buttons.retain(|b| b.which != which);
+                        d.buttons.push(DialogButton {
+                            which,
+                            label,
+                            listener,
+                        });
+                    }
+                    Some(recv)
+                }
+                "setItems" => {
+                    // Only the CharSequence[] form: a string-array
+                    // resource ID would need an array reader the
+                    // resource table does not have (documented).
+                    let arr = *args.get(1)?;
+                    let arr_slot = self.obj_slot(arr)?;
+                    let items = match &self.objects[arr_slot] {
+                        HleObject::Array { elems, .. } => elems
+                            .iter()
+                            .map(|e| {
+                                self.string_content(*e)
+                                    .unwrap_or_else(|| self.value_of_string(*e))
+                            })
+                            .collect::<Vec<String>>(),
+                        _ => return None,
+                    };
+                    let listener = match args.get(2).copied() {
+                        Some(l) if !Self::is_null_ref(l) => Some(l),
+                        _ => None,
+                    };
+                    if let HleObject::DialogBuilder(d) = &mut self.objects[slot] {
+                        d.items = Some(items);
+                        d.items_listener = listener;
+                    }
+                    Some(recv)
+                }
+                "setCancelable" => {
+                    let flag = args.get(1).map(|v| v.as_int() != 0).unwrap_or(true);
+                    if let HleObject::DialogBuilder(d) = &mut self.objects[slot] {
+                        d.cancelable = flag;
+                    }
+                    Some(recv)
+                }
+                // Accepted and ignored, returning the builder so
+                // chains keep working: no cancel/dismiss event
+                // routing exists to deliver them to.
+                "setOnCancelListener" | "setOnDismissListener" | "setIcon"
+                | "setView" | "setInverseBackgroundForced" => Some(recv),
+                "create" => {
+                    let data = match &self.objects[slot] {
+                        HleObject::DialogBuilder(d) => d.clone(),
+                        _ => return None,
+                    };
+                    self.objects.push(HleObject::AlertDialog(data));
+                    Some(Value::Obj(self.objects.len() as u32))
+                }
+                "show" => {
+                    let data = match &self.objects[slot] {
+                        HleObject::DialogBuilder(d) => d.clone(),
+                        _ => return None,
+                    };
+                    self.objects.push(HleObject::AlertDialog(data));
+                    let dialog = Value::Obj(self.objects.len() as u32);
+                    self.show_dialog(dialog);
+                    Some(dialog)
+                }
+                _ => None,
+            }
+        } else {
+            // AlertDialog / Dialog instance methods.
+            let recv = *args.first()?;
+            if name == "<init>" {
+                if class != "Landroid/app/AlertDialog;" {
+                    return None;
+                }
+                let _ = self.as_dialog(recv)?;
+                return Some(Value::Int(0));
+            }
+            let slot = self.as_dialog(recv)?;
+            match name {
+                "show" => {
+                    self.show_dialog(recv);
+                    Some(Value::Int(0))
+                }
+                "dismiss" | "cancel" => {
+                    self.dismiss_dialog(recv);
+                    Some(Value::Int(0))
+                }
+                "isShowing" => Some(Value::Int(if self.current_dialog == Some(recv) {
+                    1
+                } else {
+                    0
+                })),
+                "setTitle" => {
+                    let text = self.dialog_text_arg(*args.get(1)?);
+                    if let HleObject::AlertDialog(d) = &mut self.objects[slot] {
+                        d.title = text;
+                    }
+                    Some(Value::Int(0))
+                }
+                "setMessage" => {
+                    let text = self.dialog_text_arg(*args.get(1)?);
+                    if let HleObject::AlertDialog(d) = &mut self.objects[slot] {
+                        d.message = text;
+                    }
+                    Some(Value::Int(0))
+                }
+                "setCancelable" => {
+                    let flag = args.get(1).map(|v| v.as_int() != 0).unwrap_or(true);
+                    if let HleObject::AlertDialog(d) = &mut self.objects[slot] {
+                        d.cancelable = flag;
+                    }
+                    Some(Value::Int(0))
+                }
+                "setCanceledOnTouchOutside" => Some(Value::Int(0)),
+                _ => None,
+            }
         }
     }
 
@@ -2631,6 +3410,38 @@ impl HleHost {
                 }
                 Some(Value::Int(0))
             }
+            // AbsListView.setAdapter (fork milestone 12): bind the
+            // adapter object to this ListView; its rows render from
+            // the adapter's items from now on.
+            "setAdapter" => {
+                let adapter = args.get(1).copied().unwrap_or(Value::Obj(0));
+                if let HleObject::View { adapter: a, .. } = &mut self.objects[slot] {
+                    *a = if Self::is_null_ref(adapter) {
+                        None
+                    } else {
+                        Some(adapter)
+                    };
+                }
+                Some(Value::Int(0))
+            }
+            "getAdapter" => Some(self.view_adapter(recv).unwrap_or(Value::Obj(0))),
+            // AdapterView.setOnItemClickListener (fork milestone
+            // 12): stored on the view; the runtime's `click_item`
+            // delivers row taps to it.
+            "setOnItemClickListener" => {
+                let listener = args.get(1).copied().unwrap_or(Value::Obj(0));
+                if let HleObject::View { on_item_click, .. } = &mut self.objects[slot] {
+                    *on_item_click = if Self::is_null_ref(listener) {
+                        None
+                    } else {
+                        Some(listener)
+                    };
+                }
+                Some(Value::Int(0))
+            }
+            "getOnItemClickListener" => {
+                Some(self.view_on_item_click(recv).unwrap_or(Value::Obj(0)))
+            }
             "setId" => {
                 let id = args.get(1).map(|v| v.as_int()).unwrap_or(-1);
                 if let HleObject::View { id: vid, .. } = &mut self.objects[slot] {
@@ -2664,6 +3475,8 @@ impl HleHost {
                 text: None,
                 children: Vec::new(),
                 on_click: None,
+                adapter: None,
+                on_item_click: None,
             };
         }
     }
@@ -6469,6 +7282,241 @@ mod tests {
         assert_eq!(host.try_invoke(&show, &[toast]), Some(Value::Int(0)));
         assert_eq!(host.last_toast.as_deref(), Some("Again"));
         assert_eq!(host.toasts.len(), 2);
+    }
+
+    #[test]
+    fn array_adapter_data_surface_and_write_through() {
+        // Milestone 12: ArrayAdapter over a live ArrayList writes
+        // through to the list; the array constructor owns a copy;
+        // the data methods behave like Android's.
+        let mut host = HleHost::default();
+        let ctx = host.alloc_instance("Landroid/app/Activity;".to_string());
+
+        // Backing list with two strings, built through the
+        // collection surface like DEX code would.
+        let list = host.alloc_instance("Ljava/util/ArrayList;".to_string());
+        let list_init = mid("Ljava/util/ArrayList;", "<init>", "V", &[]);
+        assert_eq!(host.try_invoke(&list_init, &[list]), Some(Value::Int(0)));
+        let add = mid("Ljava/util/ArrayList;", "add", "Z", &["Ljava/lang/Object;"]);
+        let a = host.alloc_string("alpha".to_string());
+        let b = host.alloc_string("beta".to_string());
+        host.try_invoke(&add, &[list, a]);
+        host.try_invoke(&add, &[list, b]);
+
+        // (Context, int, List) constructor: live write-through.
+        let adapter = host.alloc_instance("Landroid/widget/ArrayAdapter;".to_string());
+        let ctor = mid(
+            "Landroid/widget/ArrayAdapter;",
+            "<init>",
+            "V",
+            &["Landroid/content/Context;", "I", "Ljava/util/List;"],
+        );
+        assert_eq!(
+            host.try_invoke(&ctor, &[adapter, ctx, Value::Int(0x0109_000a), list]),
+            Some(Value::Int(0))
+        );
+        assert_eq!(
+            host.class_of(adapter).as_deref(),
+            Some("Landroid/widget/ArrayAdapter;")
+        );
+        let get_count = mid("Landroid/widget/ArrayAdapter;", "getCount", "I", &[]);
+        assert_eq!(host.try_invoke(&get_count, &[adapter]), Some(Value::Int(2)));
+        let get_item = mid(
+            "Landroid/widget/ArrayAdapter;",
+            "getItem",
+            "Ljava/lang/Object;",
+            &["I"],
+        );
+        assert_eq!(
+            host.try_invoke(&get_item, &[adapter, Value::Int(1)]),
+            Some(b)
+        );
+        let get_id = mid("Landroid/widget/ArrayAdapter;", "getItemId", "J", &["I"]);
+        assert_eq!(
+            host.try_invoke(&get_id, &[adapter, Value::Int(1)]),
+            Some(Value::Wide(1))
+        );
+
+        // Adapter mutation is visible through the app's own list
+        // reference (write-through), and vice versa.
+        let add_ad = mid(
+            "Landroid/widget/ArrayAdapter;",
+            "add",
+            "V",
+            &["Ljava/lang/Object;"],
+        );
+        let c = host.alloc_string("gamma".to_string());
+        host.try_invoke(&add_ad, &[adapter, c]);
+        let list_size = mid("Ljava/util/ArrayList;", "size", "I", &[]);
+        assert_eq!(host.try_invoke(&list_size, &[list]), Some(Value::Int(3)));
+        let remove_ad = mid(
+            "Landroid/widget/ArrayAdapter;",
+            "remove",
+            "V",
+            &["Ljava/lang/Object;"],
+        );
+        host.try_invoke(&remove_ad, &[adapter, a]);
+        assert_eq!(host.try_invoke(&get_count, &[adapter]), Some(Value::Int(2)));
+        let get_pos = mid(
+            "Landroid/widget/ArrayAdapter;",
+            "getPosition",
+            "I",
+            &["Ljava/lang/Object;"],
+        );
+        assert_eq!(
+            host.try_invoke(&get_pos, &[adapter, c]),
+            Some(Value::Int(1))
+        );
+        assert_eq!(
+            host.try_invoke(&get_pos, &[adapter, a]),
+            Some(Value::Int(-1))
+        );
+
+        // getItem out of range raises (pending throw), like Android.
+        let _ = host.try_invoke(&get_item, &[adapter, Value::Int(9)]);
+        let exc = host.pending_throw.take().expect("pending throw set");
+        assert_eq!(
+            host.exception_class(exc),
+            Some("Ljava/lang/IndexOutOfBoundsException;".to_string())
+        );
+
+        // (Context, int, T[]) constructor: the adapter owns a copy —
+        // later array edits do not leak in.
+        let arr = host.alloc_array_elems(vec![a, b]);
+        let adapter2 = host.alloc_instance("Landroid/widget/ArrayAdapter;".to_string());
+        let ctor_arr = mid(
+            "Landroid/widget/ArrayAdapter;",
+            "<init>",
+            "V",
+            &["Landroid/content/Context;", "I", "[Ljava/lang/Object;"],
+        );
+        assert_eq!(
+            host.try_invoke(&ctor_arr, &[adapter2, ctx, Value::Int(0), arr]),
+            Some(Value::Int(0))
+        );
+        assert_eq!(host.try_invoke(&get_count, &[adapter2]), Some(Value::Int(2)));
+        let insert = mid(
+            "Landroid/widget/ArrayAdapter;",
+            "insert",
+            "V",
+            &["Ljava/lang/Object;", "I"],
+        );
+        host.try_invoke(&insert, &[adapter2, c, Value::Int(0)]);
+        assert_eq!(
+            host.try_invoke(&get_item, &[adapter2, Value::Int(0)]),
+            Some(c)
+        );
+        let clear = mid("Landroid/widget/ArrayAdapter;", "clear", "V", &[]);
+        host.try_invoke(&clear, &[adapter2]);
+        assert_eq!(host.try_invoke(&get_count, &[adapter2]), Some(Value::Int(0)));
+    }
+
+    #[test]
+    fn alert_dialog_builder_items_and_buttons() {
+        // Milestone 12: the fluent Builder accumulates state and
+        // returns itself; show() records the dialog on the host;
+        // click targets resolve buttons by which-code and items by
+        // index; a null listener stays None.
+        let mut host = HleHost::default();
+        let ctx = host.alloc_instance("Landroid/app/Activity;".to_string());
+        let builder =
+            host.alloc_instance("Landroid/app/AlertDialog$Builder;".to_string());
+        let b_init = mid(
+            "Landroid/app/AlertDialog$Builder;",
+            "<init>",
+            "V",
+            &["Landroid/content/Context;"],
+        );
+        assert_eq!(host.try_invoke(&b_init, &[builder, ctx]), Some(Value::Int(0)));
+
+        let title = host.alloc_string("Pick one".to_string());
+        let set_title = mid(
+            "Landroid/app/AlertDialog$Builder;",
+            "setTitle",
+            "Landroid/app/AlertDialog$Builder;",
+            &["Ljava/lang/CharSequence;"],
+        );
+        // Fluent: the setter returns the builder itself.
+        assert_eq!(
+            host.try_invoke(&set_title, &[builder, title]),
+            Some(builder)
+        );
+
+        let items = {
+            let x = host.alloc_string("first".to_string());
+            let y = host.alloc_string("second".to_string());
+            host.alloc_array_elems(vec![x, y])
+        };
+        let listener = host.alloc_instance("Lcom/example/L;".to_string());
+        let set_items = mid(
+            "Landroid/app/AlertDialog$Builder;",
+            "setItems",
+            "Landroid/app/AlertDialog$Builder;",
+            &[
+                "[Ljava/lang/CharSequence;",
+                "Landroid/content/DialogInterface$OnClickListener;",
+            ],
+        );
+        assert_eq!(
+            host.try_invoke(&set_items, &[builder, items, listener]),
+            Some(builder)
+        );
+
+        let cancel = host.alloc_string("Cancel".to_string());
+        let set_neg = mid(
+            "Landroid/app/AlertDialog$Builder;",
+            "setNegativeButton",
+            "Landroid/app/AlertDialog$Builder;",
+            &[
+                "Ljava/lang/CharSequence;",
+                "Landroid/content/DialogInterface$OnClickListener;",
+            ],
+        );
+        // A null listener (Int(0), the const/4 shape) stays None.
+        assert_eq!(
+            host.try_invoke(&set_neg, &[builder, cancel, Value::Int(0)]),
+            Some(builder)
+        );
+
+        let show = mid(
+            "Landroid/app/AlertDialog$Builder;",
+            "show",
+            "Landroid/app/AlertDialog;",
+            &[],
+        );
+        let dialog = host.try_invoke(&show, &[builder]).expect("show returns dialog");
+        assert_eq!(host.current_dialog, Some(dialog));
+        assert_eq!(
+            host.dialog_lines(dialog),
+            vec![
+                "[dialog] Pick one".to_string(),
+                "first".to_string(),
+                "second".to_string(),
+                "[Cancel]".to_string(),
+            ]
+        );
+        // Item index 1 targets the items listener; the negative
+        // button targets its (absent) listener; an unknown code
+        // targets nothing.
+        assert_eq!(host.dialog_click_target(dialog, 1), Some(Some(listener)));
+        assert_eq!(host.dialog_click_target(dialog, -2), Some(None));
+        assert_eq!(host.dialog_click_target(dialog, -1), None);
+
+        let is_showing = mid("Landroid/app/AlertDialog;", "isShowing", "Z", &[]);
+        assert_eq!(
+            host.try_invoke(&is_showing, &[dialog]),
+            Some(Value::Int(1))
+        );
+        let dismiss = mid("Landroid/app/AlertDialog;", "dismiss", "V", &[]);
+        assert_eq!(
+            host.try_invoke(&dismiss, &[dialog]),
+            Some(Value::Int(0))
+        );
+        assert_eq!(host.current_dialog, None);
+        assert_eq!(
+            host.try_invoke(&is_showing, &[dialog]),
+            Some(Value::Int(0))
+        );
     }
 
     #[test]
