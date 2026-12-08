@@ -92,6 +92,21 @@ Fork milestone 7 additions (resources, layout inflation, click delivery):
 - [x] **String-content dispatch on the receiver's runtime type**: `toString`/`length`/`charAt`/`subSequence` now also answer when the method reference names a static type the class-exact branches miss but the receiver is a string-content object — the case real code hits with `editText.getText().toString()`, which javac compiles to `Ljava/lang/Object;.toString` on the string the HLE `getText` produced.
 - [x] **Second real-toolchain proof**: `testdata/real-layout.apk` (sources in `examples/real-layout/`, same aapt2 → javac → d8 → zipalign → apksigner pipeline) declares its UI in `res/layout/main.xml` (LinearLayout + TextView/EditText/Button with `@+id/…` and `@string/…`), calls `setContentView(R.layout.main)` and `findViewById` for all three views, and greets on click. The Rust test `real_layout_apk_inflates_and_greets` asserts the full arc: launch renders `Enter your name` / `Greet`, simulated typing puts `Neko` in the EditText, click makes the title `Hello, Neko!`. The milestone-6 test was extended in place: real-hello's programmatic Button now receives `click(-1)` and its TextView becomes `Tapped!`.
 
-Still missing (milestone 8 candidates): multidex (`classes2.dex`…), `invoke-custom` (lambdas / Java 9+ invokedynamic string concat — the real-APK sources were compiled at `-source 8` to stay on `StringBuilder` concat, the one source-level avoidance, documented in the examples' READMEs), `<clinit>` execution (static initializers with non-constant expressions; compile-time constants are inlined by javac and unaffected), `Intent` + a second Activity (startActivity, intent extras), interface default methods, array component-type tracking for `instance-of`/`check-cast`, `monitor-enter`/`exit`, layout geometry (the inflater is text-only: no measurement, no `layout_weight`, hints not rendered), `Resources.getString` / `Context` services / `Bundle` contents, and the broader framework surface real apps touch in `onCreate`.
+Milestone 8 adds: `invoke-custom` / `invoke-custom/range` for the
+`LambdaMetafactory.metafactory` and
+`StringConcatFactory.makeConcatWithConstants` / `makeConcat`
+bootstraps (call-site and method-handle tables parsed via the DEX
+map list; other bootstraps halt with a report naming them),
+`<clinit>` execution on first active use (with `static_values`
+applied first), and multidex (`classesN.dex` merged into one
+index-remapped table space). Still missing (milestone 9 candidates):
+`Intent` + a second Activity (startActivity, intent extras),
+interface default methods, array component-type tracking for
+`instance-of`/`check-cast`, `monitor-enter`/`exit`,
+`invoke-polymorphic`, `const-method-handle`/`const-method-type`
+execution, layout geometry (the inflater is text-only: no
+measurement, no `layout_weight`, hints not rendered),
+`Resources.getString` / `Context` services / `Bundle` contents, and
+the broader framework surface real apps touch in `onCreate`.
 
 Unimplemented opcodes log op+pc and halt the VM cleanly.

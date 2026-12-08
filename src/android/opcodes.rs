@@ -27,6 +27,7 @@ pub const CONST_WIDE_32: u8 = 0x17;
 pub const CONST_WIDE: u8 = 0x18;
 pub const CONST_STRING: u8 = 0x1a;
 pub const CONST_STRING_JUMBO: u8 = 0x1b;
+pub const CONST_CLASS: u8 = 0x1c;
 pub const CHECK_CAST: u8 = 0x1f;
 pub const INSTANCE_OF: u8 = 0x20;
 pub const ARRAY_LENGTH: u8 = 0x21;
@@ -213,6 +214,16 @@ pub const REM_INT_LIT16: u8 = 0xd4;
 pub const AND_INT_LIT16: u8 = 0xd5;
 pub const OR_INT_LIT16: u8 = 0xd6;
 pub const XOR_INT_LIT16: u8 = 0xd7;
+// invokedynamic family (DEX 038+). invoke-polymorphic is decoded
+// (and index-remapped by the multidex merge) but not executed;
+// invoke-custom is executed for the LambdaMetafactory and
+// StringConcatFactory bootstraps (fork milestone 8).
+pub const INVOKE_POLYMORPHIC: u8 = 0xfa;
+pub const INVOKE_POLYMORPHIC_RANGE: u8 = 0xfb;
+pub const INVOKE_CUSTOM: u8 = 0xfc;
+pub const INVOKE_CUSTOM_RANGE: u8 = 0xfd;
+pub const CONST_METHOD_HANDLE: u8 = 0xfe;
+pub const CONST_METHOD_TYPE: u8 = 0xff;
 pub const ADD_INT_LIT8: u8 = 0xd8;
 pub const RSUB_INT_LIT8: u8 = 0xd9;
 pub const MUL_INT_LIT8: u8 = 0xda;

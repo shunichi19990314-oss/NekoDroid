@@ -95,6 +95,12 @@ impl AppRuntime {
             "launch: package={} activity={}",
             self.apk.package_name, dotted
         ));
+        // Instantiating a class is an active use: run its <clinit>
+        // (and its superclasses') before the constructor (milestone 8).
+        self.vm.ensure_initialized(class)?;
+        if self.vm.halted {
+            return Ok(());
+        }
         let this = self.vm.host.alloc_instance(class.to_string());
         // Real Android instantiates an Activity by running its
         // constructor (milestone 6): when the DEX defines a no-arg
@@ -185,8 +191,11 @@ impl AppRuntime {
             "click: dispatching onClick to {}",
             crate::android::hle::dotted_name(&lclass)
         ));
-        match self.vm.call_resolved(
-            &lclass,
+        // call_object_method (not call_resolved): the listener may
+        // be a lambda object, whose onClick lives in the lambda's
+        // implementation method, not in any DEX class (milestone 8).
+        match self.vm.call_object_method(
+            listener,
             "onClick",
             &["Landroid/view/View;"],
             "V",
@@ -785,6 +794,173 @@ mod tests {
             rt.logs_text()
         );
         assert_eq!(rt.canvas_text(), "Hello, Neko!\nNeko\nGreet");
+    }
+
+    #[test]
+    fn real_modern_apk_runs_lambda_concat_clinit_and_multidex() {
+        // Milestone 8: a real-toolchain APK compiled with DEFAULT
+        // javac settings and d8 --no-desugaring (sources in
+        // examples/real-modern/), so its DEX carries the constructs
+        // the earlier real APKs avoided:
+        //   * invoke-custom / LambdaMetafactory for the click lambda
+        //   * invoke-custom / StringConcatFactory for `+` concat
+        //   * a <clinit>-initialized static field, read via sget
+        //   * multidex: the helper class lives in classes2.dex
+        let bytes = std::fs::read("testdata/real-modern.apk")
+            .expect("testdata/real-modern.apk (rebuild: examples/real-modern/build.sh)");
+        let mut rt = AppRuntime::load(&bytes).expect("load real modern apk");
+        assert_eq!(rt.apk.package_name, "com.nekodroid.realmodern");
+        assert_eq!(
+            rt.apk.launcher_activity.as_deref(),
+            Some("Lcom/nekodroid/realmodern/MainActivity;")
+        );
+
+        // Multidex: the helper class was merged in from classes2.dex,
+        // and the invoke-custom tables were parsed.
+        assert!(
+            rt.apk
+                .dex
+                .class_def("Lcom/nekodroid/realmodern/lib/GreetingHelper;")
+                .is_some(),
+            "GreetingHelper merged from classes2.dex"
+        );
+        assert_eq!(rt.apk.dex.method_handles.len(), 3);
+        assert_eq!(rt.apk.dex.call_sites.len(), 2);
+        // Site 0 is the string concat: recipe with one \u{1} slot.
+        let concat = rt
+            .apk
+            .dex
+            .call_sites
+            .iter()
+            .find(|s| s.name == "makeConcatWithConstants")
+            .expect("concat call site");
+        assert_eq!(
+            concat.args.first(),
+            Some(&crate::android::dex::CallSiteArg::Str(
+                "Tapped: \u{1}!".to_string()
+            ))
+        );
+        // Site 1 is the lambda: its impl handle names the synthetic
+        // lambda method in MainActivity.
+        let lambda_site = rt
+            .apk
+            .dex
+            .call_sites
+            .iter()
+            .find(|s| s.name == "onClick")
+            .expect("lambda call site");
+        let impl_idx = lambda_site
+            .args
+            .iter()
+            .find_map(|a| match a {
+                crate::android::dex::CallSiteArg::MethodHandle(h) => Some(*h),
+                _ => None,
+            })
+            .expect("impl handle arg");
+        let handle = &rt.apk.dex.method_handles[impl_idx as usize];
+        assert_eq!(handle.kind, crate::android::dex::HandleKind::InvokeStatic);
+        let impl_id = &rt.apk.dex.methods[handle.field_or_method_idx as usize];
+        assert_eq!(impl_id.name, "lambda$onCreate$0");
+        assert_eq!(impl_id.class, "Lcom/nekodroid/realmodern/MainActivity;");
+
+        let res = rt.apk.resources.as_ref().expect("resources.arsc parsed");
+        let title_id = res.id_of("id", "title").expect("R.id.title") as i32;
+        let tap_id = res
+            .id_of("id", "tap_button")
+            .expect("R.id.tap_button") as i32;
+
+        rt.launch().expect("launch");
+        let _ = rt.run_batch(100_000).expect("run");
+        assert!(rt.vm.halted, "halt reason: {:?}", rt.vm.halt_reason);
+        assert_eq!(rt.vm.halt_reason, None, "onCreate returns normally");
+        let logs = rt.logs_text();
+        assert!(
+            logs.contains("launch: package=com.nekodroid.realmodern"),
+            "logs were: {logs}"
+        );
+        // The title text is GreetingHelper.PREFIX — a value that only
+        // exists because <clinit> ran (StringBuilder-built in a
+        // static block, in a class from classes2.dex) when onCreate's
+        // sget-object first touched the class.
+        assert_eq!(
+            rt.view_text(title_id).as_deref(),
+            Some("Greeting from clinit #42"),
+            "logs were: {logs}"
+        );
+        assert_eq!(
+            rt.vm.host.content_view_text().as_deref(),
+            Some("Greeting from clinit #42\nTap")
+        );
+
+        // Click the button: the listener is the lambda object. Its
+        // implementation re-reads PREFIX and builds the new title
+        // with StringConcatFactory invokedynamic.
+        assert!(rt.click(tap_id), "click dispatched; logs: {}", rt.logs_text());
+        assert_eq!(rt.vm.halt_reason, None, "onClick returns normally");
+        assert_eq!(
+            rt.view_text(title_id).as_deref(),
+            Some("Tapped: Greeting from clinit #42!"),
+            "logs were: {}",
+            rt.logs_text()
+        );
+        assert_eq!(
+            rt.vm.host.content_view_text().as_deref(),
+            Some("Tapped: Greeting from clinit #42!\nTap")
+        );
+        assert_eq!(rt.canvas_text(), "Tapped: Greeting from clinit #42!\nTap");
+    }
+
+    #[test]
+    fn multidex_merge_keeps_both_dexes_runnable() {
+        // Milestone 8: merging two independently-built DEXes (each
+        // with its own string/type/method tables) must remap the
+        // second one's code operands so both classes still run.
+        use crate::android::dex::DexFile;
+        use crate::android::fixture;
+        use crate::android::hle::Value;
+        use crate::android::interp::Vm;
+
+        let ops = DexFile::parse(&fixture::build_ops_dex().expect("ops dex")).expect("parse ops");
+        let strings =
+            DexFile::parse(&fixture::build_strings_dex().expect("strings dex")).expect("parse strings");
+        let mut merged = ops;
+        merged.merge(strings);
+        assert!(merged.class_def("Lcom/nekodroid/Ops;").is_some());
+        assert!(merged.class_def("Lcom/nekodroid/Strings;").is_some());
+
+        // The base DEX still runs.
+        let mut vm = Vm::new(merged.clone());
+        vm.call_method("Lcom/nekodroid/Ops;", "main", &[Value::Obj(0)])
+            .expect("call ops main");
+        let _ = vm.run_batch(10_000).expect("run");
+        assert!(vm.halted, "halt reason: {:?}", vm.halt_reason);
+        assert_eq!(
+            vm.host.logs,
+            vec![
+                "164".to_string(),
+                "78".to_string(),
+                "15".to_string(),
+                "10".to_string()
+            ]
+        );
+
+        // And so does the merged-in DEX, whose const-string and
+        // method operands were rewritten to the unified tables.
+        let mut vm = Vm::new(merged);
+        vm.call_method("Lcom/nekodroid/Strings;", "main", &[Value::Obj(0)])
+            .expect("call strings main");
+        let _ = vm.run_batch(10_000).expect("run");
+        assert!(vm.halted, "halt reason: {:?}", vm.halt_reason);
+        assert_eq!(
+            vm.host.logs,
+            vec![
+                "Hello, count=42".to_string(),
+                "1".to_string(),
+                "15".to_string(),
+                "Hello".to_string(),
+                "7".to_string()
+            ]
+        );
     }
 
     #[test]

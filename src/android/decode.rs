@@ -424,6 +424,39 @@ pub fn decode(insns: &[u16], pc: usize) -> Option<Insn> {
             insn.c = *insns.get(pc + 2)? as u32;
             insn.size = 3;
         }
+        opcodes::INVOKE_CUSTOM => {
+            // 45cc: identical register layout to 35c, but BBBB is a
+            // call-site index instead of a method index (verified
+            // against d8 output: `fc10 0000 0100` is
+            // invoke-custom {v1}, call_site@0000).
+            let a = ((raw0 >> 12) & 0xf) as u32; // arg count
+            let g = ((raw0 >> 8) & 0xf) as u32;
+            let site_idx = *insns.get(pc + 1)? as u32;
+            let rest = *insns.get(pc + 2)?;
+            insn.a = a;
+            insn.b = site_idx;
+            insn.c = (rest & 0xf) as u32;
+            insn.d = ((rest >> 4) & 0xf) as u32;
+            insn.e = ((rest >> 8) & 0xf) as u32;
+            insn.f = ((rest >> 12) & 0xf) as u32;
+            insn.g = g;
+            insn.size = 3;
+        }
+        opcodes::INVOKE_CUSTOM_RANGE => {
+            // 4rcc: AA|op BBBB CCCC — AA word count, BBBB call site,
+            // CCCC first register of the consecutive range.
+            insn.a = ((raw0 >> 8) & 0xff) as u32;
+            insn.b = *insns.get(pc + 1)? as u32;
+            insn.c = *insns.get(pc + 2)? as u32;
+            insn.size = 3;
+        }
+        opcodes::CONST_METHOD_HANDLE | opcodes::CONST_METHOD_TYPE | opcodes::CONST_CLASS => {
+            // 21c: AA|op BBBB — vAA, index@BBBB (decoded for the
+            // multidex index remap; execution is not implemented).
+            insn.a = ((raw0 >> 8) & 0xff) as u32;
+            insn.b = *insns.get(pc + 1)? as u32;
+            insn.size = 2;
+        }
         _ => {
             // Unknown: consume 1 unit; interp will halt.
         }

@@ -1,6 +1,6 @@
 //! Framework HLE stubs.
 
-use crate::android::dex::MethodId;
+use crate::android::dex::{HandleKind, MethodId};
 
 #[derive(Debug, Clone, Default)]
 pub struct HleHost {
@@ -59,7 +59,37 @@ pub enum HleObject {
         children: Vec<Value>,
         on_click: Option<Value>,
     },
+    /// A lambda object created by an `invoke-custom` on
+    /// `LambdaMetafactory` (fork milestone 8). The object's runtime
+    /// class *is* the functional interface (see `class_of`), so
+    /// `instance-of` / `check-cast` and listener registration treat
+    /// it like any other implementation of that interface; invoking
+    /// the SAM on it is dispatched by the VM to `impl_method` with
+    /// `captured` prepended (see `LambdaInfo`).
+    Lambda(LambdaInfo),
     Null,
+}
+
+/// Everything the VM needs to dispatch a lambda object's single
+/// abstract method to its implementation (fork milestone 8).
+#[derive(Debug, Clone)]
+pub struct LambdaInfo {
+    /// The functional interface descriptor the lambda implements.
+    pub iface: String,
+    /// The single abstract method's name (e.g. `onClick`).
+    pub sam_name: String,
+    /// Parameter descriptors of the *specialized* SAM signature (the
+    /// third LambdaMetafactory bootstrap argument) — what an invoke
+    /// on the lambda must match.
+    pub sam_params: Vec<String>,
+    /// How the implementation method handle invokes its target.
+    pub impl_kind: HandleKind,
+    /// Method index (unified DEX table) of the implementation.
+    pub impl_method: u32,
+    /// Values captured by the `invoke-custom` that created the
+    /// lambda, in order. For instance-method handles the first
+    /// captured value is the receiver.
+    pub captured: Vec<Value>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -165,6 +195,22 @@ impl HleHost {
             HleObject::View { class, .. } => Some(class.clone()),
             HleObject::String(_) => Some("Ljava/lang/String;".to_string()),
             HleObject::StringBuilder(_) => Some("Ljava/lang/StringBuilder;".to_string()),
+            // A lambda's runtime class is its functional interface.
+            HleObject::Lambda(info) => Some(info.iface.clone()),
+            _ => None,
+        }
+    }
+
+    /// Allocate a lambda object (see `HleObject::Lambda`).
+    pub fn alloc_lambda(&mut self, info: LambdaInfo) -> Value {
+        self.objects.push(HleObject::Lambda(info));
+        Value::Obj(self.objects.len() as u32)
+    }
+
+    /// The lambda data behind `v`, cloned, if `v` is a lambda object.
+    pub fn lambda_info(&self, v: Value) -> Option<LambdaInfo> {
+        match &self.objects[self.obj_slot(v)?] {
+            HleObject::Lambda(info) => Some(info.clone()),
             _ => None,
         }
     }
@@ -560,6 +606,9 @@ impl HleHost {
                     HleObject::Array { .. } => format!("[array]@{:x}", slot + 1),
                     HleObject::View { class, .. } => {
                         format!("{}@{:x}", dotted_name(class), slot + 1)
+                    }
+                    HleObject::Lambda(info) => {
+                        format!("{}@{:x}", dotted_name(&info.iface), slot + 1)
                     }
                     HleObject::Null => "null".to_string(),
                 },

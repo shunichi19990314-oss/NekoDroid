@@ -401,3 +401,121 @@ the deployed JS contains `hle_click`.
 - Interface default methods; array component-type tracking;
   `monitor-enter`/`exit`; layout geometry/hints if a visual
   renderer ever replaces the text one.
+
+## Milestone 8 — invoke-custom (lambdas + string concat), <clinit>, multidex
+
+The three structural blockers for APKs built with default settings,
+in the order such APKs hit them. Tests: `cargo test --lib` went from
+**213 → 216 passing**. Web build (`npm run build`) passes.
+
+- **Call-site + method-handle tables**: the DEX parser now reads the
+  `call_site_ids` (map type 0x0007) and `method_handle_ids` (0x0008)
+  sections through the map_list (version-independent; hand-built
+  DEX 035 fixtures have `map_off == 0` and get empty tables). Call
+  sites are decoded at parse time into a bootstrap handle index, a
+  name, the invoked proto, and bootstrap arguments with string/proto
+  payloads pre-resolved (`CallSiteArg`), so the interpreter never
+  walks encoded values at run time. A general `encoded_value`
+  parser (all primitive kinds, string/type/field/method/enum
+  indices, method type/handle, arrays) backs both this and
+  `static_values`. Float/double payloads are left-aligned per spec.
+- **invoke-custom (0xfc) / invoke-custom/range (0xfd)**: decoded as
+  45cc / 4rcc (the 45cc register layout is 35c's, verified against
+  real d8 output bytes). Two bootstrap families are real:
+  - `LambdaMetafactory.metafactory` produces a new heap object,
+    `HleObject::Lambda`, whose runtime class is the functional
+    interface (so `instance-of`/`check-cast`/listener registration
+    treat it as one) and which records the SAM name, the specialized
+    SAM parameter list, the impl method handle, and the captured
+    values. Invoking the SAM — via `invoke-virtual`/`invoke-interface`
+    in DEX or via the runtime's click delivery (`Vm::call_object_method`)
+    — dispatches to the impl: **invoke-static** (captured + SAM args),
+    **invoke-instance / invoke-interface** (first captured value is
+    the receiver; virtual resolution, exact for private impls),
+    **invoke-direct** (private instance methods exactly;
+    `<init>` as a constructor reference), and **invoke-constructor**
+    (`Foo::new`: the instance is built, `<init>` runs, and the SAM
+    result is the instance, via a per-frame return override, since
+    `<init>` itself returns void). Field-access handle kinds and
+    unknown kinds halt with a report naming them.
+  - `StringConcatFactory.makeConcatWithConstants` evaluates the
+    recipe at the call site: `\u0001` consumes the next dynamic
+    argument (formatted by its invoked-signature type — primitives
+    by value, objects via `String.valueOf` semantics), `\u0002`
+    consumes the next bootstrap constant. `makeConcat` (no recipe)
+    concatenates all arguments in order.
+  - Anything else (`altMetafactory`, other bootstraps, malformed
+    sites) halts the VM with `unsupported invoke-custom bootstrap:
+    <class>-><name>` in the halt reason — never a silent wrong
+    result. `invoke-polymorphic` (0xfa/0xfb) is decoded (and
+    index-remapped by the merge) but not executed;
+    `const-method-handle`/`const-method-type` likewise decode-only.
+- **`<clinit>` execution**: `Vm::ensure_initialized` runs a DEX
+  class's static initializer exactly once on first active use —
+  `new-instance`, `invoke-static(/range)`, the whole `sget`/`sput`
+  family, and host entry points (`call_method`, the Activity launch
+  path). Superclasses initialize first. The class def's
+  `static_values` (which the parser now reads, lined up against the
+  newly recorded `class_data` static-field list) are applied before
+  `<clinit>` runs, so constant-initialized fields hold their values
+  even when nothing else triggers the class. Recursion follows
+  ART's same-thread rule: a class whose initializer is already
+  running is treated as initialized for nested requests (a
+  `<clinit>` writing its own class's statics — the normal shape —
+  proceeds). If an exception escapes `<clinit>` into the triggering
+  frame's handler, the triggering instruction is abandoned and the
+  handler runs; an uncaught fault halts with the cause in the halt
+  reason. The initializer runs on the same step loop with a step
+  budget, so a runaway `<clinit>` halts instead of hanging.
+- **Multidex**: the APK loader collects `classes.dex`,
+  `classes2.dex`, … in numeric order, parses the first as the base,
+  and merges the rest (`DexFile::merge`). Tables unify *by value* —
+  strings/types by content, protos/fields/methods by resolved
+  identity — so a member defined in one DEX and referenced from
+  another lands on a single index. Merged classes have every index
+  operand in their code rewritten (const-string incl. jumbo,
+  type/field/method/call-site operands across the 21c/22c/35c/3rc/
+  45cc/4rcc formats), try/catch handler type indices remapped, and
+  `static_values` remapped; switch / fill-array-data payloads are
+  located from their instructions and skipped, never decoded as
+  code. Duplicate class definitions keep the first DEX's copy
+  (Android's rule). Inherited limit, documented in `merge`: merged
+  tables are addressed through u16 instruction operands, so up to
+  65536 entries per kind — ample at this VM's scale.
+- **The third real APK** (`examples/real-modern/` →
+  `testdata/real-modern.apk`, 12,862 bytes): compiled with
+  **default javac settings** (no `-source 8`) and
+  `d8 --min-api 26 --no-desugaring`, so the DEX keeps real
+  `invoke-custom` for both the lambda listener and the `+` string
+  concat (recipe `Tapped: \u0001!`). It is also genuinely multidex:
+  `MainActivity` + `R` in `classes.dex`,
+  `com.nekodroid.realmodern.lib.GreetingHelper` in `classes2.dex`,
+  whose `PREFIX` is built by a `StringBuilder` inside a static
+  block. The new test
+  `real_modern_apk_runs_lambda_concat_clinit_and_multidex` asserts
+  the full arc: the parsed call sites/handles (impl handle →
+  `MainActivity.lambda$onCreate$0`, invoke-static), launch renders
+  `Greeting from clinit #42` / `Tap` (the value exists only because
+  `<clinit>` ran, triggered by `onCreate`'s `sget-object` on a
+  classes2.dex class), and clicking the button runs the lambda so
+  the title becomes `Tapped: Greeting from clinit #42!`. A second
+  new test merges two DexBuilder DEXes and runs both `main`s,
+  proving the index remap independent of the APK, and
+  `dex_file_number` gained unit coverage.
+  Honest note on `--no-desugaring`: a default d8 run desugars
+  lambdas/concat even at min-api 26 (into `$$ExternalSyntheticLambda`
+  classes / `StringBuilder` chains — the shape most AGP APKs ship,
+  already covered by the milestone-6/7 APKs). This example covers
+  the other shape; the example README says so plainly.
+
+### Next (milestone 9 candidates)
+
+- `Intent` + a second Activity (`startActivity`, extras), and the
+  framework surface around it (`Resources.getString`, real `Bundle`
+  contents) — the next layer of ordinary-app behaviour.
+- Interface default methods; array component-type tracking for
+  `instance-of`/`check-cast`; `monitor-enter`/`exit`.
+- `invoke-polymorphic` and `const-method-handle`/`const-method-type`
+  execution, if a real APK ever demands them here.
+- Layout geometry/hints if a visual renderer ever replaces the
+  text one.

@@ -21,6 +21,12 @@ struct Frame {
     /// The exception object a handler in this frame should pick up
     /// with `move-exception`; set by exception dispatch.
     pending_exc: Option<Value>,
+    /// When set, popping this frame installs this value as the call
+    /// result instead of whatever the frame's return instruction
+    /// produced. Used by constructor method references (`Foo::new`
+    /// lambdas): the `<init>` frame returns void, but the SAM call
+    /// must yield the constructed instance (milestone 8).
+    return_override: Option<Value>,
 }
 
 #[derive(Debug)]
@@ -32,6 +38,14 @@ pub struct Vm {
     pub halted: bool,
     pub halt_reason: Option<String>,
     pub steps: u64,
+    /// Classes whose `<clinit>` has completed (milestone 8). Classes
+    /// absent from the DEX (framework classes) are never entered
+    /// here — they have no DEX initializer to run.
+    initialized: std::collections::HashSet<String>,
+    /// Classes whose `<clinit>` is currently running on this (single)
+    /// thread. A recursive initialization request for one of these
+    /// returns immediately, which is ART's same-thread rule.
+    initializing: std::collections::HashSet<String>,
 }
 
 impl Vm {
@@ -44,10 +58,18 @@ impl Vm {
             halted: false,
             halt_reason: None,
             steps: 0,
+            initialized: std::collections::HashSet::new(),
+            initializing: std::collections::HashSet::new(),
         }
     }
 
     pub fn call_method(&mut self, class: &str, name: &str, args: &[Value]) -> Result<()> {
+        // Entering a class's code from the host is an active use:
+        // run its <clinit> first (milestone 8).
+        self.ensure_initialized(class)?;
+        if self.halted {
+            return Ok(());
+        }
         let method = self
             .dex
             .find_method(class, name)
@@ -61,6 +83,148 @@ impl Vm {
         self.halted = false;
         self.halt_reason = None;
         Ok(())
+    }
+
+    /// Run `class`'s static initializer exactly once, on first
+    /// active use (milestone 8): `new-instance`, a static method
+    /// call, a static field access, or a host entry point (Activity
+    /// launch, `call_method`). Superclasses initialize first, as in
+    /// ART. The class def's `static_values` (compile-time constant
+    /// initializers) are applied before `<clinit>` runs, matching
+    /// the DEX model where both describe the class's initial state.
+    ///
+    /// Re-entrancy follows ART's same-thread rule: a class whose
+    /// initializer is already running further up the stack is treated
+    /// as initialized for the nested request, so a `<clinit>` that
+    /// touches its own class's statics proceeds instead of
+    /// deadlocking or re-running. Framework classes (not in the DEX)
+    /// have nothing to run. A fault inside `<clinit>` halts the VM
+    /// with the reason recorded (ART would surface
+    /// `ExceptionInInitializerError`; the halt report keeps the
+    /// underlying cause visible).
+    pub fn ensure_initialized(&mut self, class: &str) -> Result<()> {
+        if self.initialized.contains(class) || self.initializing.contains(class) {
+            return Ok(());
+        }
+        let Some(def) = self.dex.class_def(class).cloned() else {
+            return Ok(());
+        };
+        if let Some(sup) = def.superclass.clone() {
+            self.ensure_initialized(&sup)?;
+            if self.halted {
+                return Ok(());
+            }
+        }
+        self.initializing.insert(class.to_string());
+
+        // Constant initializers first (they describe fields <clinit>
+        // code may then overwrite).
+        for (i, val) in def.static_values.iter().enumerate() {
+            if let Some(&fidx) = def.static_fields.get(i) {
+                if let Some(v) = self.encoded_static_value(val) {
+                    self.host.set_static(fidx, v);
+                }
+            }
+        }
+
+        let clinit = def.direct_methods.iter().find(|m| {
+            self.dex
+                .methods
+                .get(m.method_idx as usize)
+                .is_some_and(|id| id.name == "<clinit>")
+        });
+        if let Some(em) = clinit.cloned() {
+            if let Some(code) = em.code.clone() {
+                let depth = self.stack.len();
+                self.push_frame(em.method_idx, code, &[], 0)?;
+                // If a fault escapes <clinit>, the handler lookup in
+                // the frame below must run at the instruction that
+                // triggered initialization — that frame's pc still
+                // points at it (it has not advanced yet).
+                if self.stack.len() >= 2 {
+                    let caller_pc = self.stack[self.stack.len() - 2].pc;
+                    if let Some(top) = self.stack.last_mut() {
+                        top.invoke_pc = caller_pc;
+                    }
+                }
+                let mut budget: u64 = 0;
+                while self.stack.len() > depth && !self.halted {
+                    match self.step() {
+                        Ok(_) => {}
+                        Err(e) => {
+                            self.halted = true;
+                            if self.halt_reason.is_none() {
+                                self.halt_reason = Some(format!(
+                                    "<clinit> of {} failed: {e}",
+                                    crate::android::hle::dotted_name(class)
+                                ));
+                            }
+                            break;
+                        }
+                    }
+                    budget += 1;
+                    if budget > 1_000_000 {
+                        self.halted = true;
+                        self.halt_reason = Some(format!(
+                            "<clinit> of {} did not terminate",
+                            crate::android::hle::dotted_name(class)
+                        ));
+                        break;
+                    }
+                }
+            }
+        }
+        self.initializing.remove(class);
+        self.initialized.insert(class.to_string());
+        Ok(())
+    }
+
+    /// Convert a `static_values` entry into a runtime value. Only
+    /// the constant kinds a static field initializer can hold are
+    /// materialized; type/method/array constants are skipped (they
+    /// have no field representation here).
+    fn encoded_static_value(&mut self, val: &crate::android::dex::EncodedValue) -> Option<Value> {
+        use crate::android::dex::EncodedValue as EV;
+        Some(match val {
+            EV::Str(idx) => {
+                let s = self.dex.string(*idx)?.to_string();
+                self.host.alloc_string(s)
+            }
+            EV::Int(i) => Value::Int(*i),
+            EV::Long(l) => Value::Wide(*l),
+            EV::Byte(b) => Value::Int(*b as i32),
+            EV::Short(s) => Value::Int(*s as i32),
+            EV::Char(c) => Value::Int(*c as i32),
+            EV::Boolean(b) => Value::Int(if *b { 1 } else { 0 }),
+            EV::Float(f) => Value::Int(f.to_bits() as i32),
+            EV::Double(d) => Value::Wide(d.to_bits() as i64),
+            EV::Null => Value::Obj(0),
+            _ => return None,
+        })
+    }
+
+    /// Trigger class initialization from inside `execute` (frame
+    /// `frame_idx` is about to touch `class`). Returns false when
+    /// the instruction must NOT proceed: the VM halted inside
+    /// `<clinit>`, or an exception from `<clinit>` was dispatched
+    /// into this very frame (its pc no longer points at the
+    /// instruction, it points at the handler).
+    fn init_class_for(&mut self, frame_idx: usize, class: &str) -> Result<bool> {
+        if self.initialized.contains(class) || self.initializing.contains(class) {
+            return Ok(true);
+        }
+        if self.dex.class_def(class).is_none() {
+            return Ok(true);
+        }
+        let pc_before = self.stack[frame_idx].pc;
+        self.ensure_initialized(class)?;
+        if self.halted {
+            return Ok(false);
+        }
+        match self.stack.get(frame_idx) {
+            Some(f) => Ok(f.pc == pc_before),
+            None => Ok(false),
+        }
     }
 
     fn push_frame(
@@ -105,6 +269,7 @@ impl Vm {
             method_idx,
             invoke_pc,
             pending_exc: None,
+            return_override: None,
         });
         Ok(())
     }
@@ -140,6 +305,19 @@ impl Vm {
         }
     }
 
+    /// Pop the top frame, applying its `return_override` (if any) to
+    /// the call result, and halt when the stack empties.
+    fn pop_frame(&mut self) {
+        if let Some(frame) = self.stack.pop() {
+            if let Some(v) = frame.return_override {
+                self.result = v;
+            }
+        }
+        if self.stack.is_empty() {
+            self.halted = true;
+        }
+    }
+
     pub fn run_batch(&mut self, max_steps: u32) -> Result<u32> {
         let mut n = 0u32;
         while n < max_steps {
@@ -153,6 +331,48 @@ impl Vm {
 
     fn execute(&mut self, frame_idx: usize, insn: Insn) -> Result<()> {
         let op = insn.op;
+        // Class-initialization triggers (milestone 8): the first
+        // active use of a DEX class — instantiation or a static field
+        // access — runs its <clinit> before the instruction itself
+        // executes. (Static *method* calls trigger in
+        // `do_invoke_with_regs`.) When initialization diverts control
+        // (halt, or an exception dispatched into this frame's
+        // handler), the instruction does not proceed.
+        match op {
+            opcodes::NEW_INSTANCE => {
+                let ty = self
+                    .dex
+                    .types
+                    .get(insn.b as usize)
+                    .cloned()
+                    .unwrap_or_default();
+                if !self.init_class_for(frame_idx, &ty)? {
+                    return Ok(());
+                }
+            }
+            opcodes::SGET
+            | opcodes::SGET_WIDE
+            | opcodes::SGET_BOOLEAN
+            | opcodes::SGET_OBJECT
+            | opcodes::SGET_BYTE
+            | opcodes::SGET_CHAR
+            | opcodes::SGET_SHORT
+            | opcodes::SPUT
+            | opcodes::SPUT_WIDE
+            | opcodes::SPUT_BOOLEAN
+            | opcodes::SPUT_OBJECT
+            | opcodes::SPUT_BYTE
+            | opcodes::SPUT_CHAR
+            | opcodes::SPUT_SHORT => {
+                if let Some(f) = self.dex.fields.get(insn.b as usize) {
+                    let class = f.class.clone();
+                    if !self.init_class_for(frame_idx, &class)? {
+                        return Ok(());
+                    }
+                }
+            }
+            _ => {}
+        }
         match op {
             opcodes::NOP => {
                 self.stack[frame_idx].pc += insn.size;
@@ -208,25 +428,16 @@ impl Vm {
                 self.exec_switch(frame_idx, &insn)?;
             }
             opcodes::RETURN_VOID => {
-                self.stack.pop();
-                if self.stack.is_empty() {
-                    self.halted = true;
-                }
+                self.pop_frame();
             }
             opcodes::RETURN | opcodes::RETURN_OBJECT => {
                 self.result = self.reg(frame_idx, insn.a)?;
-                self.stack.pop();
-                if self.stack.is_empty() {
-                    self.halted = true;
-                }
+                self.pop_frame();
             }
             opcodes::RETURN_WIDE => {
                 let w = self.reg_wide(frame_idx, insn.a)?;
                 self.result = Value::Wide(w);
-                self.stack.pop();
-                if self.stack.is_empty() {
-                    self.halted = true;
-                }
+                self.pop_frame();
             }
             opcodes::CONST_WIDE_16 | opcodes::CONST_WIDE_32 | opcodes::CONST_WIDE => {
                 self.set_reg_wide(frame_idx, insn.a, insn.wide)?;
@@ -836,6 +1047,12 @@ impl Vm {
             | opcodes::INVOKE_INTERFACE_RANGE => {
                 self.do_invoke_range(frame_idx, &insn)?;
             }
+            opcodes::INVOKE_CUSTOM => {
+                self.exec_invoke_custom(frame_idx, &insn, false)?;
+            }
+            opcodes::INVOKE_CUSTOM_RANGE => {
+                self.exec_invoke_custom(frame_idx, &insn, true)?;
+            }
             _ => {
                 self.halted = true;
                 self.halt_reason = Some(format!(
@@ -1382,6 +1599,15 @@ impl Vm {
             .ok_or_else(|| AndroidError::Vm("bad method idx".into()))?
             .clone();
 
+        // A static call is an active use of the method's class: run
+        // its <clinit> first (milestone 8). Framework classes are not
+        // in the DEX, so their statics (String.valueOf, …) skip this.
+        if insn.op == opcodes::INVOKE_STATIC || insn.op == opcodes::INVOKE_STATIC_RANGE {
+            if !self.init_class_for(frame_idx, &method.class)? {
+                return Ok(());
+            }
+        }
+
         // Collect logical arguments: a wide value sits in a register
         // pair whose two registers are both listed in the encoding, so
         // after a `Value::Wide` skip the pair's high register.
@@ -1472,6 +1698,17 @@ impl Vm {
                         method.class, method.name
                     )));
                 }
+                // A lambda object (milestone 8) answers its SAM by
+                // dispatching to the implementation method the
+                // LambdaMetafactory call site recorded — there is no
+                // DEX class behind it to resolve against.
+                if let Some(lam) = self.host.lambda_info(recv) {
+                    if lam.sam_name == method.name
+                        && lam.sam_params == method.proto.parameters
+                    {
+                        return self.dispatch_lambda(frame_idx, insn, &lam, &args[1..]);
+                    }
+                }
                 match self.host.class_of(recv) {
                     Some(rc) => self.resolve_virtual(&rc, &method),
                     None => None,
@@ -1503,6 +1740,396 @@ impl Vm {
         self.result = Value::Int(0);
         self.stack[frame_idx].pc += insn.size;
         Ok(())
+    }
+
+    /// Execute `invoke-custom` / `invoke-custom/range` (milestone 8).
+    ///
+    /// The call site names a bootstrap method handle. Two bootstrap
+    /// families are implemented — the ones default-built APKs emit:
+    ///
+    /// - `LambdaMetafactory.metafactory`: creates a lambda object
+    ///   (see `HleObject::Lambda`) implementing the call site's
+    ///   return-type interface; the instruction's own arguments are
+    ///   the captured values. `altMetafactory` is rejected.
+    /// - `StringConcatFactory.makeConcatWithConstants` /
+    ///   `makeConcat`: evaluates the concatenation immediately and
+    ///   produces the resulting String object.
+    ///
+    /// Any other bootstrap halts the VM with a report naming it —
+    /// never a silent wrong result.
+    fn exec_invoke_custom(&mut self, frame_idx: usize, insn: &Insn, range: bool) -> Result<()> {
+        use crate::android::dex::CallSiteArg;
+        let site = self
+            .dex
+            .call_sites
+            .get(insn.b as usize)
+            .cloned()
+            .ok_or_else(|| AndroidError::Vm(format!("bad call site idx {}", insn.b)))?;
+
+        // The instruction's arguments, as logical values (wide pairs
+        // collapse, exactly as in `do_invoke_with_regs`).
+        let arg_regs: Vec<u32> = if range {
+            (0..insn.a).map(|i| insn.c + i).collect()
+        } else {
+            collect_arg_regs(insn)
+        };
+        let mut args = Vec::new();
+        let mut i = 0;
+        while i < arg_regs.len() {
+            let v = self.reg(frame_idx, arg_regs[i])?;
+            let wide = matches!(v, Value::Wide(_));
+            args.push(v);
+            i += if wide { 2 } else { 1 };
+        }
+
+        let bootstrap = self
+            .dex
+            .method_handles
+            .get(site.bootstrap as usize)
+            .and_then(|h| self.dex.methods.get(h.field_or_method_idx as usize))
+            .cloned();
+        let Some(bs) = bootstrap else {
+            return self.unsupported_custom(frame_idx, insn, "<unresolvable bootstrap handle>");
+        };
+
+        match (bs.class.as_str(), bs.name.as_str()) {
+            ("Ljava/lang/invoke/LambdaMetafactory;", "metafactory") => {
+                // Bootstrap args: SAM proto, impl handle, specialized
+                // proto. The specialized signature is what invokes on
+                // the lambda must match; fall back to the SAM proto
+                // when it is absent.
+                let (sam, impl_idx, spec) = match (
+                    site.args.first(),
+                    site.args.get(1),
+                    site.args.get(2),
+                ) {
+                    (
+                        Some(CallSiteArg::MethodType(sam)),
+                        Some(CallSiteArg::MethodHandle(h)),
+                        spec,
+                    ) => (sam.clone(), *h, spec),
+                    _ => {
+                        return self.unsupported_custom(
+                            frame_idx,
+                            insn,
+                            "LambdaMetafactory with malformed bootstrap arguments",
+                        )
+                    }
+                };
+                let spec_params = match spec {
+                    Some(CallSiteArg::MethodType(p)) => p.parameters.clone(),
+                    _ => sam.parameters.clone(),
+                };
+                let Some(handle) = self
+                    .dex
+                    .method_handles
+                    .get(impl_idx as usize)
+                    .cloned()
+                else {
+                    return self.unsupported_custom(
+                        frame_idx,
+                        insn,
+                        "LambdaMetafactory with an unresolvable impl handle",
+                    );
+                };
+                let info = crate::android::hle::LambdaInfo {
+                    iface: site.proto.return_type.clone(),
+                    sam_name: site.name.clone(),
+                    sam_params: spec_params,
+                    impl_kind: handle.kind,
+                    impl_method: handle.field_or_method_idx,
+                    captured: args,
+                };
+                self.result = self.host.alloc_lambda(info);
+                self.stack[frame_idx].pc += insn.size;
+                Ok(())
+            }
+            ("Ljava/lang/invoke/StringConcatFactory;", "makeConcatWithConstants") => {
+                let Some(CallSiteArg::Str(recipe)) = site.args.first() else {
+                    return self.unsupported_custom(
+                        frame_idx,
+                        insn,
+                        "StringConcatFactory without a recipe string",
+                    );
+                };
+                let recipe = recipe.clone();
+                let constants = &site.args[1..];
+                let mut out = String::new();
+                let mut dyn_i = 0usize;
+                let mut const_i = 0usize;
+                for ch in recipe.chars() {
+                    match ch {
+                        // \u0001: next dynamic argument, formatted
+                        // by its type in the invoked signature.
+                        '\u{1}' => {
+                            if let (Some(v), Some(ty)) = (
+                                args.get(dyn_i),
+                                site.proto.parameters.get(dyn_i),
+                            ) {
+                                out.push_str(&self.concat_value_string(*v, ty));
+                            }
+                            dyn_i += 1;
+                        }
+                        // \u0002: next bootstrap constant.
+                        '\u{2}' => {
+                            if let Some(c) = constants.get(const_i) {
+                                out.push_str(&concat_const_string(c));
+                            }
+                            const_i += 1;
+                        }
+                        _ => out.push(ch),
+                    }
+                }
+                self.result = self.host.alloc_string(out);
+                self.stack[frame_idx].pc += insn.size;
+                Ok(())
+            }
+            ("Ljava/lang/invoke/StringConcatFactory;", "makeConcat") => {
+                let mut out = String::new();
+                for (v, ty) in args.iter().zip(site.proto.parameters.iter()) {
+                    out.push_str(&self.concat_value_string(*v, ty));
+                }
+                self.result = self.host.alloc_string(out);
+                self.stack[frame_idx].pc += insn.size;
+                Ok(())
+            }
+            _ => self.unsupported_custom(
+                frame_idx,
+                insn,
+                &format!(
+                    "{}->{}",
+                    crate::android::hle::dotted_name(&bs.class),
+                    bs.name
+                ),
+            ),
+        }
+    }
+
+    /// Halt with a report naming an `invoke-custom` bootstrap this VM
+    /// does not implement (milestone 8). Mirrors the unimplemented-
+    /// opcode path: the halt reason carries the specifics.
+    fn unsupported_custom(&mut self, frame_idx: usize, insn: &Insn, what: &str) -> Result<()> {
+        self.halted = true;
+        self.halt_reason = Some(format!(
+            "unsupported invoke-custom bootstrap: {what} (call site at pc={})",
+            self.stack[frame_idx].pc
+        ));
+        Err(AndroidError::UnimplementedOpcode {
+            op: insn.op,
+            pc: self.stack[frame_idx].pc as u32,
+        })
+    }
+
+    /// Format one dynamic argument of a string concatenation the way
+    /// `StringConcatFactory` would: primitives by their own value,
+    /// objects through `String.valueOf` semantics (the host's
+    /// `value_of_string`), null as `"null"`.
+    fn concat_value_string(&self, v: Value, ty: &str) -> String {
+        match ty {
+            "Z" => {
+                if v.as_int() != 0 {
+                    "true".into()
+                } else {
+                    "false".into()
+                }
+            }
+            "C" => char::from_u32(v.as_int() as u16 as u32)
+                .unwrap_or('\u{fffd}')
+                .to_string(),
+            "B" | "S" | "I" => v.as_int().to_string(),
+            "J" => v.as_wide().to_string(),
+            "F" => f32::from_bits(v.as_int() as u32).to_string(),
+            "D" => f64::from_bits(v.as_wide() as u64).to_string(),
+            _ => self.host.value_of_string(v),
+        }
+    }
+
+    /// Resolve a lambda invocation to the frame to run: the encoded
+    /// implementation method, the full argument list (captured values
+    /// first, SAM arguments after — with the receiver first for
+    /// instance handles), and an optional result override (constructor
+    /// handles yield the constructed instance even though `<init>`
+    /// returns void). Returns `Ok(None)` after halting the VM when
+    /// the handle kind is not one a lambda can dispatch through.
+    fn lambda_target(
+        &mut self,
+        lam: &crate::android::hle::LambdaInfo,
+        sam_args: &[Value],
+    ) -> Result<Option<(EncodedMethod, Vec<Value>, Option<Value>)>> {
+        use crate::android::dex::HandleKind;
+        let impl_id = self
+            .dex
+            .method_id(lam.impl_method)
+            .cloned()
+            .ok_or_else(|| {
+                AndroidError::Vm(format!("bad lambda impl method idx {}", lam.impl_method))
+            })?;
+        // An impl method with no DEX body behind it (a framework
+        // method referenced by handle) cannot be dispatched; halt
+        // with the reason rather than silently dropping the call.
+        let unresolvable = |vm: &mut Self| -> Option<(EncodedMethod, Vec<Value>, Option<Value>)> {
+            vm.halted = true;
+            vm.halt_reason = Some(format!(
+                "lambda impl method has no DEX body: {}->{}",
+                crate::android::hle::dotted_name(&impl_id.class),
+                impl_id.name
+            ));
+            None
+        };
+        match lam.impl_kind {
+            HandleKind::InvokeStatic => {
+                let Some(em) = find_encoded(&self.dex, lam.impl_method).cloned() else {
+                    return Ok(unresolvable(self));
+                };
+                let mut args = lam.captured.clone();
+                args.extend_from_slice(sam_args);
+                Ok(Some((em, args, None)))
+            }
+            HandleKind::InvokeConstructor
+            | HandleKind::InvokeDirect
+                if impl_id.name == "<init>" =>
+            {
+                // A constructor method reference (`Foo::new`): build
+                // the instance, run <init> on it with the captured +
+                // SAM arguments, and yield the instance as the SAM
+                // result via the frame's return override.
+                let Some(em) = find_encoded(&self.dex, lam.impl_method).cloned() else {
+                    return Ok(unresolvable(self));
+                };
+                let obj = self.host.alloc_instance(impl_id.class.clone());
+                let mut args = vec![obj];
+                args.extend_from_slice(&lam.captured);
+                args.extend_from_slice(sam_args);
+                Ok(Some((em, args, Some(obj))))
+            }
+            HandleKind::InvokeDirect => {
+                // A private instance method (javac's shape for a
+                // lambda that only touches `this`): the first captured
+                // value is the receiver, dispatch is exact.
+                let Some(em) = find_encoded(&self.dex, lam.impl_method).cloned() else {
+                    return Ok(unresolvable(self));
+                };
+                let mut args = lam.captured.clone();
+                args.extend_from_slice(sam_args);
+                Ok(Some((em, args, None)))
+            }
+            HandleKind::InvokeInstance | HandleKind::InvokeInterface => {
+                // The first captured value is the receiver. Private
+                // implementations dispatch exactly; everything else
+                // goes through virtual resolution on the receiver's
+                // runtime class, like a real invoke-virtual.
+                let Some(em) = find_encoded(&self.dex, lam.impl_method).cloned() else {
+                    return Ok(unresolvable(self));
+                };
+                let is_private = em.access_flags & 0x0002 != 0;
+                let resolved = if is_private {
+                    Some(em)
+                } else {
+                    lam.captured
+                        .first()
+                        .and_then(|recv| self.host.class_of(*recv))
+                        .and_then(|rc| self.resolve_virtual(&rc, &impl_id))
+                        .or(Some(em))
+                };
+                let Some(em) = resolved else {
+                    return Ok(unresolvable(self));
+                };
+                let mut args = lam.captured.clone();
+                args.extend_from_slice(sam_args);
+                Ok(Some((em, args, None)))
+            }
+            kind => {
+                self.halted = true;
+                self.halt_reason = Some(format!(
+                    "unsupported lambda impl handle kind: {kind:?} for {}->{}",
+                    crate::android::hle::dotted_name(&impl_id.class),
+                    impl_id.name
+                ));
+                Ok(None)
+            }
+        }
+    }
+
+    /// Dispatch an invoke on a lambda object to its implementation
+    /// (milestone 8), from inside a running frame: the caller
+    /// advances past the invoke and the implementation runs as a
+    /// normal callee frame, its return value landing in
+    /// `self.result` like any other call.
+    fn dispatch_lambda(
+        &mut self,
+        frame_idx: usize,
+        insn: &Insn,
+        lam: &crate::android::hle::LambdaInfo,
+        sam_args: &[Value],
+    ) -> Result<()> {
+        let Some((em, args, ov)) = self.lambda_target(lam, sam_args)? else {
+            return Ok(()); // unsupported kind; VM halted with a reason
+        };
+        let Some(code) = em.code.clone() else {
+            // An abstract implementation (interface default we do not
+            // model): stub success, like the invoke path.
+            self.result = Value::Int(0);
+            self.stack[frame_idx].pc += insn.size;
+            return Ok(());
+        };
+        let invoke_pc = self.stack[frame_idx].pc;
+        self.stack[frame_idx].pc += insn.size;
+        self.push_frame(em.method_idx, code, &args, invoke_pc)?;
+        if let Some(ov) = ov {
+            if let Some(top) = self.stack.last_mut() {
+                top.return_override = Some(ov);
+            }
+        }
+        Ok(())
+    }
+
+    /// Call a method on a specific object from the host (milestone
+    /// 8): when the object is a lambda and the requested method is
+    /// its SAM, dispatch to the lambda's implementation; otherwise
+    /// resolve through the object's class hierarchy exactly like
+    /// `call_resolved`. `args` includes the receiver first, matching
+    /// `call_resolved`'s convention. Used by the runtime's click
+    /// delivery, whose listener may be a lambda.
+    pub fn call_object_method(
+        &mut self,
+        recv: Value,
+        name: &str,
+        params: &[&str],
+        ret: &str,
+        args: &[Value],
+    ) -> Result<()> {
+        if let Some(lam) = self.host.lambda_info(recv) {
+            let sam_match = lam.sam_name == name
+                && lam.sam_params.len() == params.len()
+                && lam
+                    .sam_params
+                    .iter()
+                    .zip(params.iter())
+                    .all(|(a, b)| a.as_str() == *b);
+            if sam_match {
+                let sam_args: Vec<Value> = args.iter().skip(1).copied().collect();
+                if let Some((em, call_args, ov)) = self.lambda_target(&lam, &sam_args)? {
+                    if let Some(code) = em.code.clone() {
+                        self.push_frame(em.method_idx, code, &call_args, 0)?;
+                        if let Some(ov) = ov {
+                            if let Some(top) = self.stack.last_mut() {
+                                top.return_override = Some(ov);
+                            }
+                        }
+                        self.halted = false;
+                        self.halt_reason = None;
+                    }
+                    return Ok(());
+                }
+                if self.halted {
+                    return Ok(()); // unsupported kind; reason recorded
+                }
+            }
+        }
+        let class = self.host.class_of(recv).ok_or_else(|| {
+            AndroidError::Vm("call_object_method: receiver has no runtime class".into())
+        })?;
+        self.call_resolved(&class, name, params, ret, args)
     }
 
     fn reg(&self, frame_idx: usize, idx: u32) -> Result<Value> {
@@ -1582,6 +2209,44 @@ fn aioobe_throw(len: i32, idx: i32) -> AndroidError {
     AndroidError::Throw {
         class: "Ljava/lang/ArrayIndexOutOfBoundsException;".into(),
         message: format!("length={len}; index={idx}"),
+    }
+}
+
+/// Format one `StringConcatFactory` bootstrap constant (the values
+/// a `\u{2}` recipe slot consumes): strings verbatim, primitives by
+/// value, method types in descriptor form.
+fn concat_const_string(c: &crate::android::dex::CallSiteArg) -> String {
+    use crate::android::dex::CallSiteArg as A;
+    match c {
+        A::Str(s) => s.clone(),
+        A::Int(i) => i.to_string(),
+        A::Long(l) => l.to_string(),
+        A::Byte(b) => b.to_string(),
+        A::Short(s) => s.to_string(),
+        A::Char(ch) => char::from_u32(*ch as u32)
+            .unwrap_or('\u{fffd}')
+            .to_string(),
+        A::Float(f) => f.to_string(),
+        A::Double(d) => d.to_string(),
+        A::Boolean(b) => {
+            if *b {
+                "true".into()
+            } else {
+                "false".into()
+            }
+        }
+        A::Null => "null".into(),
+        A::MethodType(p) => {
+            let mut s = String::from("(");
+            for param in &p.parameters {
+                s.push_str(param);
+            }
+            s.push(')');
+            s.push_str(&p.return_type);
+            s
+        }
+        A::Type(t) => crate::android::hle::dotted_name(t),
+        _ => String::new(),
     }
 }
 
@@ -1760,6 +2425,8 @@ mod tests {
             fields: Vec::new(),
             methods: Vec::new(),
             classes: Vec::new(),
+            method_handles: Vec::new(),
+            call_sites: Vec::new(),
         })
     }
 

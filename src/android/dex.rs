@@ -1,6 +1,9 @@
-//! Minimal DEX 035 parser (in-memory).
+//! Minimal DEX parser (in-memory), DEX 035 through 039 tables,
+//! including the 038+ call-site / method-handle tables.
 
+use crate::android::decode;
 use crate::android::error::{AndroidError, Result};
+use crate::android::opcodes;
 
 #[derive(Debug, Clone)]
 pub struct DexFile {
@@ -11,9 +14,142 @@ pub struct DexFile {
     pub fields: Vec<FieldId>,
     pub methods: Vec<MethodId>,
     pub classes: Vec<ClassDef>,
+    /// `method_handle_ids` (DEX 038+; empty for older files). Indices
+    /// into this table are what `CallSite::bootstrap` and
+    /// `CallSiteArg::MethodHandle` refer to (fork milestone 8).
+    pub method_handles: Vec<MethodHandle>,
+    /// `call_site_ids` (DEX 038+; empty for older files), the targets
+    /// of `invoke-custom` / `invoke-custom/range` (fork milestone 8).
+    pub call_sites: Vec<CallSite>,
 }
 
+/// A parsed DEX `encoded_value`. Indices are into the owning DEX's
+/// tables; `DexFile::merge` remaps them when DEXes are combined.
+#[derive(Debug, Clone, PartialEq)]
+pub enum EncodedValue {
+    Byte(i8),
+    Short(i16),
+    Char(u16),
+    Int(i32),
+    Long(i64),
+    Float(f32),
+    Double(f64),
+    /// proto_ids index.
+    MethodType(u32),
+    /// method_handle_ids index.
+    MethodHandle(u32),
+    /// string_ids index.
+    Str(u32),
+    /// type_ids index.
+    Type(u32),
+    /// field_ids index.
+    Field(u32),
+    /// method_ids index.
+    Method(u32),
+    /// field_ids index (enum constants are fields).
+    Enum(u32),
+    Array(Vec<EncodedValue>),
+    Null,
+    Boolean(bool),
+}
+
+/// The kind of a `method_handle_id_item` (DEX spec values 0x00–0x08).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HandleKind {
+    StaticPut,
+    StaticGet,
+    InstancePut,
+    InstanceGet,
+    InvokeStatic,
+    InvokeInstance,
+    InvokeConstructor,
+    InvokeDirect,
+    InvokeInterface,
+    Unknown(u16),
+}
+
+impl HandleKind {
+    pub fn from_u16(v: u16) -> Self {
+        match v {
+            0 => HandleKind::StaticPut,
+            1 => HandleKind::StaticGet,
+            2 => HandleKind::InstancePut,
+            3 => HandleKind::InstanceGet,
+            4 => HandleKind::InvokeStatic,
+            5 => HandleKind::InvokeInstance,
+            6 => HandleKind::InvokeConstructor,
+            7 => HandleKind::InvokeDirect,
+            8 => HandleKind::InvokeInterface,
+            other => HandleKind::Unknown(other),
+        }
+    }
+
+    /// True for the field-access kinds (0x00–0x03), whose index names
+    /// a field; false for the invoke kinds, whose index names a method.
+    pub fn is_field(self) -> bool {
+        matches!(
+            self,
+            HandleKind::StaticPut
+                | HandleKind::StaticGet
+                | HandleKind::InstancePut
+                | HandleKind::InstanceGet
+        )
+    }
+}
+
+/// One `method_handle_id_item`: a kind plus a field or method index
+/// (into the owning DEX's tables), depending on the kind.
 #[derive(Debug, Clone)]
+pub struct MethodHandle {
+    pub kind: HandleKind,
+    pub field_or_method_idx: u32,
+}
+
+/// One bootstrap argument of a call site, with the string and proto
+/// payloads already resolved against the owning DEX (so a merged DEX
+/// only has to remap the raw indices that remain: method handles,
+/// methods, fields). Produced from `EncodedValue` at parse time.
+#[derive(Debug, Clone, PartialEq)]
+pub enum CallSiteArg {
+    MethodHandle(u32),
+    MethodType(ProtoId),
+    Str(String),
+    Type(String),
+    Byte(i8),
+    Short(i16),
+    Char(u16),
+    Int(i32),
+    Long(i64),
+    Float(f32),
+    Double(f64),
+    Method(u32),
+    Field(u32),
+    Null,
+    Boolean(bool),
+    Array(Vec<CallSiteArg>),
+    /// Anything else (annotations, enums): kept raw, unused by the
+    /// bootstrap implementations.
+    Other(EncodedValue),
+}
+
+/// One `call_site_id_item`, decoded: the bootstrap method handle, the
+/// name and invoked signature shared by all bootstraps, and the
+/// bootstrap-specific arguments that follow them (for
+/// LambdaMetafactory: SAM proto, impl handle, specialized proto; for
+/// StringConcatFactory: the recipe string, then the constants).
+#[derive(Debug, Clone)]
+pub struct CallSite {
+    /// Index into `DexFile::method_handles`.
+    pub bootstrap: u32,
+    pub name: String,
+    /// The invoked signature: parameters are the values the
+    /// `invoke-custom` instruction itself passes, the return type is
+    /// what it produces.
+    pub proto: ProtoId,
+    pub args: Vec<CallSiteArg>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct ProtoId {
     pub shorty: String,
     pub return_type: String,
@@ -43,6 +179,14 @@ pub struct ClassDef {
     /// `interfaces_off` type_list), as type descriptors. Milestone 5.
     pub interfaces: Vec<String>,
     pub class_data_off: u32,
+    /// Field indices of the class's static fields, in `class_data`
+    /// order — the keys `static_values` lines up against (milestone 8).
+    pub static_fields: Vec<u32>,
+    /// The class def's `static_values` encoded array: compile-time
+    /// constant initializers for the static fields (may be shorter
+    /// than `static_fields`; trailing fields default to zero/null).
+    /// Applied by the VM before `<clinit>` runs (milestone 8).
+    pub static_values: Vec<EncodedValue>,
     pub direct_methods: Vec<EncodedMethod>,
     pub virtual_methods: Vec<EncodedMethod>,
 }
@@ -198,6 +342,7 @@ impl DexFile {
             let superclass_idx = read_u32(data, base + 8)?;
             let interfaces_off = read_u32(data, base + 12)?;
             let class_data_off = read_u32(data, base + 24)?;
+            let static_values_off = read_u32(data, base + 28)?;
             let descriptor = types
                 .get(class_idx)
                 .cloned()
@@ -208,10 +353,20 @@ impl DexFile {
                 types.get(superclass_idx as usize).cloned()
             };
 
-            let (direct_methods, virtual_methods) = if class_data_off == 0 {
-                (Vec::new(), Vec::new())
+            let (static_fields, direct_methods, virtual_methods) = if class_data_off == 0 {
+                (Vec::new(), Vec::new(), Vec::new())
             } else {
                 parse_class_data(data, class_data_off as usize)?
+            };
+
+            // static_values is an encoded_array parallel to the
+            // class_data static fields (milestone 8). A malformed one
+            // degrades to "no constant initializers" rather than
+            // failing the whole DEX.
+            let static_values = if static_values_off == 0 {
+                Vec::new()
+            } else {
+                parse_encoded_array(data, static_values_off as usize).unwrap_or_default()
             };
 
             // interfaces_off points at a type_list: u32 size followed by
@@ -236,10 +391,20 @@ impl DexFile {
                 superclass,
                 interfaces,
                 class_data_off,
+                static_fields,
+                static_values,
                 direct_methods,
                 virtual_methods,
             });
         }
+
+        // Method handles and call sites (DEX 038+). Their locations
+        // come from the map_list, which every real DEX carries and
+        // whose section types are version-independent; hand-built
+        // DEX 035 fixtures have map_off == 0 and simply get none.
+        let (method_handles, call_sites) = parse_handles_and_call_sites(
+            data, &strings, &types, &protos,
+        )?;
 
         Ok(DexFile {
             data: data.to_vec(),
@@ -249,6 +414,8 @@ impl DexFile {
             fields,
             methods,
             classes,
+            method_handles,
+            call_sites,
         })
     }
 
@@ -302,9 +469,469 @@ impl DexFile {
     pub fn string(&self, idx: u32) -> Option<&str> {
         self.strings.get(idx as usize).map(|s| s.as_str())
     }
+
+    /// Merge another DEX (a `classes2.dex`, `classes3.dex`, …) into
+    /// this one, producing the single unified table space the VM
+    /// executes against (fork milestone 8, multidex).
+    ///
+    /// Tables are unified by value: strings and types deduplicate by
+    /// content, protos/fields/methods by their resolved identity, so
+    /// a member *defined* in one DEX and *referenced* from another
+    /// lands on one index — exactly the property cross-DEX calls rely
+    /// on. Method handles and call sites are appended (their indices
+    /// are only reached through call sites, which are remapped).
+    /// Every merged class's code is rewritten in place: method/field/
+    /// type/string/call-site operands in its instructions, the type
+    /// indices in its try/catch tables, and its `static_values` all
+    /// move to the unified indices. Duplicate class definitions keep
+    /// the first DEX's copy (Android's first-dex-wins rule); the
+    /// loser's code is dropped.
+    ///
+    /// Note the DEX operand-width limit this inherits: instruction
+    /// operands are u16, so a merged table can address at most 65536
+    /// entries per kind from instruction operands — ample for the
+    /// APK sizes this VM targets.
+    pub fn merge(&mut self, other: DexFile) {
+        use std::collections::HashMap;
+
+        // --- index remaps for other's tables -------------------------
+        let mut str_map: HashMap<String, u32> = self
+            .strings
+            .iter()
+            .enumerate()
+            .map(|(i, s)| (s.clone(), i as u32))
+            .collect();
+        let str_remap: Vec<u32> = other
+            .strings
+            .iter()
+            .map(|s| match str_map.get(s) {
+                Some(&i) => i,
+                None => {
+                    let i = self.strings.len() as u32;
+                    self.strings.push(s.clone());
+                    str_map.insert(s.clone(), i);
+                    i
+                }
+            })
+            .collect();
+
+        let mut type_map: HashMap<String, u32> = self
+            .types
+            .iter()
+            .enumerate()
+            .map(|(i, s)| (s.clone(), i as u32))
+            .collect();
+        let type_remap: Vec<u32> = other
+            .types
+            .iter()
+            .map(|s| match type_map.get(s) {
+                Some(&i) => i,
+                None => {
+                    let i = self.types.len() as u32;
+                    self.types.push(s.clone());
+                    type_map.insert(s.clone(), i);
+                    i
+                }
+            })
+            .collect();
+
+        let proto_key = |p: &ProtoId| {
+            let mut k = p.shorty.clone();
+            k.push('\u{1}');
+            k.push_str(&p.return_type);
+            for param in &p.parameters {
+                k.push('\u{1}');
+                k.push_str(param);
+            }
+            k
+        };
+        let mut proto_map: HashMap<String, u32> = self
+            .protos
+            .iter()
+            .enumerate()
+            .map(|(i, p)| (proto_key(p), i as u32))
+            .collect();
+        let proto_remap: Vec<u32> = other
+            .protos
+            .iter()
+            .map(|p| match proto_map.get(&proto_key(p)) {
+                Some(&i) => i,
+                None => {
+                    let i = self.protos.len() as u32;
+                    self.protos.push(p.clone());
+                    proto_map.insert(proto_key(p), i);
+                    i
+                }
+            })
+            .collect();
+
+        let mut field_map: HashMap<(String, String, String), u32> = self
+            .fields
+            .iter()
+            .enumerate()
+            .map(|(i, f)| {
+                (
+                    (f.class.clone(), f.type_desc.clone(), f.name.clone()),
+                    i as u32,
+                )
+            })
+            .collect();
+        let field_remap: Vec<u32> = other
+            .fields
+            .iter()
+            .map(|f| {
+                let key = (f.class.clone(), f.type_desc.clone(), f.name.clone());
+                match field_map.get(&key) {
+                    Some(&i) => i,
+                    None => {
+                        let i = self.fields.len() as u32;
+                        self.fields.push(f.clone());
+                        field_map.insert(key, i);
+                        i
+                    }
+                }
+            })
+            .collect();
+
+        let mut method_map: HashMap<(String, String, String), u32> = self
+            .methods
+            .iter()
+            .enumerate()
+            .map(|(i, m)| {
+                (
+                    (m.class.clone(), m.name.clone(), proto_key(&m.proto)),
+                    i as u32,
+                )
+            })
+            .collect();
+        let method_remap: Vec<u32> = other
+            .methods
+            .iter()
+            .map(|m| {
+                let key = (m.class.clone(), m.name.clone(), proto_key(&m.proto));
+                match method_map.get(&key) {
+                    Some(&i) => i,
+                    None => {
+                        let i = self.methods.len() as u32;
+                        self.methods.push(m.clone());
+                        method_map.insert(key, i);
+                        i
+                    }
+                }
+            })
+            .collect();
+
+        // --- method handles: appended, indices remapped by kind -----
+        let handle_base = self.method_handles.len() as u32;
+        let handle_remap: Vec<u32> = other
+            .method_handles
+            .iter()
+            .map(|h| {
+                let idx = if h.kind.is_field() {
+                    field_remap
+                        .get(h.field_or_method_idx as usize)
+                        .copied()
+                        .unwrap_or(h.field_or_method_idx)
+                } else {
+                    method_remap
+                        .get(h.field_or_method_idx as usize)
+                        .copied()
+                        .unwrap_or(h.field_or_method_idx)
+                };
+                let i = self.method_handles.len() as u32;
+                self.method_handles.push(MethodHandle {
+                    kind: h.kind,
+                    field_or_method_idx: idx,
+                });
+                i
+            })
+            .collect();
+        let _ = handle_base;
+
+        // --- call sites: appended, bootstrap/arg indices remapped ---
+        let site_remap: Vec<u32> = other
+            .call_sites
+            .iter()
+            .map(|site| {
+                let i = self.call_sites.len() as u32;
+                self.call_sites.push(CallSite {
+                    bootstrap: handle_remap
+                        .get(site.bootstrap as usize)
+                        .copied()
+                        .unwrap_or(site.bootstrap),
+                    name: site.name.clone(),
+                    proto: site.proto.clone(),
+                    args: site
+                        .args
+                        .iter()
+                        .map(|a| {
+                            remap_call_site_arg(
+                                a,
+                                &handle_remap,
+                                &method_remap,
+                                &field_remap,
+                            )
+                        })
+                        .collect(),
+                });
+                i
+            })
+            .collect();
+
+        // --- classes: remap code, first-dex-wins on duplicates ------
+        let maps = Remap {
+            strings: &str_remap,
+            types: &type_remap,
+            fields: &field_remap,
+            methods: &method_remap,
+            protos: &proto_remap,
+            handles: &handle_remap,
+            sites: &site_remap,
+        };
+        for mut class in other.classes {
+            if self.class_def(&class.descriptor).is_some() {
+                continue;
+            }
+            class.static_fields = class
+                .static_fields
+                .iter()
+                .map(|&f| field_remap.get(f as usize).copied().unwrap_or(f))
+                .collect();
+            class.static_values = class
+                .static_values
+                .iter()
+                .map(|v| remap_encoded_value(v, &maps))
+                .collect();
+            for em in class
+                .direct_methods
+                .iter_mut()
+                .chain(class.virtual_methods.iter_mut())
+            {
+                em.method_idx = method_remap
+                    .get(em.method_idx as usize)
+                    .copied()
+                    .unwrap_or(em.method_idx);
+                if let Some(code) = &mut em.code {
+                    for h in &mut code.handlers {
+                        h.typed = h
+                            .typed
+                            .iter()
+                            .map(|&(t, a)| {
+                                (
+                                    type_remap.get(t as usize).copied().unwrap_or(t),
+                                    a,
+                                )
+                            })
+                            .collect();
+                    }
+                    remap_insns(&mut code.insns, &maps);
+                }
+            }
+            self.classes.push(class);
+        }
+    }
 }
 
-fn parse_class_data(data: &[u8], mut off: usize) -> Result<(Vec<EncodedMethod>, Vec<EncodedMethod>)> {
+/// Index remap tables used while merging one DEX into another.
+struct Remap<'a> {
+    strings: &'a [u32],
+    types: &'a [u32],
+    fields: &'a [u32],
+    methods: &'a [u32],
+    protos: &'a [u32],
+    handles: &'a [u32],
+    sites: &'a [u32],
+}
+
+impl Remap<'_> {
+    fn get(&self, table: &[u32], idx: u32) -> u32 {
+        table.get(idx as usize).copied().unwrap_or(idx)
+    }
+}
+
+fn remap_encoded_value(v: &EncodedValue, maps: &Remap) -> EncodedValue {
+    match v {
+        EncodedValue::MethodType(i) => EncodedValue::MethodType(maps.get(maps.protos, *i)),
+        EncodedValue::MethodHandle(i) => EncodedValue::MethodHandle(maps.get(maps.handles, *i)),
+        EncodedValue::Str(i) => EncodedValue::Str(maps.get(maps.strings, *i)),
+        EncodedValue::Type(i) => EncodedValue::Type(maps.get(maps.types, *i)),
+        EncodedValue::Field(i) => EncodedValue::Field(maps.get(maps.fields, *i)),
+        EncodedValue::Method(i) => EncodedValue::Method(maps.get(maps.methods, *i)),
+        EncodedValue::Enum(i) => EncodedValue::Enum(maps.get(maps.fields, *i)),
+        EncodedValue::Array(items) => EncodedValue::Array(
+            items.iter().map(|x| remap_encoded_value(x, maps)).collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
+fn remap_call_site_arg(
+    a: &CallSiteArg,
+    handles: &[u32],
+    methods: &[u32],
+    fields: &[u32],
+) -> CallSiteArg {
+    let get = |t: &[u32], i: u32| t.get(i as usize).copied().unwrap_or(i);
+    match a {
+        CallSiteArg::MethodHandle(i) => CallSiteArg::MethodHandle(get(handles, *i)),
+        CallSiteArg::Method(i) => CallSiteArg::Method(get(methods, *i)),
+        CallSiteArg::Field(i) => CallSiteArg::Field(get(fields, *i)),
+        CallSiteArg::Array(items) => CallSiteArg::Array(
+            items
+                .iter()
+                .map(|x| remap_call_site_arg(x, handles, methods, fields))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
+/// Rewrite the index operands of one method's instructions from a
+/// merged-away DEX's tables into the unified tables. The walk decodes
+/// linearly with the interpreter's own decoder; `fill-array-data` /
+/// switch payloads (reached by offset, never by fall-through) are
+/// recorded when their instruction is seen and skipped when the walk
+/// reaches them, so payload bytes are never mistaken for code.
+fn remap_insns(insns: &mut [u16], maps: &Remap) {
+    use std::collections::BTreeMap;
+    let mut payloads: BTreeMap<usize, usize> = BTreeMap::new(); // start -> end
+    let mut pc = 0usize;
+    while pc < insns.len() {
+        if let Some(&end) = payloads.get(&pc) {
+            pc = end;
+            continue;
+        }
+        let Some(insn) = decode::decode(insns, pc) else {
+            break;
+        };
+        let size = insn.size.max(1);
+        match insn.op {
+            opcodes::PACKED_SWITCH | opcodes::SPARSE_SWITCH | opcodes::FILL_ARRAY_DATA => {
+                let start = (pc as i32 + insn.b as i32) as usize;
+                if let Some(len) = payload_len(insns, start, insn.op) {
+                    payloads.insert(start, start + len);
+                }
+            }
+            _ => {}
+        }
+        // const-string/jumbo carries a 32-bit index across two units;
+        // handle it before taking the single-unit borrow below.
+        if insn.op == opcodes::CONST_STRING_JUMBO && pc + 2 < insns.len() {
+            let idx = (insns[pc + 1] as u32) | ((insns[pc + 2] as u32) << 16);
+            let idx = maps.get(maps.strings, idx);
+            insns[pc + 1] = (idx & 0xffff) as u16;
+            insns[pc + 2] = (idx >> 16) as u16;
+        }
+        if pc + 1 < insns.len() {
+            let w = &mut insns[pc + 1];
+            match insn.op {
+                opcodes::CONST_STRING => *w = maps.get(maps.strings, *w as u32) as u16,
+                // 21c type operands.
+                opcodes::NEW_INSTANCE | opcodes::CHECK_CAST | opcodes::CONST_CLASS => {
+                    *w = maps.get(maps.types, *w as u32) as u16
+                }
+                // 21c field operands (static field access).
+                opcodes::SGET
+                | opcodes::SGET_WIDE
+                | opcodes::SGET_BOOLEAN
+                | opcodes::SGET_OBJECT
+                | opcodes::SGET_BYTE
+                | opcodes::SGET_CHAR
+                | opcodes::SGET_SHORT
+                | opcodes::SPUT
+                | opcodes::SPUT_WIDE
+                | opcodes::SPUT_BOOLEAN
+                | opcodes::SPUT_OBJECT
+                | opcodes::SPUT_BYTE
+                | opcodes::SPUT_CHAR
+                | opcodes::SPUT_SHORT => *w = maps.get(maps.fields, *w as u32) as u16,
+                // 22c: type operand (instance-of, new-array) or field
+                // operand (instance field access) in the second unit.
+                opcodes::INSTANCE_OF | opcodes::NEW_ARRAY => {
+                    *w = maps.get(maps.types, *w as u32) as u16
+                }
+                opcodes::IGET
+                | opcodes::IGET_WIDE
+                | opcodes::IGET_BOOLEAN
+                | opcodes::IGET_OBJECT
+                | opcodes::IGET_BYTE
+                | opcodes::IGET_CHAR
+                | opcodes::IGET_SHORT
+                | opcodes::IPUT
+                | opcodes::IPUT_WIDE
+                | opcodes::IPUT_BOOLEAN
+                | opcodes::IPUT_OBJECT
+                | opcodes::IPUT_BYTE
+                | opcodes::IPUT_CHAR
+                | opcodes::IPUT_SHORT => *w = maps.get(maps.fields, *w as u32) as u16,
+                // 35c type operand.
+                opcodes::FILLED_NEW_ARRAY => *w = maps.get(maps.types, *w as u32) as u16,
+                // 35c / 3rc method operands.
+                opcodes::INVOKE_VIRTUAL
+                | opcodes::INVOKE_SUPER
+                | opcodes::INVOKE_DIRECT
+                | opcodes::INVOKE_STATIC
+                | opcodes::INVOKE_INTERFACE
+                | opcodes::INVOKE_VIRTUAL_RANGE
+                | opcodes::INVOKE_SUPER_RANGE
+                | opcodes::INVOKE_DIRECT_RANGE
+                | opcodes::INVOKE_STATIC_RANGE
+                | opcodes::INVOKE_INTERFACE_RANGE
+                | opcodes::INVOKE_POLYMORPHIC
+                | opcodes::INVOKE_POLYMORPHIC_RANGE => {
+                    *w = maps.get(maps.methods, *w as u32) as u16
+                }
+                // 45cc / 4rcc call-site operands.
+                opcodes::INVOKE_CUSTOM | opcodes::INVOKE_CUSTOM_RANGE => {
+                    *w = maps.get(maps.sites, *w as u32) as u16
+                }
+                opcodes::CONST_METHOD_HANDLE => {
+                    *w = maps.get(maps.handles, *w as u32) as u16
+                }
+                opcodes::CONST_METHOD_TYPE => *w = maps.get(maps.protos, *w as u32) as u16,
+                _ => {}
+            }
+        }
+        pc += size;
+    }
+}
+
+/// Length in code units of the payload at `start` for a 31t
+/// instruction of the given opcode, or `None` when the payload ident
+/// does not match (not actually a payload).
+fn payload_len(insns: &[u16], start: usize, op: u8) -> Option<usize> {
+    let at = |i: usize| insns.get(start + i).copied();
+    match op {
+        opcodes::FILL_ARRAY_DATA => {
+            if at(0)? != 0x0300 {
+                return None;
+            }
+            let width = at(1)? as usize;
+            let count = (at(2)? as u32) | ((at(3)? as u32) << 16);
+            Some(4 + (width * count as usize + 1) / 2)
+        }
+        opcodes::PACKED_SWITCH => {
+            if at(0)? != 0x0100 {
+                return None;
+            }
+            let size = at(1)? as usize;
+            Some(4 + 2 * size)
+        }
+        opcodes::SPARSE_SWITCH => {
+            if at(0)? != 0x0200 {
+                return None;
+            }
+            let size = at(1)? as usize;
+            Some(2 + 4 * size)
+        }
+        _ => None,
+    }
+}
+
+fn parse_class_data(
+    data: &[u8],
+    mut off: usize,
+) -> Result<(Vec<u32>, Vec<EncodedMethod>, Vec<EncodedMethod>)> {
     let (static_fields_size, n1) = read_uleb128(data, off)?;
     off += n1;
     let (instance_fields_size, n2) = read_uleb128(data, off)?;
@@ -314,11 +941,21 @@ fn parse_class_data(data: &[u8], mut off: usize) -> Result<(Vec<EncodedMethod>, 
     let (virtual_methods_size, n4) = read_uleb128(data, off)?;
     off += n4;
 
-    for _ in 0..(static_fields_size + instance_fields_size) {
-        let (_, a) = read_uleb128(data, off)?;
+    // Encoded fields are (field_idx_diff, access_flags) pairs with
+    // cumulative indices. The static ones are recorded: the class
+    // def's `static_values` array lines up against them by position
+    // (milestone 8).
+    let mut static_fields = Vec::with_capacity(static_fields_size as usize);
+    let mut field_idx = 0u32;
+    for i in 0..(static_fields_size + instance_fields_size) {
+        let (diff, a) = read_uleb128(data, off)?;
         off += a;
         let (_, b) = read_uleb128(data, off)?;
         off += b;
+        field_idx = field_idx.wrapping_add(diff);
+        if i < static_fields_size {
+            static_fields.push(field_idx);
+        }
     }
 
     let mut direct = Vec::new();
@@ -365,7 +1002,7 @@ fn parse_class_data(data: &[u8], mut off: usize) -> Result<(Vec<EncodedMethod>, 
         });
     }
 
-    Ok((direct, virtuals))
+    Ok((static_fields, direct, virtuals))
 }
 
 fn parse_code_item(data: &[u8], off: usize) -> Result<CodeItem> {
@@ -443,6 +1080,264 @@ fn parse_code_item(data: &[u8], off: usize) -> Result<CodeItem> {
         tries,
         handlers,
     })
+}
+
+/// Parse one `encoded_value` at `off`, returning the value and the
+/// offset just past it. Type codes follow the DEX spec: the low 5
+/// bits of the first byte are the type, the high 3 bits are
+/// `value_arg` (byte count − 1 for sized payloads, the value itself
+/// for boolean). Float/double payloads are *left-aligned*: the bytes
+/// present are the most significant bytes of the IEEE bit pattern and
+/// the missing low bytes are zero.
+fn parse_encoded_value(data: &[u8], off: usize) -> Result<(EncodedValue, usize)> {
+    let b = *data
+        .get(off)
+        .ok_or_else(|| AndroidError::Dex("encoded_value OOB".into()))?;
+    let value_type = b & 0x1f;
+    let value_arg = (b >> 5) as usize;
+    let pos = off + 1;
+    // Sized payloads are `value_arg + 1` little-endian bytes at `pos`.
+    let sized = |signed: bool| read_sized_raw(data, pos, value_arg, signed);
+    let (v, end) = match value_type {
+        0x00 => sized(true).map(|(x, e)| (EncodedValue::Byte(x as i8), e))?,
+        0x02 => sized(true).map(|(x, e)| (EncodedValue::Short(x as i16), e))?,
+        0x03 => sized(false).map(|(x, e)| (EncodedValue::Char(x as u16), e))?,
+        0x04 => sized(true).map(|(x, e)| (EncodedValue::Int(x as i32), e))?,
+        0x05 => sized(true).map(|(x, e)| (EncodedValue::Long(x), e))?,
+        0x06 => {
+            let n = value_arg + 1;
+            if n > 4 {
+                return Err(AndroidError::Dex("encoded float too wide".into()));
+            }
+            sized(false)
+                .map(|(x, e)| (EncodedValue::Float(f32::from_bits((x as u32) << ((4 - n) * 8))), e))?
+        }
+        0x07 => {
+            let n = value_arg + 1;
+            if n > 8 {
+                return Err(AndroidError::Dex("encoded double too wide".into()));
+            }
+            sized(false).map(|(x, e)| {
+                (
+                    EncodedValue::Double(f64::from_bits((x as u64) << ((8 - n) * 8))),
+                    e,
+                )
+            })?
+        }
+        0x15 => sized(false).map(|(x, e)| (EncodedValue::MethodType(x as u32), e))?,
+        0x16 => sized(false).map(|(x, e)| (EncodedValue::MethodHandle(x as u32), e))?,
+        0x17 => sized(false).map(|(x, e)| (EncodedValue::Str(x as u32), e))?,
+        0x18 => sized(false).map(|(x, e)| (EncodedValue::Type(x as u32), e))?,
+        0x19 => sized(false).map(|(x, e)| (EncodedValue::Field(x as u32), e))?,
+        0x1a => sized(false).map(|(x, e)| (EncodedValue::Method(x as u32), e))?,
+        0x1b => sized(false).map(|(x, e)| (EncodedValue::Enum(x as u32), e))?,
+        0x1c => {
+            let vals = parse_encoded_array(data, pos)?;
+            // Advance past the array by re-walking it (arrays in call
+            // sites and static values are tiny).
+            let mut p = pos;
+            let (count, n) = read_uleb128(data, p)?;
+            p += n;
+            for _ in 0..count {
+                let (_, np) = parse_encoded_value(data, p)?;
+                p = np;
+            }
+            (EncodedValue::Array(vals), p)
+        }
+        0x1e => (EncodedValue::Null, pos),
+        0x1f => (EncodedValue::Boolean(value_arg != 0), pos),
+        other => {
+            return Err(AndroidError::Dex(format!(
+                "unsupported encoded_value type 0x{other:02x}"
+            )))
+        }
+    };
+    Ok((v, end))
+}
+
+/// Read an encoded_value sized payload: `value_arg + 1` little-endian
+/// bytes at `pos`, optionally sign-extended. Returns the value and
+/// the offset just past the payload.
+fn read_sized_raw(data: &[u8], pos: usize, value_arg: usize, signed: bool) -> Result<(i64, usize)> {
+    let n = value_arg + 1;
+    let mut raw: u64 = 0;
+    for i in 0..n {
+        let byte = *data
+            .get(pos + i)
+            .ok_or_else(|| AndroidError::Dex("encoded_value payload OOB".into()))?;
+        raw |= (byte as u64) << (8 * i);
+    }
+    let v = if signed && n < 8 && (raw >> (8 * n - 1)) & 1 == 1 {
+        (raw as i64) | (-1i64 << (8 * n))
+    } else {
+        raw as i64
+    };
+    Ok((v, pos + n))
+}
+
+/// Parse an `encoded_array`: a uleb128 count followed by that many
+/// encoded values.
+fn parse_encoded_array(data: &[u8], off: usize) -> Result<Vec<EncodedValue>> {
+    let (count, n) = read_uleb128(data, off)?;
+    let mut pos = off + n;
+    let mut out = Vec::with_capacity(count as usize);
+    for _ in 0..count {
+        let (v, np) = parse_encoded_value(data, pos)?;
+        out.push(v);
+        pos = np;
+    }
+    Ok(out)
+}
+
+/// Locate the `method_handle_ids` (map type 0x0008) and
+/// `call_site_ids` (map type 0x0007) sections through the DEX
+/// map_list and decode them. Files without a map (hand-built
+/// fixtures, DEX 035) yield empty tables. A malformed call site is
+/// kept as a stub entry whose name marks it, so executing it reports
+/// an unsupported bootstrap instead of failing the whole load.
+fn parse_handles_and_call_sites(
+    data: &[u8],
+    strings: &[String],
+    types: &[String],
+    protos: &[ProtoId],
+) -> Result<(Vec<MethodHandle>, Vec<CallSite>)> {
+    let mut handles = Vec::new();
+    let mut sites = Vec::new();
+    if data.len() < 56 {
+        return Ok((handles, sites));
+    }
+    let map_off = read_u32(data, 52)? as usize;
+    if map_off == 0 {
+        return Ok((handles, sites));
+    }
+    let count = read_u32(data, map_off)? as usize;
+    let mut handles_sec: Option<(usize, usize)> = None;
+    let mut sites_sec: Option<(usize, usize)> = None;
+    for i in 0..count {
+        let base = map_off + 4 + i * 12;
+        let ty = read_u16(data, base)? as u32;
+        let size = read_u32(data, base + 4)? as usize;
+        let off = read_u32(data, base + 8)? as usize;
+        match ty {
+            0x0007 => sites_sec = Some((size, off)),
+            0x0008 => handles_sec = Some((size, off)),
+            _ => {}
+        }
+    }
+
+    if let Some((size, off)) = handles_sec {
+        for i in 0..size {
+            let base = off + i * 8;
+            let kind = HandleKind::from_u16(read_u16(data, base)?);
+            let idx = read_u32(data, base + 4)?;
+            handles.push(MethodHandle {
+                kind,
+                field_or_method_idx: idx,
+            });
+        }
+    }
+
+    if let Some((size, off)) = sites_sec {
+        for i in 0..size {
+            let site_off = read_u32(data, off + i * 4)? as usize;
+            match parse_encoded_array(data, site_off) {
+                Ok(vals) => sites.push(decode_call_site(vals, strings, types, protos)),
+                Err(_) => sites.push(CallSite {
+                    bootstrap: u32::MAX,
+                    name: "<malformed call site>".into(),
+                    proto: ProtoId {
+                        shorty: String::new(),
+                        return_type: "V".into(),
+                        parameters: Vec::new(),
+                    },
+                    args: Vec::new(),
+                }),
+            }
+        }
+    }
+    Ok((handles, sites))
+}
+
+/// Convert a call site's encoded array — `[bootstrap handle, name,
+/// invoked proto, bootstrap args…]` — into a `CallSite`, resolving
+/// string and proto payloads against the DEX tables.
+fn decode_call_site(
+    vals: Vec<EncodedValue>,
+    strings: &[String],
+    types: &[String],
+    protos: &[ProtoId],
+) -> CallSite {
+    let mut it = vals.into_iter();
+    let bootstrap = match it.next() {
+        Some(EncodedValue::MethodHandle(h)) => h,
+        _ => u32::MAX,
+    };
+    let name = match it.next() {
+        Some(EncodedValue::Str(s)) => strings.get(s as usize).cloned().unwrap_or_default(),
+        _ => String::new(),
+    };
+    let proto = match it.next() {
+        Some(EncodedValue::MethodType(p)) => protos.get(p as usize).cloned().unwrap_or(ProtoId {
+            shorty: String::new(),
+            return_type: "V".into(),
+            parameters: Vec::new(),
+        }),
+        _ => ProtoId {
+            shorty: String::new(),
+            return_type: "V".into(),
+            parameters: Vec::new(),
+        },
+    };
+    let args = it
+        .map(|v| resolve_call_site_arg(v, strings, types, protos))
+        .collect();
+    CallSite {
+        bootstrap,
+        name,
+        proto,
+        args,
+    }
+}
+
+fn resolve_call_site_arg(
+    v: EncodedValue,
+    strings: &[String],
+    types: &[String],
+    protos: &[ProtoId],
+) -> CallSiteArg {
+    match v {
+        EncodedValue::MethodHandle(h) => CallSiteArg::MethodHandle(h),
+        EncodedValue::MethodType(p) => match protos.get(p as usize) {
+            Some(proto) => CallSiteArg::MethodType(proto.clone()),
+            None => CallSiteArg::Other(v),
+        },
+        EncodedValue::Str(s) => match strings.get(s as usize) {
+            Some(s) => CallSiteArg::Str(s.clone()),
+            None => CallSiteArg::Other(v),
+        },
+        EncodedValue::Type(t) => match types.get(t as usize) {
+            Some(t) => CallSiteArg::Type(t.clone()),
+            None => CallSiteArg::Other(v),
+        },
+        EncodedValue::Byte(x) => CallSiteArg::Byte(x),
+        EncodedValue::Short(x) => CallSiteArg::Short(x),
+        EncodedValue::Char(x) => CallSiteArg::Char(x),
+        EncodedValue::Int(x) => CallSiteArg::Int(x),
+        EncodedValue::Long(x) => CallSiteArg::Long(x),
+        EncodedValue::Float(x) => CallSiteArg::Float(x),
+        EncodedValue::Double(x) => CallSiteArg::Double(x),
+        EncodedValue::Method(m) => CallSiteArg::Method(m),
+        EncodedValue::Field(f) => CallSiteArg::Field(f),
+        EncodedValue::Enum(f) => CallSiteArg::Field(f),
+        EncodedValue::Null => CallSiteArg::Null,
+        EncodedValue::Boolean(b) => CallSiteArg::Boolean(b),
+        EncodedValue::Array(items) => CallSiteArg::Array(
+            items
+                .into_iter()
+                .map(|x| resolve_call_site_arg(x, strings, types, protos))
+                .collect(),
+        ),
+    }
 }
 
 fn read_u16(data: &[u8], off: usize) -> Result<u16> {

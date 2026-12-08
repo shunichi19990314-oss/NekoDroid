@@ -32,7 +32,10 @@ pub fn load_apk_bytes(apk_bytes: &[u8]) -> Result<LoadedApk> {
     let mut archive = ZipArchive::new(cursor)
         .map_err(|e| AndroidError::NotZip(e.to_string()))?;
 
-    let mut dex_bytes: Option<Vec<u8>> = None;
+    // Multidex (milestone 8): classes.dex, classes2.dex,
+    // classes3.dex, … in numeric order. The first is the base table
+    // space; the rest are merged into it (see `DexFile::merge`).
+    let mut dex_parts: Vec<(u32, Vec<u8>)> = Vec::new();
     let mut manifest_bytes: Option<Vec<u8>> = None;
     let mut arsc_bytes: Option<Vec<u8>> = None;
     let mut res_files: HashMap<String, Vec<u8>> = HashMap::new();
@@ -42,11 +45,11 @@ pub fn load_apk_bytes(apk_bytes: &[u8]) -> Result<LoadedApk> {
             .by_index(i)
             .map_err(|e| AndroidError::NotZip(e.to_string()))?;
         let name = file.name().to_string();
-        if name == "classes.dex" {
+        if let Some(n) = dex_file_number(&name) {
             let mut buf = Vec::new();
             file.read_to_end(&mut buf)
                 .map_err(|e| AndroidError::NotZip(e.to_string()))?;
-            dex_bytes = Some(buf);
+            dex_parts.push((n, buf));
         } else if name == "AndroidManifest.xml" {
             let mut buf = Vec::new();
             file.read_to_end(&mut buf)
@@ -68,8 +71,17 @@ pub fn load_apk_bytes(apk_bytes: &[u8]) -> Result<LoadedApk> {
         }
     }
 
-    let dex_bytes = dex_bytes.ok_or(AndroidError::MissingDex)?;
-    let dex = DexFile::parse(&dex_bytes)?;
+    if dex_parts.is_empty() {
+        return Err(AndroidError::MissingDex);
+    }
+    dex_parts.sort_by_key(|(n, _)| *n);
+    let mut parts = dex_parts.into_iter();
+    let (_, first) = parts.next().expect("checked non-empty");
+    let mut dex = DexFile::parse(&first)?;
+    for (_, bytes) in parts {
+        let extra = DexFile::parse(&bytes)?;
+        dex.merge(extra);
+    }
 
     let (package_name, launcher_activity) = if let Some(m) = manifest_bytes.as_deref() {
         axml::parse_package_and_launcher(m).unwrap_or_else(|_| {
@@ -94,6 +106,22 @@ pub fn load_apk_bytes(apk_bytes: &[u8]) -> Result<LoadedApk> {
         apk_size: apk_bytes.len(),
         resources,
     })
+}
+
+/// The multidex sequence number of a ZIP entry name: `classes.dex`
+/// is 1, `classes2.dex` is 2, and so on. `None` for anything else
+/// (including lookalikes such as `classes0.dex` or `classes.dex.bak`).
+fn dex_file_number(name: &str) -> Option<u32> {
+    let stem = name.strip_suffix(".dex")?.strip_prefix("classes")?;
+    if stem.is_empty() {
+        return Some(1);
+    }
+    let n: u32 = stem.parse().ok()?;
+    if n >= 2 {
+        Some(n)
+    } else {
+        None
+    }
 }
 
 fn guess_package_from_dex(dex: &DexFile) -> String {
@@ -126,7 +154,19 @@ fn descriptor_to_package(desc: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::descriptor_to_package;
+    use super::{descriptor_to_package, dex_file_number};
+
+    #[test]
+    fn dex_file_number_orders_multidex_entries() {
+        assert_eq!(dex_file_number("classes.dex"), Some(1));
+        assert_eq!(dex_file_number("classes2.dex"), Some(2));
+        assert_eq!(dex_file_number("classes10.dex"), Some(10));
+        assert_eq!(dex_file_number("classes0.dex"), None);
+        assert_eq!(dex_file_number("classes1.dex"), None);
+        assert_eq!(dex_file_number("classes.dex.bak"), None);
+        assert_eq!(dex_file_number("res/classes2.dex"), None);
+        assert_eq!(dex_file_number("classes2.txt"), None);
+    }
 
     #[test]
     fn descriptor_to_package_extracts_package_from_class() {

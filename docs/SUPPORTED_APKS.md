@@ -2,7 +2,24 @@
 
 NekoDroid's browser APK path is a constrained HLE Dalvik runner. It is not full Android.
 
-## Supported now (Milestone 7)
+## Supported now (Milestone 8)
+
+| APK | Notes |
+|-----|--------|
+| `testdata/real-modern.apk` | **A third real APK, compiled with default javac settings and `d8 --no-desugaring`** (sources in `examples/real-modern/`), so its DEX keeps the invokedynamic constructs the milestone-6/7 APKs avoided: a **lambda `OnClickListener`** (`invoke-custom` / `LambdaMetafactory`), **string concatenation with `+`** (`invoke-custom` / `StringConcatFactory.makeConcatWithConstants`, recipe `Tapped: \u0001!`), a **non-constant `<clinit>`** (a `StringBuilder`-built static field), and **multidex** — `GreetingHelper` lives in `classes2.dex`. Launch renders `Greeting from clinit #42` / `Tap`; clicking the button runs the lambda and the title becomes `Tapped: Greeting from clinit #42!`. Verified by the Rust test `real_modern_apk_runs_lambda_concat_clinit_and_multidex` |
+
+Milestone 8 removes the three structural blockers for default-built
+APKs: `invoke-custom` (call-site + method-handle tables parsed from
+the DEX map list; LambdaMetafactory and StringConcatFactory
+bootstraps implemented, anything else halts with a report naming the
+bootstrap), `<clinit>` execution on first active use (new-instance,
+static method calls, static field access, Activity launch — with
+`static_values` constant initializers applied first and ART's
+same-thread recursion rule), and multidex loading (`classes.dex` +
+`classesN.dex` merged into one unified, index-remapped table space,
+first-dex-wins on duplicate classes).
+
+## Supported before (Milestone 7)
 
 | APK | Notes |
 |-----|--------|
