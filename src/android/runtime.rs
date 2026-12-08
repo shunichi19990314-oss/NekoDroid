@@ -236,6 +236,77 @@ mod tests {
     }
 
     #[test]
+    fn exceptions_dex_exercises_catch_switches_and_doubles() {
+        use crate::android::dex::DexFile;
+        use crate::android::fixture;
+        use crate::android::hle::Value;
+        use crate::android::interp::Vm;
+
+        let bytes = fixture::build_exceptions_dex().expect("exceptions dex");
+        let dex = DexFile::parse(&bytes).expect("parse");
+        // The try tables survived the round trip: main has two try
+        // items, each with one typed ArithmeticException handler.
+        let main_code = dex
+            .classes
+            .iter()
+            .flat_map(|c| c.direct_methods.iter().chain(c.virtual_methods.iter()))
+            .find(|m| dex.methods[m.method_idx as usize].name == "main")
+            .and_then(|m| m.code.as_ref())
+            .expect("main code");
+        assert_eq!(main_code.tries.len(), 2);
+        assert_eq!(main_code.handlers.len(), 2);
+        for t in &main_code.tries {
+            let h = &main_code.handlers[t.handler];
+            assert_eq!(h.typed.len(), 1);
+            assert_eq!(
+                dex.types[h.typed[0].0 as usize],
+                "Ljava/lang/ArithmeticException;"
+            );
+            assert_eq!(h.catch_all, None);
+        }
+
+        let mut vm = Vm::new(dex);
+        vm.call_method("Lcom/nekodroid/Exc;", "main", &[Value::Obj(0)])
+            .expect("call");
+        let _ = vm.run_batch(10_000).expect("run");
+        assert!(vm.halted, "halt reason: {:?}", vm.halt_reason);
+        assert_eq!(vm.halt_reason, None, "main returns normally");
+        assert_eq!(
+            vm.host.logs,
+            vec![
+                "/ by zero".to_string(),
+                "200".to_string(),
+                "700".to_string(),
+                "3.75".to_string(),
+                "21".to_string(),
+                "55".to_string()
+            ],
+            "caught getMessage, packed/sparse switch, double add, invoke-range sum, propagated catch"
+        );
+    }
+
+    #[test]
+    fn uncaught_exception_halts_with_report() {
+        use crate::android::dex::DexFile;
+        use crate::android::fixture;
+        use crate::android::hle::Value;
+        use crate::android::interp::Vm;
+
+        let bytes = fixture::build_exceptions_dex().expect("exceptions dex");
+        let dex = DexFile::parse(&bytes).expect("parse");
+        let mut vm = Vm::new(dex);
+        vm.call_method("Lcom/nekodroid/Exc;", "boom", &[] as &[Value])
+            .expect("call");
+        let _ = vm.run_batch(10_000).expect("run");
+        assert!(vm.halted);
+        assert_eq!(
+            vm.halt_reason.as_deref(),
+            Some("Uncaught exception: java.lang.ArithmeticException: / by zero")
+        );
+        assert!(vm.host.logs.is_empty());
+    }
+
+    #[test]
     fn wide_decode_formats() {
         use crate::android::decode;
         use crate::android::opcodes;

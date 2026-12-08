@@ -57,6 +57,29 @@ pub struct CodeItem {
     pub ins_size: u16,
     pub outs_size: u16,
     pub insns: Vec<u16>,
+    /// Try/catch table (`try_item[]`); empty when the method has none.
+    pub tries: Vec<TryItem>,
+    /// Catch handler lists referenced by `TryItem::handler`.
+    pub handlers: Vec<CatchHandler>,
+}
+
+/// One `try_item`: the handler list at `handlers[handler]` covers the
+/// code-unit range `[start_addr, start_addr + insn_count)`.
+#[derive(Debug, Clone)]
+pub struct TryItem {
+    pub start_addr: u32,
+    pub insn_count: u16,
+    /// Index into `CodeItem::handlers`.
+    pub handler: usize,
+}
+
+/// One `encoded_catch_handler`: typed handlers in declaration order,
+/// plus an optional catch-all address.
+#[derive(Debug, Clone)]
+pub struct CatchHandler {
+    /// `(type_idx into DexFile::types, handler address in code units)`.
+    pub typed: Vec<(u32, u32)>,
+    pub catch_all: Option<u32>,
 }
 
 impl DexFile {
@@ -298,18 +321,76 @@ fn parse_code_item(data: &[u8], off: usize) -> Result<CodeItem> {
     let registers_size = read_u16(data, off)?;
     let ins_size = read_u16(data, off + 2)?;
     let outs_size = read_u16(data, off + 4)?;
-    let _tries_size = read_u16(data, off + 6)?;
+    let tries_size = read_u16(data, off + 6)? as usize;
     let _debug_info = read_u32(data, off + 8)?;
     let insns_size = read_u32(data, off + 12)? as usize;
     let mut insns = Vec::with_capacity(insns_size);
     for i in 0..insns_size {
         insns.push(read_u16(data, off + 16 + i * 2)?);
     }
+
+    // Try/catch tables follow the insns: a padding u16 when insns_size
+    // is odd (so try items stay 4-byte aligned), then tries_size
+    // try_items (8 bytes each), then the encoded_catch_handler_list.
+    // handler_off in a try_item is relative to the start of that list.
+    let mut tries = Vec::new();
+    let mut handlers = Vec::new();
+    if tries_size > 0 {
+        let mut pos = off + 16 + insns_size * 2;
+        if insns_size % 2 == 1 {
+            pos += 2;
+        }
+        let list_start = pos + tries_size * 8;
+
+        let mut p = list_start;
+        let (count, n) = read_uleb128(data, p)?;
+        p += n;
+        let mut offset_to_index = std::collections::HashMap::new();
+        for _ in 0..count {
+            offset_to_index.insert(p - list_start, handlers.len());
+            let (size_s, n) = read_sleb128(data, p)?;
+            p += n;
+            let mut typed = Vec::new();
+            for _ in 0..size_s.unsigned_abs() {
+                let (type_idx, n1) = read_uleb128(data, p)?;
+                p += n1;
+                let (addr, n2) = read_uleb128(data, p)?;
+                p += n2;
+                typed.push((type_idx, addr));
+            }
+            let catch_all = if size_s <= 0 {
+                let (addr, n3) = read_uleb128(data, p)?;
+                p += n3;
+                Some(addr)
+            } else {
+                None
+            };
+            handlers.push(CatchHandler { typed, catch_all });
+        }
+
+        for i in 0..tries_size {
+            let base = pos + i * 8;
+            let start_addr = read_u32(data, base)?;
+            let insn_count = read_u16(data, base + 4)?;
+            let handler_off = read_u16(data, base + 6)? as usize;
+            let handler = *offset_to_index.get(&handler_off).ok_or_else(|| {
+                AndroidError::Dex("try_item handler_off not in catch list".into())
+            })?;
+            tries.push(TryItem {
+                start_addr,
+                insn_count,
+                handler,
+            });
+        }
+    }
+
     Ok(CodeItem {
         registers_size,
         ins_size,
         outs_size,
         insns,
+        tries,
+        handlers,
     })
 }
 
@@ -341,6 +422,31 @@ fn read_uleb128(data: &[u8], off: usize) -> Result<(u32, usize)> {
         shift += 7;
         if shift > 28 {
             return Err(AndroidError::Dex("uleb overflow".into()));
+        }
+    }
+    Ok((result, i))
+}
+
+fn read_sleb128(data: &[u8], off: usize) -> Result<(i32, usize)> {
+    let mut result: i32 = 0;
+    let mut shift = 0;
+    let mut i = 0;
+    loop {
+        let b = *data
+            .get(off + i)
+            .ok_or_else(|| AndroidError::Dex("sleb OOB".into()))? as i32;
+        result |= (b & 0x7f) << shift;
+        i += 1;
+        if b & 0x80 == 0 {
+            // Sign-extend from the last byte's sign bit.
+            if shift + 7 < 32 && (b & 0x40) != 0 {
+                result |= -1i32 << (shift + 7);
+            }
+            break;
+        }
+        shift += 7;
+        if shift > 28 {
+            return Err(AndroidError::Dex("sleb overflow".into()));
         }
     }
     Ok((result, i))

@@ -12,6 +12,12 @@ pub struct HleHost {
     pub touch_x: i32,
     pub touch_y: i32,
     pub touch_down: bool,
+    /// An exception raised inside an HLE method (e.g. String.charAt out
+    /// of range). HLE methods have no error channel of their own, so
+    /// they stash the exception object here; the interpreter checks it
+    /// right after every `try_invoke` and dispatches it like a
+    /// DEX-raised throw (fork milestone 4).
+    pub pending_throw: Option<Value>,
 }
 
 #[derive(Debug, Clone)]
@@ -22,6 +28,13 @@ pub enum HleObject {
     StringBuilder(String),
     Instance { class: String, fields: Vec<(u32, Value)> },
     Array { len: i32, elems: Vec<Value> },
+    /// A throwable object: exception class (a descriptor) plus the
+    /// optional detail message. Created by the VM for its own faults
+    /// (div-by-zero, null access, ...) and by `new`+`<init>` on the
+    /// well-known `java.lang` throwable classes, so `throw`, handler
+    /// matching, and `getMessage()`/`toString()` all see a real object
+    /// (fork milestone 4).
+    Exception { class: String, message: Option<String> },
     Null,
 }
 
@@ -86,6 +99,46 @@ impl HleHost {
             elems: vec![fill; n],
         });
         Value::Obj(self.objects.len() as u32)
+    }
+
+    /// Allocate a throwable object of the given exception class (a
+    /// descriptor) with an optional detail message.
+    pub fn alloc_exception(&mut self, class: &str, message: Option<String>) -> Value {
+        self.objects.push(HleObject::Exception {
+            class: class.to_string(),
+            message,
+        });
+        Value::Obj(self.objects.len() as u32)
+    }
+
+    /// The class descriptor of a throwable-ish object: exception objects
+    /// carry their class directly; plain instances use their instance
+    /// class (a user-defined exception created with `new-instance`).
+    /// `None` for non-objects and non-instance objects.
+    pub fn exception_class(&self, v: Value) -> Option<String> {
+        match &self.objects[self.obj_slot(v)?] {
+            HleObject::Exception { class, .. } => Some(class.clone()),
+            HleObject::Instance { class, .. } => Some(class.clone()),
+            _ => None,
+        }
+    }
+
+    /// The detail message of an exception object, if it has one.
+    pub fn exception_message(&self, v: Value) -> Option<String> {
+        match &self.objects[self.obj_slot(v)?] {
+            HleObject::Exception { message, .. } => message.clone(),
+            _ => None,
+        }
+    }
+
+    /// Record a `StringIndexOutOfBoundsException` for the interpreter to
+    /// dispatch after the current HLE call returns (see `pending_throw`).
+    fn raise_string_oob(&mut self, message: String) {
+        let exc = self.alloc_exception(
+            "Ljava/lang/StringIndexOutOfBoundsException;",
+            Some(message),
+        );
+        self.pending_throw = Some(exc);
     }
 
     /// Allocate an array pre-filled with `elems` (`filled-new-array`).
@@ -231,6 +284,10 @@ impl HleHost {
                     HleObject::Instance { class, .. } => {
                         format!("{}@{:x}", dotted_name(class), slot + 1)
                     }
+                    HleObject::Exception { class, message } => match message {
+                        Some(m) => format!("{}: {}", dotted_name(class), m),
+                        None => dotted_name(class),
+                    },
                     HleObject::Array { .. } => format!("[array]@{:x}", slot + 1),
                     HleObject::Null => "null".to_string(),
                 },
@@ -374,6 +431,12 @@ impl HleHost {
             return Some(v);
         }
 
+        // java.lang.Throwable family: <init> on the well-known exception
+        // classes, getMessage()/toString() on throwable objects.
+        if let Some(v) = self.try_invoke_throwable(method, args) {
+            return Some(v);
+        }
+
         // Activity.<init> / Object.<init>
         if name == "<init>" {
             return Some(Value::Int(0));
@@ -422,6 +485,87 @@ impl HleHost {
             Some("D") => f64::from_bits(wide_pair(args, start) as u64).to_string(),
             _ => self.value_of_string(first),
         }
+    }
+
+    /// `java.lang.Throwable` family HLE.
+    ///
+    /// - `<init>` on one of the well-known throwable classes converts
+    ///   the fresh `Instance` (from `new-instance`) into an `Exception`
+    ///   object, capturing the `(String)` / `(CharSequence)` message
+    ///   argument when present, so a later `throw` carries it.
+    /// - `getMessage()` / `toString()` answer from exception objects,
+    ///   and from plain instances of the well-known classes (which
+    ///   have no message).
+    fn try_invoke_throwable(&mut self, method: &MethodId, args: &[Value]) -> Option<Value> {
+        let name = method.name.as_str();
+        let recv = *args.first()?;
+
+        if name == "<init>" {
+            if !is_throwable_class(&method.class) {
+                return None;
+            }
+            let slot = self.obj_slot(recv)?;
+            let matches_class = match &self.objects[slot] {
+                HleObject::Instance { class, .. } => *class == method.class,
+                HleObject::Exception { .. } => true,
+                _ => false,
+            };
+            if !matches_class {
+                return None;
+            }
+            let msg = match method.proto.parameters.first().map(|s| s.as_str()) {
+                Some("Ljava/lang/String;") | Some("Ljava/lang/CharSequence;") => {
+                    args.get(1).and_then(|v| self.string_content(*v))
+                }
+                _ => None,
+            };
+            match &mut self.objects[slot] {
+                obj @ HleObject::Instance { .. } => {
+                    *obj = HleObject::Exception {
+                        class: method.class.clone(),
+                        message: msg,
+                    };
+                }
+                HleObject::Exception { message, .. } => {
+                    if msg.is_some() {
+                        *message = msg;
+                    }
+                }
+                _ => unreachable!(),
+            }
+            return Some(Value::Int(0));
+        }
+
+        if name == "getMessage" || name == "toString" {
+            let slot = self.obj_slot(recv)?;
+            match &self.objects[slot] {
+                HleObject::Exception { class, message } => {
+                    let class = class.clone();
+                    let message = message.clone();
+                    if name == "getMessage" {
+                        return Some(match message {
+                            Some(m) => self.alloc_string(m),
+                            None => Value::Obj(0),
+                        });
+                    }
+                    let text = match message {
+                        Some(m) => format!("{}: {}", dotted_name(&class), m),
+                        None => dotted_name(&class),
+                    };
+                    return Some(self.alloc_string(text));
+                }
+                HleObject::Instance { class, .. } if is_throwable_class(class) => {
+                    if name == "getMessage" {
+                        return Some(Value::Obj(0));
+                    }
+                    let text = dotted_name(class);
+                    return Some(self.alloc_string(text));
+                }
+                _ => return None,
+            }
+        }
+
+        None
     }
 
     /// `java.lang.String` HLE: `valueOf` overloads, constructors, and the
@@ -490,7 +634,16 @@ impl HleHost {
         match name {
             "length" => Some(Value::Int(utf16_len(&s))),
             "isEmpty" => Some(Value::Int(if s.is_empty() { 1 } else { 0 })),
-            "charAt" => Some(Value::Int(utf16_unit(&s, args.get(1)?.as_int()))),
+            "charAt" => {
+                let idx = args.get(1)?.as_int();
+                if idx < 0 || idx >= utf16_len(&s) {
+                    // Real StringIndexOutOfBoundsException since
+                    // milestone 4 (was clamped leniently before).
+                    self.raise_string_oob(format!("String index out of range: {idx}"));
+                    return Some(Value::Int(0));
+                }
+                Some(Value::Int(utf16_unit(&s, idx)))
+            }
             "equals" => {
                 let other = args.get(1).copied().unwrap_or(Value::Obj(0));
                 let eq = other == recv || self.get_string(other) == Some(s.as_str());
@@ -516,6 +669,13 @@ impl HleHost {
                 } else {
                     utf16_len(&s)
                 };
+                let len = utf16_len(&s);
+                if begin < 0 || end > len || begin > end {
+                    self.raise_string_oob(format!(
+                        "begin {begin}, end {end}, length {len}"
+                    ));
+                    return Some(Value::Int(0));
+                }
                 Some(self.alloc_string(utf16_substring(&s, begin, end)))
             }
             "toString" => Some(recv),
@@ -606,7 +766,12 @@ impl HleHost {
             "charAt" => {
                 self.builder_slot(recv)?;
                 let content = self.string_content(recv)?;
-                Some(Value::Int(utf16_unit(&content, args.get(1)?.as_int())))
+                let idx = args.get(1)?.as_int();
+                if idx < 0 || idx >= utf16_len(&content) {
+                    self.raise_string_oob(format!("String index out of range: {idx}"));
+                    return Some(Value::Int(0));
+                }
+                Some(Value::Int(utf16_unit(&content, idx)))
             }
             _ => None,
         }
@@ -625,14 +790,25 @@ impl HleHost {
         let content = self.string_content(recv)?;
         match method.name.as_str() {
             "length" => Some(Value::Int(utf16_len(&content))),
-            "charAt" => Some(Value::Int(utf16_unit(
-                &content,
-                args.get(1)?.as_int(),
-            ))),
+            "charAt" => {
+                let idx = args.get(1)?.as_int();
+                if idx < 0 || idx >= utf16_len(&content) {
+                    self.raise_string_oob(format!("String index out of range: {idx}"));
+                    return Some(Value::Int(0));
+                }
+                Some(Value::Int(utf16_unit(&content, idx)))
+            }
             "toString" => Some(self.alloc_string(content)),
             "subSequence" => {
                 let begin = args.get(1)?.as_int();
                 let end = args.get(2)?.as_int();
+                let len = utf16_len(&content);
+                if begin < 0 || end > len || begin > end {
+                    self.raise_string_oob(format!(
+                        "begin {begin}, end {end}, length {len}"
+                    ));
+                    return Some(Value::Int(0));
+                }
                 Some(self.alloc_string(utf16_substring(&content, begin, end)))
             }
             _ => None,
@@ -644,6 +820,31 @@ fn is_builder_class(class: &str) -> bool {
     matches!(
         class,
         "Ljava/lang/StringBuilder;" | "Ljava/lang/StringBuffer;"
+    )
+}
+
+/// The well-known `java.lang` throwable classes whose `<init>` the HLE
+/// converts into real exception objects. User-defined exception classes
+/// still work as plain instances (the VM reads their class from the
+/// instance when a `throw` happens).
+fn is_throwable_class(class: &str) -> bool {
+    matches!(
+        class,
+        "Ljava/lang/Throwable;"
+            | "Ljava/lang/Error;"
+            | "Ljava/lang/Exception;"
+            | "Ljava/lang/RuntimeException;"
+            | "Ljava/lang/ArithmeticException;"
+            | "Ljava/lang/NullPointerException;"
+            | "Ljava/lang/IndexOutOfBoundsException;"
+            | "Ljava/lang/ArrayIndexOutOfBoundsException;"
+            | "Ljava/lang/StringIndexOutOfBoundsException;"
+            | "Ljava/lang/ClassCastException;"
+            | "Ljava/lang/IllegalArgumentException;"
+            | "Ljava/lang/NumberFormatException;"
+            | "Ljava/lang/IllegalStateException;"
+            | "Ljava/lang/UnsupportedOperationException;"
+            | "Ljava/io/IOException;"
     )
 }
 
@@ -703,7 +904,7 @@ fn java_string_hash(s: &str) -> i32 {
 }
 
 /// `Ljava/lang/String;` -> `java.lang.String` (for default toString).
-fn dotted_name(desc: &str) -> String {
+pub fn dotted_name(desc: &str) -> String {
     let core = desc
         .strip_prefix('L')
         .and_then(|s| s.strip_suffix(';'))
@@ -941,6 +1142,78 @@ mod tests {
         assert_eq!(host.get_string(obj), Some("copied"));
         let len = host.try_invoke(&mid(STR, "length", "I", &[]), &[obj]);
         assert_eq!(len, Some(Value::Int(6)));
+    }
+
+    #[test]
+    fn throwable_init_captures_message_and_getmessage_works() {
+        let mut host = HleHost::default();
+        let cls = "Ljava/lang/IllegalStateException;";
+        let obj = host.alloc_instance(cls.to_string());
+        let msg = host.alloc_string("bad state".to_string());
+        let r = host.try_invoke(
+            &mid(cls, "<init>", "V", &["Ljava/lang/String;"]),
+            &[obj, msg],
+        );
+        assert_eq!(r, Some(Value::Int(0)));
+        assert_eq!(host.exception_class(obj), Some(cls.to_string()));
+        assert_eq!(host.exception_message(obj), Some("bad state".to_string()));
+
+        let get = mid("Ljava/lang/Throwable;", "getMessage", STR, &[]);
+        let out = host.try_invoke(&get, &[obj]).expect("getMessage");
+        assert_eq!(host.get_string(out), Some("bad state"));
+
+        let ts = mid("Ljava/lang/Throwable;", "toString", STR, &[]);
+        let out = host.try_invoke(&ts, &[obj]).expect("toString");
+        assert_eq!(
+            host.get_string(out),
+            Some("java.lang.IllegalStateException: bad state")
+        );
+
+        // No-arg construction: getMessage returns null, toString the
+        // bare dotted class name.
+        let obj2 = host.alloc_instance("Ljava/lang/ArithmeticException;".to_string());
+        let r = host.try_invoke(
+            &mid("Ljava/lang/ArithmeticException;", "<init>", "V", &[]),
+            &[obj2],
+        );
+        assert_eq!(r, Some(Value::Int(0)));
+        let out = host.try_invoke(&get, &[obj2]).expect("getMessage null");
+        assert_eq!(out, Value::Obj(0));
+        let out = host.try_invoke(&ts, &[obj2]).expect("toString bare");
+        assert_eq!(host.get_string(out), Some("java.lang.ArithmeticException"));
+    }
+
+    #[test]
+    fn string_oob_raises_pending_throw() {
+        let mut host = HleHost::default();
+        let s = host.alloc_string("Hello".to_string());
+        let r = host.try_invoke(&mid(STR, "charAt", "C", &["I"]), &[s, Value::Int(9)]);
+        assert_eq!(r, Some(Value::Int(0)), "dummy value; the throw carries it");
+        let exc = host.pending_throw.take().expect("pending throw set");
+        assert_eq!(
+            host.exception_class(exc),
+            Some("Ljava/lang/StringIndexOutOfBoundsException;".to_string())
+        );
+        assert_eq!(
+            host.exception_message(exc),
+            Some("String index out of range: 9".to_string())
+        );
+
+        let r = host.try_invoke(
+            &mid(STR, "substring", STR, &["I", "I"]),
+            &[s, Value::Int(3), Value::Int(2)],
+        );
+        assert_eq!(r, Some(Value::Int(0)));
+        let exc = host.pending_throw.take().expect("pending throw set");
+        assert_eq!(
+            host.exception_message(exc),
+            Some("begin 3, end 2, length 5".to_string())
+        );
+
+        // In-range calls stay throw-free.
+        let r = host.try_invoke(&mid(STR, "charAt", "C", &["I"]), &[s, Value::Int(0)]);
+        assert_eq!(r, Some(Value::Int('H' as i32)));
+        assert!(host.pending_throw.is_none());
     }
 
     #[test]

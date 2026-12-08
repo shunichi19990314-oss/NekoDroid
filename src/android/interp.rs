@@ -13,6 +13,14 @@ struct Frame {
     pc: usize,
     #[allow(dead_code)]
     method_idx: u32,
+    /// Pc of the invoke instruction that created this frame. When an
+    /// exception propagates out of this frame, the caller's handler
+    /// lookup runs at this address (the caller frame's own pc was
+    /// already advanced past the invoke).
+    invoke_pc: usize,
+    /// The exception object a handler in this frame should pick up
+    /// with `move-exception`; set by exception dispatch.
+    pending_exc: Option<Value>,
 }
 
 #[derive(Debug)]
@@ -49,13 +57,19 @@ impl Vm {
             .code
             .clone()
             .ok_or_else(|| AndroidError::Vm(format!("no code for {class}->{name}")))?;
-        self.push_frame(method_idx, code, args)?;
+        self.push_frame(method_idx, code, args, 0)?;
         self.halted = false;
         self.halt_reason = None;
         Ok(())
     }
 
-    fn push_frame(&mut self, method_idx: u32, code: CodeItem, args: &[Value]) -> Result<()> {
+    fn push_frame(
+        &mut self,
+        method_idx: u32,
+        code: CodeItem,
+        args: &[Value],
+        invoke_pc: usize,
+    ) -> Result<()> {
         let mut regs = vec![Value::Int(0); code.registers_size as usize];
         // Ins are placed at the end of the register file. A wide argument
         // occupies two slots (its `ins_size` counts both), so walk a slot
@@ -89,6 +103,8 @@ impl Vm {
             code,
             pc: 0,
             method_idx,
+            invoke_pc,
+            pending_exc: None,
         });
         Ok(())
     }
@@ -109,8 +125,19 @@ impl Vm {
         })?;
 
         self.steps += 1;
-        self.execute(frame_idx, insn)?;
-        Ok(!self.halted && !self.stack.is_empty())
+        match self.execute(frame_idx, insn) {
+            Ok(()) => Ok(!self.halted && !self.stack.is_empty()),
+            // A DEX exception raised by the instruction: materialize
+            // the exception object and run it through the try/catch
+            // tables. The faulting frame's pc still points at the
+            // faulting instruction, which is exactly the address the
+            // handler lookup needs.
+            Err(AndroidError::Throw { class, message }) => {
+                let exc = self.host.alloc_exception(&class, Some(message));
+                Ok(self.dispatch_exception(exc))
+            }
+            Err(e) => Err(e),
+        }
     }
 
     pub fn run_batch(&mut self, max_steps: u32) -> Result<u32> {
@@ -154,6 +181,31 @@ impl Vm {
                 let w = self.result.as_wide();
                 self.set_reg_wide(frame_idx, insn.a, w)?;
                 self.stack[frame_idx].pc += insn.size;
+            }
+            opcodes::MOVE_EXCEPTION => {
+                // The exception dispatch deposited the caught object in
+                // the frame; reading it does not clear it (matching
+                // ART, where the pending exception stays current until
+                // the next throw).
+                let exc = self
+                    .stack
+                    .get(frame_idx)
+                    .and_then(|f| f.pending_exc)
+                    .unwrap_or(Value::Obj(0));
+                self.set_reg(frame_idx, insn.a, exc)?;
+                self.stack[frame_idx].pc += insn.size;
+            }
+            opcodes::THROW => {
+                let exc = self.reg(frame_idx, insn.a)?;
+                if is_null(exc) {
+                    return Err(npe_throw("throw with null exception"));
+                }
+                // Dispatch sets the pc (handler) or halts (uncaught);
+                // do not advance past the throw either way.
+                self.dispatch_exception(exc);
+            }
+            opcodes::PACKED_SWITCH | opcodes::SPARSE_SWITCH => {
+                self.exec_switch(frame_idx, &insn)?;
             }
             opcodes::RETURN_VOID => {
                 self.stack.pop();
@@ -304,6 +356,9 @@ impl Vm {
             }
             opcodes::ARRAY_LENGTH => {
                 let arr = self.reg(frame_idx, insn.b)?;
+                if is_null(arr) {
+                    return Err(npe_throw("array length of a null reference"));
+                }
                 let len = self.host.array_len(arr).unwrap_or(0);
                 self.set_reg(frame_idx, insn.a, Value::Int(len))?;
                 self.stack[frame_idx].pc += insn.size;
@@ -316,6 +371,7 @@ impl Vm {
             | opcodes::AGET_SHORT => {
                 let arr = self.reg(frame_idx, insn.b)?;
                 let idx = self.reg(frame_idx, insn.c)?.as_int();
+                self.check_array_access(arr, idx)?;
                 let v = self.host.array_get(arr, idx).unwrap_or(Value::Int(0));
                 self.set_reg(frame_idx, insn.a, narrow_array_value(op, v))?;
                 self.stack[frame_idx].pc += insn.size;
@@ -323,6 +379,7 @@ impl Vm {
             opcodes::AGET_WIDE => {
                 let arr = self.reg(frame_idx, insn.b)?;
                 let idx = self.reg(frame_idx, insn.c)?.as_int();
+                self.check_array_access(arr, idx)?;
                 let w = self.host.array_get(arr, idx).map(|v| v.as_wide()).unwrap_or(0);
                 self.set_reg_wide(frame_idx, insn.a, w)?;
                 self.stack[frame_idx].pc += insn.size;
@@ -336,6 +393,7 @@ impl Vm {
                 let val = self.reg(frame_idx, insn.a)?;
                 let arr = self.reg(frame_idx, insn.b)?;
                 let idx = self.reg(frame_idx, insn.c)?.as_int();
+                self.check_array_access(arr, idx)?;
                 let _ = self.host.array_set(arr, idx, val);
                 self.stack[frame_idx].pc += insn.size;
             }
@@ -343,6 +401,7 @@ impl Vm {
                 let w = self.reg_wide(frame_idx, insn.a)?;
                 let arr = self.reg(frame_idx, insn.b)?;
                 let idx = self.reg(frame_idx, insn.c)?.as_int();
+                self.check_array_access(arr, idx)?;
                 let _ = self.host.array_set(arr, idx, Value::Wide(w));
                 self.stack[frame_idx].pc += insn.size;
             }
@@ -433,6 +492,68 @@ impl Vm {
                 } else {
                     0
                 };
+                self.set_reg(frame_idx, insn.a, Value::Int(v))?;
+                self.stack[frame_idx].pc += insn.size;
+            }
+            opcodes::ADD_FLOAT
+            | opcodes::SUB_FLOAT
+            | opcodes::MUL_FLOAT
+            | opcodes::DIV_FLOAT
+            | opcodes::REM_FLOAT => {
+                // Floats live in single registers as raw IEEE bits.
+                // Division by zero yields ±Infinity/NaN, never a throw.
+                let lhs = f32::from_bits(self.reg(frame_idx, insn.b)?.as_int() as u32);
+                let rhs = f32::from_bits(self.reg(frame_idx, insn.c)?.as_int() as u32);
+                let v = float_binop(op, lhs, rhs);
+                self.set_reg(frame_idx, insn.a, Value::Int(v.to_bits() as i32))?;
+                self.stack[frame_idx].pc += insn.size;
+            }
+            opcodes::ADD_FLOAT_2ADDR
+            | opcodes::SUB_FLOAT_2ADDR
+            | opcodes::MUL_FLOAT_2ADDR
+            | opcodes::DIV_FLOAT_2ADDR
+            | opcodes::REM_FLOAT_2ADDR => {
+                let lhs = f32::from_bits(self.reg(frame_idx, insn.a)?.as_int() as u32);
+                let rhs = f32::from_bits(self.reg(frame_idx, insn.b)?.as_int() as u32);
+                let v = float_binop(op - 0x20, lhs, rhs);
+                self.set_reg(frame_idx, insn.a, Value::Int(v.to_bits() as i32))?;
+                self.stack[frame_idx].pc += insn.size;
+            }
+            opcodes::ADD_DOUBLE
+            | opcodes::SUB_DOUBLE
+            | opcodes::MUL_DOUBLE
+            | opcodes::DIV_DOUBLE
+            | opcodes::REM_DOUBLE => {
+                // Doubles are wide values: the register pair holds the
+                // raw IEEE 754 bit pattern.
+                let lhs = f64::from_bits(self.reg_wide(frame_idx, insn.b)? as u64);
+                let rhs = f64::from_bits(self.reg_wide(frame_idx, insn.c)? as u64);
+                let v = double_binop(op, lhs, rhs);
+                self.set_reg_wide(frame_idx, insn.a, v.to_bits() as i64)?;
+                self.stack[frame_idx].pc += insn.size;
+            }
+            opcodes::ADD_DOUBLE_2ADDR
+            | opcodes::SUB_DOUBLE_2ADDR
+            | opcodes::MUL_DOUBLE_2ADDR
+            | opcodes::DIV_DOUBLE_2ADDR
+            | opcodes::REM_DOUBLE_2ADDR => {
+                let lhs = f64::from_bits(self.reg_wide(frame_idx, insn.a)? as u64);
+                let rhs = f64::from_bits(self.reg_wide(frame_idx, insn.b)? as u64);
+                let v = double_binop(op - 0x20, lhs, rhs);
+                self.set_reg_wide(frame_idx, insn.a, v.to_bits() as i64)?;
+                self.stack[frame_idx].pc += insn.size;
+            }
+            opcodes::CMPL_FLOAT | opcodes::CMPG_FLOAT => {
+                let lhs = f32::from_bits(self.reg(frame_idx, insn.b)?.as_int() as u32);
+                let rhs = f32::from_bits(self.reg(frame_idx, insn.c)?.as_int() as u32);
+                let v = fcmp(lhs as f64, rhs as f64, op == opcodes::CMPG_FLOAT);
+                self.set_reg(frame_idx, insn.a, Value::Int(v))?;
+                self.stack[frame_idx].pc += insn.size;
+            }
+            opcodes::CMPL_DOUBLE | opcodes::CMPG_DOUBLE => {
+                let lhs = f64::from_bits(self.reg_wide(frame_idx, insn.b)? as u64);
+                let rhs = f64::from_bits(self.reg_wide(frame_idx, insn.c)? as u64);
+                let v = fcmp(lhs, rhs, op == opcodes::CMPG_DOUBLE);
                 self.set_reg(frame_idx, insn.a, Value::Int(v))?;
                 self.stack[frame_idx].pc += insn.size;
             }
@@ -587,6 +708,9 @@ impl Vm {
             | opcodes::IGET_CHAR
             | opcodes::IGET_SHORT => {
                 let obj = self.reg(frame_idx, insn.b)?;
+                if is_null(obj) {
+                    return Err(npe_throw("field read on a null reference"));
+                }
                 let v = self.host.get_field(obj, insn.c);
                 self.set_reg(frame_idx, insn.a, narrow_field_value(op, v))?;
                 self.stack[frame_idx].pc += insn.size;
@@ -599,6 +723,9 @@ impl Vm {
             | opcodes::IPUT_SHORT => {
                 let val = self.reg(frame_idx, insn.a)?;
                 let obj = self.reg(frame_idx, insn.b)?;
+                if is_null(obj) {
+                    return Err(npe_throw("field write on a null reference"));
+                }
                 self.host.set_field(obj, insn.c, val);
                 self.stack[frame_idx].pc += insn.size;
             }
@@ -629,6 +756,9 @@ impl Vm {
             }
             opcodes::IGET_WIDE => {
                 let obj = self.reg(frame_idx, insn.b)?;
+                if is_null(obj) {
+                    return Err(npe_throw("field read on a null reference"));
+                }
                 let w = self.host.get_field(obj, insn.c).as_wide();
                 self.set_reg_wide(frame_idx, insn.a, w)?;
                 self.stack[frame_idx].pc += insn.size;
@@ -636,6 +766,9 @@ impl Vm {
             opcodes::IPUT_WIDE => {
                 let w = self.reg_wide(frame_idx, insn.a)?;
                 let obj = self.reg(frame_idx, insn.b)?;
+                if is_null(obj) {
+                    return Err(npe_throw("field write on a null reference"));
+                }
                 self.host.set_field(obj, insn.c, Value::Wide(w));
                 self.stack[frame_idx].pc += insn.size;
             }
@@ -656,6 +789,13 @@ impl Vm {
             | opcodes::INVOKE_INTERFACE => {
                 self.do_invoke(frame_idx, &insn)?;
             }
+            opcodes::INVOKE_VIRTUAL_RANGE
+            | opcodes::INVOKE_SUPER_RANGE
+            | opcodes::INVOKE_DIRECT_RANGE
+            | opcodes::INVOKE_STATIC_RANGE
+            | opcodes::INVOKE_INTERFACE_RANGE => {
+                self.do_invoke_range(frame_idx, &insn)?;
+            }
             _ => {
                 self.halted = true;
                 self.halt_reason = Some(format!(
@@ -672,8 +812,9 @@ impl Vm {
     }
 
     /// Integer binary operation shared by the 23x / 12x / 22s / 22b forms.
-    /// `op` is always the 23x opcode (0x90–0x9a). Division or remainder by
-    /// zero halts the VM, mirroring an uncaught ArithmeticException.
+    /// `op` is always the 23x opcode (0x90–0x9a). Division or remainder
+    /// by zero raises an `ArithmeticException` (see `AndroidError::Throw`);
+    /// whether it is caught or halts the VM is the dispatch's decision.
     fn int_binop(&mut self, op: u8, lhs: i32, rhs: i32) -> Result<i32> {
         let v = match op {
             opcodes::ADD_INT => lhs.wrapping_add(rhs),
@@ -681,13 +822,13 @@ impl Vm {
             opcodes::MUL_INT => lhs.wrapping_mul(rhs),
             opcodes::DIV_INT => {
                 if rhs == 0 {
-                    return Err(self.arith_fault());
+                    return Err(arith_throw());
                 }
                 lhs.wrapping_div(rhs)
             }
             opcodes::REM_INT => {
                 if rhs == 0 {
-                    return Err(self.arith_fault());
+                    return Err(arith_throw());
                 }
                 lhs.wrapping_rem(rhs)
             }
@@ -706,7 +847,7 @@ impl Vm {
     /// Long binary operation shared by the 23x / 12x forms. `op` is
     /// always the 23x opcode (0x9b–0xa5). Shift forms take the distance
     /// from a single int register, masked to 6 bits. Division or
-    /// remainder by zero halts the VM like an `ArithmeticException`.
+    /// remainder by zero raises an `ArithmeticException`.
     fn long_binop(&mut self, op: u8, lhs: i64, rhs: i64, shift_dist: i32) -> Result<i64> {
         let v = match op {
             opcodes::ADD_LONG => lhs.wrapping_add(rhs),
@@ -714,13 +855,13 @@ impl Vm {
             opcodes::MUL_LONG => lhs.wrapping_mul(rhs),
             opcodes::DIV_LONG => {
                 if rhs == 0 {
-                    return Err(self.arith_fault());
+                    return Err(arith_throw());
                 }
                 lhs.wrapping_div(rhs)
             }
             opcodes::REM_LONG => {
                 if rhs == 0 {
-                    return Err(self.arith_fault());
+                    return Err(arith_throw());
                 }
                 lhs.wrapping_rem(rhs)
             }
@@ -736,10 +877,180 @@ impl Vm {
         Ok(v)
     }
 
-    fn arith_fault(&mut self) -> AndroidError {
+    /// Validate an array element access: a null array raises
+    /// `NullPointerException`, an out-of-range index on a real array
+    /// raises `ArrayIndexOutOfBoundsException`. Non-array values keep
+    /// the historic lenient behaviour (reads yield 0, writes drop).
+    fn check_array_access(&self, arr: Value, idx: i32) -> Result<()> {
+        if is_null(arr) {
+            return Err(npe_throw("array access on a null reference"));
+        }
+        if let Some(len) = self.host.array_len(arr) {
+            if idx < 0 || idx >= len {
+                return Err(aioobe_throw(len, idx));
+            }
+        }
+        Ok(())
+    }
+
+    /// Dispatch an exception object through the call stack.
+    ///
+    /// Searches the top frame's try table for a handler covering
+    /// `origin_pc` whose type is the exception's class or one of its
+    /// ancestors (see `class_is_a`), falling back to the catch-all
+    /// handler. On a match the frame's pc jumps to the handler and the
+    /// exception is deposited for `move-exception`. On a miss the
+    /// frame is popped and the search retries in the caller at the
+    /// popped frame's invoke pc. If no frame handles it, the VM halts
+    /// with an `Uncaught exception: <class>: <message>` report.
+    ///
+    /// Returns whether the VM is still running afterwards.
+    fn dispatch_exception(&mut self, exc: Value) -> bool {
+        let exc_class = self
+            .host
+            .exception_class(exc)
+            .unwrap_or_else(|| "Ljava/lang/Throwable;".to_string());
+        let mut origin_pc = self.stack.last().map(|f| f.pc).unwrap_or(0);
+        loop {
+            let Some(top_idx) = self.stack.len().checked_sub(1) else {
+                break;
+            };
+            if let Some(addr) = self.find_handler(top_idx, origin_pc, &exc_class) {
+                let top = &mut self.stack[top_idx];
+                top.pc = addr;
+                top.pending_exc = Some(exc);
+                return true;
+            }
+            let popped = self.stack.pop().expect("frame checked above");
+            origin_pc = popped.invoke_pc;
+        }
+        let dotted = crate::android::hle::dotted_name(&exc_class);
         self.halted = true;
-        self.halt_reason = Some("ArithmeticException: / by zero".into());
-        AndroidError::Vm("ArithmeticException: / by zero".into())
+        self.halt_reason = Some(match self.host.exception_message(exc) {
+            Some(m) if !m.is_empty() => format!("Uncaught exception: {dotted}: {m}"),
+            _ => format!("Uncaught exception: {dotted}"),
+        });
+        false
+    }
+
+    /// Find a handler for an exception of class `exc_class` raised at
+    /// `pc` in frame `frame_idx`. The first try item covering `pc`
+    /// wins; within its handler list, typed handlers are tried in
+    /// declaration order, then the catch-all.
+    fn find_handler(&self, frame_idx: usize, pc: usize, exc_class: &str) -> Option<usize> {
+        let code = &self.stack.get(frame_idx)?.code;
+        for t in &code.tries {
+            let start = t.start_addr as usize;
+            let end = start + t.insn_count as usize;
+            if pc < start || pc >= end {
+                continue;
+            }
+            let handler = code.handlers.get(t.handler)?;
+            for (type_idx, addr) in &handler.typed {
+                if let Some(want) = self.dex.types.get(*type_idx as usize) {
+                    if self.class_is_a(exc_class, want) {
+                        return Some(*addr as usize);
+                    }
+                }
+            }
+            if let Some(addr) = handler.catch_all {
+                return Some(addr as usize);
+            }
+            // This try item covers pc but has no matching handler; per
+            // the DEX spec no other try item is consulted.
+            return None;
+        }
+        None
+    }
+
+    /// Is `sub` the same class as `sup` or a descendant of it? Walks
+    /// the DEX superclass chain for classes defined in this DEX and a
+    /// small built-in parent table for the `java.lang` exception
+    /// hierarchy (those classes are not in the DEX). Interfaces are
+    /// not modelled, so an interface-typed handler never matches —
+    /// an honest limit of the current class model.
+    fn class_is_a(&self, sub: &str, sup: &str) -> bool {
+        let mut cur = sub.to_string();
+        for _ in 0..128 {
+            if cur == sup {
+                return true;
+            }
+            match self.parent_of(&cur) {
+                Some(p) => cur = p,
+                None => return false,
+            }
+        }
+        false
+    }
+
+    fn parent_of(&self, class: &str) -> Option<String> {
+        if let Some(c) = self.dex.classes.iter().find(|c| c.descriptor == class) {
+            if let Some(s) = &c.superclass {
+                return Some(s.clone());
+            }
+        }
+        builtin_parent(class).map(|s| s.to_string())
+    }
+
+    /// Execute `packed-switch` / `sparse-switch`. Payload layouts
+    /// (code units, at `pc + insn.b`):
+    /// packed: ident 0x0100, size, first_key (i32), then size i32
+    /// targets relative to the switch pc; key k uses target k-first_key.
+    /// sparse: ident 0x0200, size, size i32 keys (sorted), then size
+    /// i32 targets relative to the switch pc.
+    /// No matching case falls through to the next instruction.
+    fn exec_switch(&mut self, frame_idx: usize, insn: &Insn) -> Result<()> {
+        let key = self.reg(frame_idx, insn.a)?.as_int();
+        let pc = self.stack[frame_idx].pc;
+        let base = (pc as i32 + insn.b as i32) as usize;
+        let insns = self.stack[frame_idx].code.insns.clone();
+        let rd = |i: usize| -> Result<u16> {
+            insns
+                .get(base + i)
+                .copied()
+                .ok_or_else(|| AndroidError::Vm("switch payload out of range".into()))
+        };
+        let rd32 = |i: usize| -> Result<i32> {
+            Ok((rd(i)? as u32 | ((rd(i + 1)? as u32) << 16)) as i32)
+        };
+        let ident = rd(0)?;
+        let size = rd(1)? as usize;
+        let mut target: Option<i32> = None;
+        match insn.op {
+            opcodes::PACKED_SWITCH => {
+                if ident != 0x0100 {
+                    return Err(AndroidError::Vm("packed-switch: bad payload ident".into()));
+                }
+                let first_key = rd32(2)?;
+                let idx = key as i64 - first_key as i64;
+                if idx >= 0 && (idx as usize) < size {
+                    target = Some(rd32(4 + idx as usize * 2)?);
+                }
+            }
+            opcodes::SPARSE_SWITCH => {
+                if ident != 0x0200 {
+                    return Err(AndroidError::Vm("sparse-switch: bad payload ident".into()));
+                }
+                // Keys are sorted ascending; a linear scan is fine at
+                // the sizes this VM targets.
+                for i in 0..size {
+                    if rd32(2 + i * 2)? == key {
+                        target = Some(rd32(2 + size * 2 + i * 2)?);
+                        break;
+                    }
+                }
+            }
+            _ => unreachable!(),
+        }
+        match target {
+            Some(off) => {
+                self.stack[frame_idx].pc = (pc as i32 + off) as usize;
+            }
+            None => {
+                self.stack[frame_idx].pc += insn.size;
+            }
+        }
+        Ok(())
     }
 
     /// True when the array type at `type_idx` has a reference component
@@ -849,6 +1160,23 @@ impl Vm {
     }
 
     fn do_invoke(&mut self, frame_idx: usize, insn: &Insn) -> Result<()> {
+        let arg_regs = collect_arg_regs(insn);
+        self.do_invoke_with_regs(frame_idx, insn, &arg_regs)
+    }
+
+    /// `invoke-*/range` (3rc): the argument words are the consecutive
+    /// registers `insn.c .. insn.c + insn.a`, wide pairs included.
+    fn do_invoke_range(&mut self, frame_idx: usize, insn: &Insn) -> Result<()> {
+        let arg_regs: Vec<u32> = (0..insn.a).map(|i| insn.c + i).collect();
+        self.do_invoke_with_regs(frame_idx, insn, &arg_regs)
+    }
+
+    fn do_invoke_with_regs(
+        &mut self,
+        frame_idx: usize,
+        insn: &Insn,
+        arg_regs: &[u32],
+    ) -> Result<()> {
         let method = self
             .dex
             .method_id(insn.b)
@@ -856,9 +1184,8 @@ impl Vm {
             .clone();
 
         // Collect logical arguments: a wide value sits in a register
-        // pair whose two registers are both listed in the 35c encoding,
-        // so after a `Value::Wide` skip the pair's high register.
-        let arg_regs = collect_arg_regs(insn);
+        // pair whose two registers are both listed in the encoding, so
+        // after a `Value::Wide` skip the pair's high register.
         let mut args = Vec::new();
         let mut i = 0;
         while i < arg_regs.len() {
@@ -883,6 +1210,14 @@ impl Vm {
         }
 
         if let Some(ret) = self.host.try_invoke(&method, &hle_args) {
+            // An HLE method may have raised (e.g. String.charAt out of
+            // range): dispatch before the caller advances, with the
+            // caller frame's pc still on the invoke instruction so a
+            // surrounding try range matches.
+            if let Some(exc) = self.host.pending_throw.take() {
+                self.dispatch_exception(exc);
+                return Ok(());
+            }
             self.result = ret;
             self.stack[frame_idx].pc += insn.size;
             return Ok(());
@@ -891,8 +1226,9 @@ impl Vm {
         // Call into DEX method if present.
         if let Some(em) = find_encoded(&self.dex, insn.b) {
             if let Some(code) = em.code.clone() {
+                let invoke_pc = self.stack[frame_idx].pc;
                 self.stack[frame_idx].pc += insn.size;
-                self.push_frame(insn.b, code, &args)?;
+                self.push_frame(insn.b, code, &args, invoke_pc)?;
                 return Ok(());
             }
         }
@@ -951,6 +1287,103 @@ impl Vm {
 
 fn pc_i32(pc: usize) -> i32 {
     pc as i32
+}
+
+/// A register value counts as a null reference both as `Obj(0)` and as
+/// the integer 0 a `const/4 vX, #0` leaves behind — DEX code uses the
+/// latter for null literals.
+fn is_null(v: Value) -> bool {
+    matches!(v, Value::Obj(0) | Value::Int(0))
+}
+
+/// `ArithmeticException: / by zero`, the message ART uses for integer
+/// and long division/remainder by zero.
+fn arith_throw() -> AndroidError {
+    AndroidError::Throw {
+        class: "Ljava/lang/ArithmeticException;".into(),
+        message: "/ by zero".into(),
+    }
+}
+
+fn npe_throw(message: &str) -> AndroidError {
+    AndroidError::Throw {
+        class: "Ljava/lang/NullPointerException;".into(),
+        message: message.into(),
+    }
+}
+
+fn aioobe_throw(len: i32, idx: i32) -> AndroidError {
+    AndroidError::Throw {
+        class: "Ljava/lang/ArrayIndexOutOfBoundsException;".into(),
+        message: format!("length={len}; index={idx}"),
+    }
+}
+
+/// Float binary operation (`op` is the 23x opcode 0xa6–0xaa). Rust's
+/// `f32` operators match Java semantics, including the truncating
+/// remainder and ±Infinity/NaN on division by zero.
+fn float_binop(op: u8, lhs: f32, rhs: f32) -> f32 {
+    match op {
+        opcodes::ADD_FLOAT => lhs + rhs,
+        opcodes::SUB_FLOAT => lhs - rhs,
+        opcodes::MUL_FLOAT => lhs * rhs,
+        opcodes::DIV_FLOAT => lhs / rhs,
+        opcodes::REM_FLOAT => lhs % rhs,
+        _ => 0.0,
+    }
+}
+
+/// Double binary operation (`op` is the 23x opcode 0xab–0xaf).
+fn double_binop(op: u8, lhs: f64, rhs: f64) -> f64 {
+    match op {
+        opcodes::ADD_DOUBLE => lhs + rhs,
+        opcodes::SUB_DOUBLE => lhs - rhs,
+        opcodes::MUL_DOUBLE => lhs * rhs,
+        opcodes::DIV_DOUBLE => lhs / rhs,
+        opcodes::REM_DOUBLE => lhs % rhs,
+        _ => 0.0,
+    }
+}
+
+/// Shared `cmpg`/`cmpl` comparison: NaN compares greater for `cmpg`
+/// (result 1 when either operand is NaN) and less for `cmpl` (-1).
+fn fcmp(x: f64, y: f64, nan_is_greater: bool) -> i32 {
+    if x > y {
+        1
+    } else if x == y {
+        0
+    } else if x < y {
+        -1
+    } else if nan_is_greater {
+        1
+    } else {
+        -1
+    }
+}
+
+/// Superclass of the well-known `java.lang` classes for handler
+/// matching. The framework classes are not in the DEX, so their part
+/// of the hierarchy is tabulated here; classes defined in the DEX use
+/// their own `super_class_idx` instead (see `Vm::parent_of`).
+fn builtin_parent(class: &str) -> Option<&'static str> {
+    Some(match class {
+        "Ljava/lang/Throwable;" => "Ljava/lang/Object;",
+        "Ljava/lang/Error;" => "Ljava/lang/Throwable;",
+        "Ljava/lang/Exception;" => "Ljava/lang/Throwable;",
+        "Ljava/lang/RuntimeException;" => "Ljava/lang/Exception;",
+        "Ljava/lang/ArithmeticException;" => "Ljava/lang/RuntimeException;",
+        "Ljava/lang/NullPointerException;" => "Ljava/lang/RuntimeException;",
+        "Ljava/lang/IndexOutOfBoundsException;" => "Ljava/lang/RuntimeException;",
+        "Ljava/lang/ArrayIndexOutOfBoundsException;" => "Ljava/lang/IndexOutOfBoundsException;",
+        "Ljava/lang/StringIndexOutOfBoundsException;" => "Ljava/lang/IndexOutOfBoundsException;",
+        "Ljava/lang/ClassCastException;" => "Ljava/lang/RuntimeException;",
+        "Ljava/lang/IllegalArgumentException;" => "Ljava/lang/RuntimeException;",
+        "Ljava/lang/NumberFormatException;" => "Ljava/lang/IllegalArgumentException;",
+        "Ljava/lang/IllegalStateException;" => "Ljava/lang/RuntimeException;",
+        "Ljava/lang/UnsupportedOperationException;" => "Ljava/lang/RuntimeException;",
+        "Ljava/io/IOException;" => "Ljava/lang/Exception;",
+        _ => return None,
+    })
 }
 
 /// Apply the load-time narrowing of the sub-int field opcodes: boolean
@@ -1044,14 +1477,19 @@ mod tests {
     }
 
     #[test]
-    fn binop_div_by_zero_halts_vm() {
+    fn binop_div_by_zero_raises_arithmetic_exception() {
         let mut vm = empty_vm();
-        assert!(vm.int_binop(opcodes::DIV_INT, 1, 0).is_err());
-        assert!(vm.halted);
-        assert!(vm.halt_reason.as_deref().unwrap().contains("zero"));
-        let mut vm = empty_vm();
-        assert!(vm.int_binop(opcodes::REM_INT, 1, 0).is_err());
-        assert!(vm.halted);
+        for op in [opcodes::DIV_INT, opcodes::REM_INT] {
+            match vm.int_binop(op, 1, 0) {
+                Err(AndroidError::Throw { class, message }) => {
+                    assert_eq!(class, "Ljava/lang/ArithmeticException;");
+                    assert_eq!(message, "/ by zero");
+                }
+                other => panic!("expected Throw, got {other:?}"),
+            }
+        }
+        // Raising is not halting: the dispatch decides that.
+        assert!(!vm.halted);
     }
 
     #[test]
@@ -1096,13 +1534,82 @@ mod tests {
     }
 
     #[test]
-    fn long_binop_div_by_zero_halts_vm() {
+    fn long_binop_div_by_zero_raises_arithmetic_exception() {
         let mut vm = empty_vm();
-        assert!(vm.long_binop(opcodes::DIV_LONG, 1, 0, 0).is_err());
-        assert!(vm.halted);
-        let mut vm = empty_vm();
-        assert!(vm.long_binop(opcodes::REM_LONG, 1, 0, 0).is_err());
-        assert!(vm.halted);
+        for op in [opcodes::DIV_LONG, opcodes::REM_LONG] {
+            match vm.long_binop(op, 1, 0, 0) {
+                Err(AndroidError::Throw { class, message }) => {
+                    assert_eq!(class, "Ljava/lang/ArithmeticException;");
+                    assert_eq!(message, "/ by zero");
+                }
+                other => panic!("expected Throw, got {other:?}"),
+            }
+        }
+        assert!(!vm.halted);
+    }
+
+    #[test]
+    fn float_and_double_binops() {
+        assert_eq!(float_binop(opcodes::ADD_FLOAT, 1.5, 2.25), 3.75);
+        assert_eq!(float_binop(opcodes::REM_FLOAT, -5.5, 2.0), -1.5);
+        // Division by zero is not an exception for floats.
+        assert_eq!(
+            float_binop(opcodes::DIV_FLOAT, 1.0, 0.0),
+            f32::INFINITY
+        );
+        assert!(float_binop(opcodes::DIV_FLOAT, 0.0, 0.0).is_nan());
+        assert_eq!(double_binop(opcodes::MUL_DOUBLE, 1.5, 4.0), 6.0);
+        assert_eq!(double_binop(opcodes::DIV_DOUBLE, 7.0, 2.0), 3.5);
+        assert_eq!(
+            double_binop(opcodes::REM_DOUBLE, 5.5, -2.0),
+            1.5,
+            "double remainder takes the dividend's sign"
+        );
+    }
+
+    #[test]
+    fn fcmp_nan_semantics() {
+        assert_eq!(fcmp(2.0, 1.0, true), 1);
+        assert_eq!(fcmp(1.0, 2.0, false), -1);
+        assert_eq!(fcmp(1.5, 1.5, true), 0);
+        // NaN: cmpg reports greater, cmpl reports less.
+        assert_eq!(fcmp(f64::NAN, 1.0, true), 1);
+        assert_eq!(fcmp(f64::NAN, 1.0, false), -1);
+        assert_eq!(fcmp(1.0, f64::NAN, true), 1);
+        assert_eq!(fcmp(1.0, f64::NAN, false), -1);
+    }
+
+    #[test]
+    fn class_hierarchy_walks_builtin_parents() {
+        let vm = empty_vm();
+        assert!(vm.class_is_a(
+            "Ljava/lang/ArithmeticException;",
+            "Ljava/lang/ArithmeticException;"
+        ));
+        assert!(vm.class_is_a(
+            "Ljava/lang/ArithmeticException;",
+            "Ljava/lang/RuntimeException;"
+        ));
+        assert!(vm.class_is_a(
+            "Ljava/lang/ArrayIndexOutOfBoundsException;",
+            "Ljava/lang/IndexOutOfBoundsException;"
+        ));
+        assert!(vm.class_is_a(
+            "Ljava/lang/NumberFormatException;",
+            "Ljava/lang/IllegalArgumentException;"
+        ));
+        assert!(vm.class_is_a(
+            "Ljava/lang/StringIndexOutOfBoundsException;",
+            "Ljava/lang/Throwable;"
+        ));
+        assert!(!vm.class_is_a(
+            "Ljava/lang/ArithmeticException;",
+            "Ljava/lang/NullPointerException;"
+        ));
+        assert!(!vm.class_is_a(
+            "Ljava/lang/RuntimeException;",
+            "Ljava/lang/ArithmeticException;"
+        ));
     }
 
     #[test]

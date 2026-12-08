@@ -567,6 +567,315 @@ pub fn build_wide_dex() -> Result<Vec<u8>> {
     Ok(b.finish())
 }
 
+/// Build a DEX exercising the milestone-4 batch: exceptions, switches,
+/// invoke-range, and double arithmetic. `Lcom/nekodroid/Exc;.main`:
+/// 1. divides by zero inside a try, catches `ArithmeticException`, and
+///    prints `e.getMessage()` (`/ by zero`);
+/// 2. dispatches a `packed-switch` on 2 and prints the case value `200`;
+/// 3. dispatches a `sparse-switch` on 42 and prints `700`;
+/// 4. adds the doubles 1.5 + 2.25 and prints `3.75`;
+/// 5. calls `sum6(IIIIII)I` via `invoke-static/range` and prints `21`;
+/// 6. calls `risky()I` (which divides by zero with no handler of its
+///    own) inside a second try, catches the propagated exception, and
+///    prints `55`.
+/// A separate `boom()V` method divides by zero with no handler anywhere;
+/// it is never called from `main` (a test calls it directly to observe
+/// the uncaught-exception halt).
+pub fn build_exceptions_dex() -> Result<Vec<u8>> {
+    let mut b = DexBuilder::new();
+    let s_main = b.string("main");
+    let s_init = b.string("<init>");
+    let s_risky = b.string("risky");
+    let s_sum6 = b.string("sum6");
+    let s_boom = b.string("boom");
+    let s_get_message = b.string("getMessage");
+    let s_println = b.string("println");
+    let s_print_int = b.string("printInt");
+    let s_shorty_v = b.string("V");
+    let s_shorty_vl = b.string("VL");
+    let s_shorty_vd = b.string("VD");
+    let s_shorty_vi = b.string("VI");
+    let s_shorty_va = b.string("V[L");
+    let s_shorty_l = b.string("L");
+    let s_shorty_i = b.string("I");
+    let s_shorty_sum6 = b.string("IIIIIII");
+
+    let t_exc = b.type_of("Lcom/nekodroid/Exc;");
+    let t_object = b.type_of("Ljava/lang/Object;");
+    let t_hle = b.type_of("Lnekodroid/Hle;");
+    let t_string = b.type_of("Ljava/lang/String;");
+    let t_throwable = b.type_of("Ljava/lang/Throwable;");
+    let t_arith_exc = b.type_of("Ljava/lang/ArithmeticException;");
+    let t_string_arr = b.type_of("[Ljava/lang/String;");
+    let t_void = b.type_of("V");
+    let t_int = b.type_of("I");
+    let t_double = b.type_of("D");
+
+    let p_void = b.proto(s_shorty_v, t_void, &[]);
+    let p_main = b.proto(s_shorty_va, t_void, &[t_string_arr]);
+    let p_println_s = b.proto(s_shorty_vl, t_void, &[t_string]);
+    let p_println_d = b.proto(s_shorty_vd, t_void, &[t_double]);
+    let p_print_int = b.proto(s_shorty_vi, t_void, &[t_int]);
+    let p_get_message = b.proto(s_shorty_l, t_string, &[]);
+    let p_risky = b.proto(s_shorty_i, t_int, &[]);
+    let p_sum6 = b.proto(
+        s_shorty_sum6,
+        t_int,
+        &[t_int, t_int, t_int, t_int, t_int, t_int],
+    );
+
+    let m_println_s = b.method(t_hle, p_println_s, s_println);
+    let m_println_d = b.method(t_hle, p_println_d, s_println);
+    let m_print_int = b.method(t_hle, p_print_int, s_print_int);
+    let m_get_message = b.method(t_throwable, p_get_message, s_get_message);
+    let m_risky = b.method(t_exc, p_risky, s_risky);
+    let m_sum6 = b.method(t_exc, p_sum6, s_sum6);
+    let m_boom = b.method(t_exc, p_void, s_boom);
+    let m_main = b.method(t_exc, p_main, s_main);
+    let m_init = b.method(t_exc, p_void, s_init);
+
+    // --- main ------------------------------------------------------------
+    // Registers: 16 (v15 = String[] arg). Work regs v0..v8.
+    let mut insns: Vec<u16> = Vec::new();
+    // (1) try { v2 = 10 / 0 } catch (ArithmeticException e) { println(e.getMessage()) }
+    insns.extend([0x0013, 10]); // const/16 v0, #10
+    insns.extend([0x0113, 0]); // const/16 v1, #0
+    let try1_start = insns.len();
+    insns.extend([0x0293, 0, 1]); // div-int v2, v0, v1  -> throws
+    insns.extend([0x1071, m_print_int as u16, 0x0002]); // printInt {v2} (skipped)
+    let try1_end = insns.len();
+    let goto1 = insns.len();
+    insns.push(0x28); // goto -> after1 (patched below)
+    let handler1 = insns.len();
+    insns.push(0x030d); // move-exception v3
+    insns.extend([0x106e, m_get_message as u16, 0x0003]); // getMessage {v3}
+    insns.push(0x040c); // move-result-object v4
+    insns.extend([0x1071, m_println_s as u16, 0x0004]); // println {v4} -> "/ by zero"
+    let after1 = insns.len();
+    patch_goto(&mut insns, goto1, after1);
+
+    // (2) packed-switch on 2: cases 1..3 print 100/200/300
+    insns.extend([0x0513, 2]); // const/16 v5, #2
+    let switch1_pc = insns.len();
+    let sw1 = insns.len();
+    insns.extend([0x052b, 0, 0]); // packed-switch v5, +off (patched below)
+    let goto_default1 = insns.len();
+    insns.push(0x28); // goto -> after_switch (no case matched)
+    let case1 = insns.len();
+    insns.extend([0x0613, 100]); // const/16 v6, #100
+    insns.extend([0x1071, m_print_int as u16, 0x0006]); // printInt {v6}
+    let goto_c1 = insns.len();
+    insns.push(0x28);
+    let case2 = insns.len();
+    insns.extend([0x0613, 200]); // const/16 v6, #200
+    insns.extend([0x1071, m_print_int as u16, 0x0006]); // printInt {v6} -> 200
+    let goto_c2 = insns.len();
+    insns.push(0x28);
+    let case3 = insns.len();
+    insns.extend([0x0613, 300]); // const/16 v6, #300
+    insns.extend([0x1071, m_print_int as u16, 0x0006]); // printInt {v6}
+    let goto_c3 = insns.len();
+    insns.push(0x28);
+    let after_switch = insns.len();
+    for g in [goto_default1, goto_c1, goto_c2, goto_c3] {
+        patch_goto(&mut insns, g, after_switch);
+    }
+
+    // (3) sparse-switch on 42 -> prints 700
+    insns.extend([0x0513, 42]); // const/16 v5, #42
+    let switch2_pc = insns.len();
+    let sw2 = insns.len();
+    insns.extend([0x052c, 0, 0]); // sparse-switch v5, +off (patched below)
+    let goto_default2 = insns.len();
+    insns.push(0x28); // goto -> after_sparse
+    let sp_case = insns.len();
+    insns.extend([0x0613, 700]); // const/16 v6, #700
+    insns.extend([0x1071, m_print_int as u16, 0x0006]); // printInt {v6} -> 700
+    let goto_sp = insns.len();
+    insns.push(0x28);
+    let after_sparse = insns.len();
+    patch_goto(&mut insns, goto_default2, after_sparse);
+    patch_goto(&mut insns, goto_sp, after_sparse);
+
+    // (4) double math: 1.5 + 2.25 = 3.75, printed via println(D)V
+    insns.extend([0x0618, 0x0000, 0x0000, 0x0000, 0x3ff8]); // const-wide v6, 1.5
+    insns.extend([0x0818, 0x0000, 0x0000, 0x0000, 0x4002]); // const-wide v8, 2.25
+    insns.extend([0x06ab, 6, 8]); // add-double v6, v6, v8
+    insns.extend([0x2071, m_println_d as u16, 0x0076]); // println {v6, v7} -> "3.75"
+
+    // (5) invoke-static/range: sum6(1, 2, 3, 4, 5, 6) = 21
+    insns.push(0x1012); // const/4 v0, #1
+    insns.push(0x2112); // const/4 v1, #2
+    insns.push(0x3212); // const/4 v2, #3
+    insns.push(0x4312); // const/4 v3, #4
+    insns.push(0x5412); // const/4 v4, #5
+    insns.push(0x6512); // const/4 v5, #6
+    insns.extend([0x0677, m_sum6 as u16, 0x0000]); // invoke-static/range {v0..v5}, sum6
+    insns.push(0x060a); // move-result v6
+    insns.extend([0x1071, m_print_int as u16, 0x0006]); // printInt {v6} -> 21
+
+    // (6) try { risky() } catch (ArithmeticException) { printInt(55) }
+    let try2_start = insns.len();
+    insns.extend([0x0071, m_risky as u16, 0x0000]); // invoke-static {}, risky
+    insns.push(0x060a); // move-result v6
+    insns.extend([0x1071, m_print_int as u16, 0x0006]); // printInt {v6} (skipped)
+    let try2_end = insns.len();
+    let goto2 = insns.len();
+    insns.push(0x28); // goto -> after2
+    let handler2 = insns.len();
+    insns.push(0x030d); // move-exception v3
+    insns.extend([0x0613, 55]); // const/16 v6, #55
+    insns.extend([0x1071, m_print_int as u16, 0x0006]); // printInt {v6} -> 55
+    let after2 = insns.len();
+    patch_goto(&mut insns, goto2, after2);
+
+    insns.push(0x000e); // return-void
+
+    // Switch payloads (never executed; addressed by pc-relative offset).
+    let payload1 = insns.len();
+    insns.extend([
+        0x0100,
+        3, // packed-switch: ident, size
+        1,
+        0, // first_key = 1
+        (case1 - switch1_pc) as u16,
+        0,
+        (case2 - switch1_pc) as u16,
+        0,
+        (case3 - switch1_pc) as u16,
+        0,
+    ]);
+    let payload2 = insns.len();
+    insns.extend([
+        0x0200,
+        1, // sparse-switch: ident, size
+        42,
+        0, // keys: [42]
+        (sp_case - switch2_pc) as u16,
+        0, // targets
+    ]);
+    let off1 = (payload1 - sw1) as u32;
+    insns[sw1 + 1] = (off1 & 0xffff) as u16;
+    insns[sw1 + 2] = (off1 >> 16) as u16;
+    let off2 = (payload2 - sw2) as u32;
+    insns[sw2 + 1] = (off2 & 0xffff) as u16;
+    insns[sw2 + 2] = (off2 >> 16) as u16;
+
+    b.set_tries(
+        m_main,
+        vec![
+            TryBlob {
+                start_addr: try1_start as u32,
+                insn_count: (try1_end - try1_start) as u16,
+                typed: vec![(t_arith_exc, handler1 as u32)],
+                catch_all: None,
+            },
+            TryBlob {
+                start_addr: try2_start as u32,
+                insn_count: (try2_end - try2_start) as u16,
+                typed: vec![(t_arith_exc, handler2 as u32)],
+                catch_all: None,
+            },
+        ],
+    );
+
+    let code_main = CodeBlob {
+        registers_size: 16,
+        ins_size: 1,
+        outs_size: 6,
+        insns,
+    };
+
+    // risky()I: 1 / 0 with no handler — the exception must propagate.
+    let code_risky = CodeBlob {
+        registers_size: 3,
+        ins_size: 0,
+        outs_size: 0,
+        insns: vec![
+            0x0013, 1, // const/16 v0, #1
+            0x0113, 0, // const/16 v1, #0
+            0x0293, 0, 1, // div-int v2, v0, v1 -> throws
+            0x020f, // return v2
+        ],
+    };
+
+    // sum6(IIIIII)I: params land in v2..v7 (registers_size 8, ins 6).
+    let code_sum6 = CodeBlob {
+        registers_size: 8,
+        ins_size: 6,
+        outs_size: 0,
+        insns: vec![
+            0x0090, 2, 3, // add-int v0, v2, v3
+            0x0090, 0, 4, // add-int v0, v0, v4
+            0x0090, 0, 5, // add-int v0, v0, v5
+            0x0090, 0, 6, // add-int v0, v0, v6
+            0x0090, 0, 7, // add-int v0, v0, v7
+            0x000f, // return v0
+        ],
+    };
+
+    // boom()V: 7 / 0 with no handler anywhere (uncaught-path probe).
+    let code_boom = CodeBlob {
+        registers_size: 2,
+        ins_size: 0,
+        outs_size: 0,
+        insns: vec![
+            0x0013, 7, // const/16 v0, #7
+            0x0113, 0, // const/16 v1, #0
+            0x0093, 0, 1, // div-int v0, v0, v1 -> throws, escapes
+            0x000e, // return-void
+        ],
+    };
+
+    let code_init = CodeBlob {
+        registers_size: 1,
+        ins_size: 1,
+        outs_size: 0,
+        insns: vec![0x000e],
+    };
+
+    b.add_class(
+        t_exc,
+        t_object,
+        vec![
+            EncodedMeth {
+                method_idx: m_init,
+                access_flags: 0x10001,
+                code: Some(code_init),
+            },
+            EncodedMeth {
+                method_idx: m_main,
+                access_flags: 0x0009,
+                code: Some(code_main),
+            },
+            EncodedMeth {
+                method_idx: m_risky,
+                access_flags: 0x0009,
+                code: Some(code_risky),
+            },
+            EncodedMeth {
+                method_idx: m_sum6,
+                access_flags: 0x0009,
+                code: Some(code_sum6),
+            },
+            EncodedMeth {
+                method_idx: m_boom,
+                access_flags: 0x0009,
+                code: Some(code_boom),
+            },
+        ],
+    );
+
+    Ok(b.finish())
+}
+
+/// Patch a 10x `goto` placeholder at `at` to jump to `target`
+/// (both in code units; the offset is relative to the goto itself).
+fn patch_goto(insns: &mut [u16], at: usize, target: usize) {
+    let off = target as i32 - at as i32;
+    insns[at] = 0x28 | (((off as i8 as u8) as u16) << 8);
+}
+
 pub fn build_hello_apk() -> Result<Vec<u8>> {
     let dex = build_hello_dex()?;
     let mut cursor = std::io::Cursor::new(Vec::new());
@@ -613,6 +922,18 @@ struct DexBuilder {
     field_index: BTreeMap<(u32, u32, u32), u32>,
     methods: Vec<(u16, u16, u32)>, // class, proto, name
     classes: Vec<ClassBuild>,
+    /// Try/catch tables per method idx (fork milestone 4).
+    tries: BTreeMap<u32, Vec<TryBlob>>,
+}
+
+/// One try range + its catch handler list, written into a code item as
+/// a `try_item` plus one `encoded_catch_handler`.
+struct TryBlob {
+    start_addr: u32,
+    insn_count: u16,
+    /// `(exception type_idx, handler address in code units)`.
+    typed: Vec<(u32, u32)>,
+    catch_all: Option<u32>,
 }
 
 struct ClassBuild {
@@ -635,7 +956,13 @@ impl DexBuilder {
             field_index: BTreeMap::new(),
             methods: Vec::new(),
             classes: Vec::new(),
+            tries: BTreeMap::new(),
         }
+    }
+
+    /// Attach try/catch tables to a method's code item.
+    fn set_tries(&mut self, method_idx: u32, tries: Vec<TryBlob>) {
+        self.tries.insert(method_idx, tries);
     }
 
     fn string(&mut self, s: &str) -> u32 {
@@ -742,15 +1069,11 @@ impl DexBuilder {
                     align4(&mut data_section);
                     let off = data_section.len() as u32;
                     code_offs.insert(m.method_idx, off);
-                    data_section.extend_from_slice(&code.registers_size.to_le_bytes());
-                    data_section.extend_from_slice(&code.ins_size.to_le_bytes());
-                    data_section.extend_from_slice(&code.outs_size.to_le_bytes());
-                    data_section.extend_from_slice(&0u16.to_le_bytes()); // tries
-                    data_section.extend_from_slice(&0u32.to_le_bytes()); // debug
-                    data_section.extend_from_slice(&(code.insns.len() as u32).to_le_bytes());
-                    for w in &code.insns {
-                        data_section.extend_from_slice(&w.to_le_bytes());
-                    }
+                    write_code_item(
+                        &mut data_section,
+                        code,
+                        self.tries.get(&m.method_idx),
+                    );
                     align4(&mut data_section);
                 }
             }
@@ -835,15 +1158,11 @@ impl DexBuilder {
                     align4(&mut data_section);
                     let off = data_off + data_section.len() as u32;
                     code_offs.insert(m.method_idx, off);
-                    data_section.extend_from_slice(&code.registers_size.to_le_bytes());
-                    data_section.extend_from_slice(&code.ins_size.to_le_bytes());
-                    data_section.extend_from_slice(&code.outs_size.to_le_bytes());
-                    data_section.extend_from_slice(&0u16.to_le_bytes());
-                    data_section.extend_from_slice(&0u32.to_le_bytes());
-                    data_section.extend_from_slice(&(code.insns.len() as u32).to_le_bytes());
-                    for w in &code.insns {
-                        data_section.extend_from_slice(&w.to_le_bytes());
-                    }
+                    write_code_item(
+                        &mut data_section,
+                        code,
+                        self.tries.get(&m.method_idx),
+                    );
                     align4(&mut data_section);
                 }
             }
@@ -976,6 +1295,69 @@ fn write_uleb128(buf: &mut Vec<u8>, mut v: u32) {
             break;
         }
     }
+}
+
+fn write_sleb128(buf: &mut Vec<u8>, mut v: i32) {
+    loop {
+        let mut b = (v & 0x7f) as u8;
+        v >>= 7; // arithmetic shift: sign-preserving
+        let sign_set = b & 0x40 != 0;
+        let done = (v == 0 && !sign_set) || (v == -1 && sign_set);
+        if !done {
+            b |= 0x80;
+        }
+        buf.push(b);
+        if done {
+            break;
+        }
+    }
+}
+
+/// Write one `code_item`: header, insns, then — when the method has
+/// tries — the padding u16 (odd insns_size only), the try items, and
+/// the encoded catch handler list, mirroring the DEX layout the
+/// parser in `dex.rs` reads.
+fn write_code_item(out: &mut Vec<u8>, code: &CodeBlob, tries: Option<&Vec<TryBlob>>) {
+    let tries: &[TryBlob] = tries.map(|v| v.as_slice()).unwrap_or(&[]);
+    out.extend_from_slice(&code.registers_size.to_le_bytes());
+    out.extend_from_slice(&code.ins_size.to_le_bytes());
+    out.extend_from_slice(&code.outs_size.to_le_bytes());
+    out.extend_from_slice(&(tries.len() as u16).to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes()); // debug_info_off
+    out.extend_from_slice(&(code.insns.len() as u32).to_le_bytes());
+    for w in &code.insns {
+        out.extend_from_slice(&w.to_le_bytes());
+    }
+    if tries.is_empty() {
+        return;
+    }
+    if code.insns.len() % 2 == 1 {
+        out.extend_from_slice(&0u16.to_le_bytes()); // alignment padding
+    }
+    // Encode the handler list first so each try item can reference its
+    // handler's offset within the list.
+    let mut list = Vec::new();
+    write_uleb128(&mut list, tries.len() as u32);
+    let mut handler_offs = Vec::new();
+    for t in tries {
+        handler_offs.push(list.len() as u16);
+        let n = t.typed.len() as i32;
+        // Negative (or zero) size signals a trailing catch-all handler.
+        write_sleb128(&mut list, if t.catch_all.is_some() { -n } else { n });
+        for (ty, addr) in &t.typed {
+            write_uleb128(&mut list, *ty);
+            write_uleb128(&mut list, *addr);
+        }
+        if let Some(addr) = t.catch_all {
+            write_uleb128(&mut list, addr);
+        }
+    }
+    for (t, off) in tries.iter().zip(handler_offs) {
+        out.extend_from_slice(&t.start_addr.to_le_bytes());
+        out.extend_from_slice(&t.insn_count.to_le_bytes());
+        out.extend_from_slice(&off.to_le_bytes());
+    }
+    out.extend_from_slice(&list);
 }
 
 fn align4(buf: &mut Vec<u8>) {

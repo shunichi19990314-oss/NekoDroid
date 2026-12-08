@@ -127,20 +127,78 @@ sums `fill-array-data` int and long arrays in loops, and reads back a
 `14999999921, 150, 7, 5000000007, beta, 2`. Web build
 (`npm run build`) passes.
 
-### Next (milestone 4 candidates)
+## Milestone 4 — exceptions, switches, invoke-range, float/double arithmetic
 
-- Exceptions: `throw`, `move-exception`, and try/catch tables are not
-  parsed yet (the DEX parser skips `tries_size`); faults currently halt
-  the VM. String index/charAt out-of-bounds is lenient (returns 0)
-  precisely because there is no exception machinery to throw into.
-  Division by zero and array bounds faults should become catchable
-  `ArithmeticException` / `ArrayIndexOutOfBoundsException` once this
-  lands.
-- `packed-switch` / `sparse-switch` payload decoding (same payload
-  machinery as `fill-array-data`, which now exists).
-- `invoke-*/range` (0x74–0x78) for methods with many arguments; the
-  wide-aware argument collection in `do_invoke` already handles pairs,
-  so this is mostly the 3rc decode plus a consecutive-register arg
-  walk.
-- Double arithmetic (`add-double` family) on the wide bit patterns,
-  and `instance-of` (0x20) once the HLE models class hierarchy.
+Milestone 3's VM could compute, but it could not *fail* the way real
+code fails: every fault halted the VM, `switch` statements (which
+compilers emit for `switch` on ints and for string/enum switches after
+desugaring) had no opcodes, methods with more than five argument words
+could not be called, and `double` values could be converted but never
+added. Ordinary DEX hits all four quickly.
+
+Implemented (see `docs/OPCODE_MVP.md` for the full checklist):
+
+- **Exception machinery**: the DEX parser now reads `code_item` try
+  tables and the encoded catch handler lists (typed + catch-all).
+  `throw` (0x27) and `move-exception` (0x0d) execute for real. Dispatch
+  searches the faulting frame's handlers at the faulting pc — a frame
+  records the invoke pc that created it, so when a callee's exception
+  propagates, the caller's lookup runs at the invoke instruction —
+  and unwinds frame by frame; an exception escaping the entry method
+  halts with `Uncaught exception: <class>: <message>` instead of a
+  generic fault. Typed matching walks the superclass chain: DEX
+  `super_class_idx` for classes defined in the DEX, plus a built-in
+  parent table for the `java.lang` hierarchy (those classes are not in
+  the DEX). Interfaces are not modelled, so interface-typed handlers
+  never match — the honest limit of the current class model.
+- **Real exception objects** (`HleObject::Exception { class, message }`):
+  `ArithmeticException` on int/long div/rem by zero,
+  `ArrayIndexOutOfBoundsException` on `aget`/`aput` out of range,
+  `NullPointerException` on field/array access through a null ref
+  (and on `throw` of null), `StringIndexOutOfBoundsException` for
+  `String`/`StringBuilder`/`CharSequence` index faults — the last
+  replaces milestone 2's lenient clamping, with HLE methods raising
+  through a `pending_throw` slot the interpreter drains after each
+  invoke. `Throwable.getMessage()`/`toString()` answer from these
+  objects, and `new` + `<init>(String)` on the well-known throwable
+  classes produces a real exception object carrying its message.
+- **Switches**: `packed-switch` (0x2b) and `sparse-switch` (0x2c) with
+  payload parsing, reusing the milestone-3 31t payload pattern.
+- **invoke-range**: all five `invoke-*/range` forms (0x74–0x78, 3rc)
+  share the milestone-3 wide-aware argument collection.
+- **Float/double arithmetic**: `add`/`sub`/`mul`/`div`/`rem` for float
+  (0xa6–0xaa + `/2addr`) and double (0xab–0xaf + `/2addr`, on the wide
+  bit patterns), plus `cmpl`/`cmpg` for both with correct NaN bias.
+  Float division by zero yields ±Infinity/NaN, never a throw.
+- **Bug fix — compare opcode numbering**: `cmp-long` sat at 0xaa
+  following upstream, but 0xaa is `rem-float`; the compare family
+  lives at 0x2d–0x31. Same class of bug as milestone 3's field
+  renumbering; the correction was cross-checked against upstream's
+  own apkrt VM, which numbers them correctly. No fixture used the old
+  value, so nothing regressed.
+
+Tests: `cargo test --lib` went from **201 → 208 passing**, including a
+new end-to-end fixture DEX (`build_exceptions_dex`, whose builder
+learned to emit try/catch tables) printing
+`/ by zero, 200, 700, 3.75, 21, 55` — caught `getMessage()`,
+packed-switch, sparse-switch, double addition, an
+`invoke-static/range` sum, and a callee-to-caller propagated catch —
+plus a `boom()` method proving the uncaught halt report. Web build
+(`npm run build`) passes.
+
+### Next (milestone 5 candidates)
+
+- **Class hierarchy + virtual dispatch depth**: `find_encoded` matches
+  only the exact method idx, and `invoke-super` / `invoke-interface`
+  resolve exactly like `invoke-virtual`. Real code overrides methods
+  and calls them through base-class and interface refs, so method
+  resolution should walk the receiver's class hierarchy (and the DEX
+  class defs need their interface lists parsed — today `interfaces_off`
+  is ignored, which is also why exception matching cannot see
+  interfaces).
+- **Activity framework stubs**: an `Activity` lifecycle path
+  (`onCreate` dispatch, `setContentView`, a view tree) so APKs with a
+  real launcher activity get further than `main`-style fixtures.
+- `instance-of` (0x20) on the hierarchy walker milestone 4 built, and
+  a `check-cast` that actually throws `ClassCastException`.
+- Multidex (`classes2.dex`, …) in the APK loader.

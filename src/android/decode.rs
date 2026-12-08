@@ -54,9 +54,12 @@ pub fn decode(insns: &[u16], pc: usize) -> Option<Insn> {
         opcodes::MOVE_RESULT
         | opcodes::MOVE_RESULT_WIDE
         | opcodes::MOVE_RESULT_OBJECT
+        | opcodes::MOVE_EXCEPTION
         | opcodes::RETURN
         | opcodes::RETURN_WIDE
-        | opcodes::RETURN_OBJECT => {
+        | opcodes::RETURN_OBJECT
+        | opcodes::THROW => {
+            // 11x family: AA|op
             insn.a = ((raw0 >> 8) & 0xff) as u32;
         }
         opcodes::MOVE_WIDE => {
@@ -224,7 +227,7 @@ pub fn decode(insns: &[u16], pc: usize) -> Option<Insn> {
             insn.c = *insns.get(pc + 2)? as u32;
             insn.size = 3;
         }
-        opcodes::FILL_ARRAY_DATA => {
+        opcodes::FILL_ARRAY_DATA | opcodes::PACKED_SWITCH | opcodes::SPARSE_SWITCH => {
             // 31t: AA|op +32-bit signed offset to the payload, kept in b
             insn.a = ((raw0 >> 8) & 0xff) as u32;
             let lo = *insns.get(pc + 1)? as u32;
@@ -279,7 +282,21 @@ pub fn decode(insns: &[u16], pc: usize) -> Option<Insn> {
         | opcodes::SHL_LONG
         | opcodes::SHR_LONG
         | opcodes::USHR_LONG
-        | opcodes::CMP_LONG => {
+        | opcodes::CMP_LONG
+        | opcodes::CMPL_FLOAT
+        | opcodes::CMPG_FLOAT
+        | opcodes::CMPL_DOUBLE
+        | opcodes::CMPG_DOUBLE
+        | opcodes::ADD_FLOAT
+        | opcodes::SUB_FLOAT
+        | opcodes::MUL_FLOAT
+        | opcodes::DIV_FLOAT
+        | opcodes::REM_FLOAT
+        | opcodes::ADD_DOUBLE
+        | opcodes::SUB_DOUBLE
+        | opcodes::MUL_DOUBLE
+        | opcodes::DIV_DOUBLE
+        | opcodes::REM_DOUBLE => {
             // 23x: AA|op BBBB CCCC
             insn.a = ((raw0 >> 8) & 0xff) as u32;
             insn.b = *insns.get(pc + 1)? as u32;
@@ -308,6 +325,16 @@ pub fn decode(insns: &[u16], pc: usize) -> Option<Insn> {
         | opcodes::SHL_LONG_2ADDR
         | opcodes::SHR_LONG_2ADDR
         | opcodes::USHR_LONG_2ADDR
+        | opcodes::ADD_FLOAT_2ADDR
+        | opcodes::SUB_FLOAT_2ADDR
+        | opcodes::MUL_FLOAT_2ADDR
+        | opcodes::DIV_FLOAT_2ADDR
+        | opcodes::REM_FLOAT_2ADDR
+        | opcodes::ADD_DOUBLE_2ADDR
+        | opcodes::SUB_DOUBLE_2ADDR
+        | opcodes::MUL_DOUBLE_2ADDR
+        | opcodes::DIV_DOUBLE_2ADDR
+        | opcodes::REM_DOUBLE_2ADDR
         | opcodes::NEG_INT
         | opcodes::NOT_INT
         | opcodes::NEG_LONG
@@ -382,6 +409,18 @@ pub fn decode(insns: &[u16], pc: usize) -> Option<Insn> {
             insn.e = ((rest >> 8) & 0xf) as u32;
             insn.f = ((rest >> 12) & 0xf) as u32;
             insn.g = g;
+            insn.size = 3;
+        }
+        opcodes::INVOKE_VIRTUAL_RANGE
+        | opcodes::INVOKE_SUPER_RANGE
+        | opcodes::INVOKE_DIRECT_RANGE
+        | opcodes::INVOKE_STATIC_RANGE
+        | opcodes::INVOKE_INTERFACE_RANGE => {
+            // 3rc: AA|op BBBB CCCC — AA word count, BBBB method,
+            // CCCC first register of the consecutive range.
+            insn.a = ((raw0 >> 8) & 0xff) as u32;
+            insn.b = *insns.get(pc + 1)? as u32;
+            insn.c = *insns.get(pc + 2)? as u32;
             insn.size = 3;
         }
         _ => {
