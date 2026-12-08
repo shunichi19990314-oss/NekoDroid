@@ -78,6 +78,49 @@ impl Vm {
             .iter()
             .map(|c| c.descriptor.clone())
             .collect();
+        // `Class.getModifiers()` answers (fork milestone 18):
+        // the InnerClasses annotation's flags win over the class
+        // def's — that is where a member class's `static` bit
+        // lives, and AndroidX's fragment-recreation check reads
+        // exactly that bit.
+        host.dex_modifiers = dex
+            .classes
+            .iter()
+            .map(|c| {
+                let flags = dex
+                    .inner_class_flags
+                    .get(&c.descriptor)
+                    .copied()
+                    .unwrap_or(c.access_flags);
+                (c.descriptor.clone(), flags)
+            })
+            .collect();
+        // The DEX's declared constructors (fork milestone 18),
+        // backing `Class.getConstructor` reflection: parameter
+        // descriptors + the public flag (access flag 0x1) per
+        // `<init>` in each class's direct methods.
+        for class in &dex.classes {
+            if is_boot_classpath(&class.descriptor) {
+                continue; // shadow def; framework constructors are HLE-side
+            }
+            let ctors: Vec<(Vec<String>, bool)> = class
+                .direct_methods
+                .iter()
+                .filter_map(|em| {
+                    let mid = dex.methods.get(em.method_idx as usize)?;
+                    if mid.name != "<init>" {
+                        return None;
+                    }
+                    Some((
+                        mid.proto.parameters.clone(),
+                        em.access_flags & 0x1 != 0,
+                    ))
+                })
+                .collect();
+            if !ctors.is_empty() {
+                host.dex_constructors.insert(class.descriptor.clone(), ctors);
+            }
+        }
         Self {
             dex,
             host,
@@ -134,6 +177,13 @@ impl Vm {
     /// underlying cause visible).
     pub fn ensure_initialized(&mut self, class: &str) -> Result<()> {
         if self.initialized.contains(class) || self.initializing.contains(class) {
+            return Ok(());
+        }
+        // Boot-classpath classes are born initialised; an APK may
+        // bundle a synthetic shadow def for one (fork milestone
+        // 18), whose <clinit> must never run — see
+        // `is_boot_classpath`.
+        if is_boot_classpath(class) {
             return Ok(());
         }
         let Some(def) = self.dex.class_def(class).cloned() else {
@@ -354,34 +404,49 @@ impl Vm {
         }
     }
 
-    /// Run the constructors queued by `ServiceLoader` iteration
-    /// (fork milestone 17): the host allocates each provider
-    /// instance at `next()` and queues `(class, instance)` in
-    /// `pending_sync_inits`; the provider's no-arg constructor
-    /// must have run before the caller uses the instance, which
-    /// is `ServiceLoader`'s contract. Same re-entrant pattern as
-    /// `drain_view_inits`. A provider class with no DEX no-arg
-    /// constructor is skipped (its instance stands as allocated).
+    /// Run the constructors queued by host factories (fork
+    /// milestone 17, generalised in 18): the host allocates each
+    /// instance and queues `(class, instance, params, args)` in
+    /// `pending_sync_inits`; the matching constructor must have
+    /// run before the caller uses the instance — that is both
+    /// `ServiceLoader`'s contract for its providers and
+    /// `Constructor.newInstance`'s for reflective construction
+    /// (AndroidX's `PreferenceInflater` above all). Same
+    /// re-entrant pattern as `drain_view_inits`. A class with no
+    /// DEX constructor of the queued signature is skipped (its
+    /// instance stands as allocated).
     fn drain_sync_inits(&mut self) {
         if self.draining_sync_inits || self.host.pending_sync_inits.is_empty() {
             return;
         }
         self.draining_sync_inits = true;
-        while let Some((class, instance)) = self.host.pending_sync_inits.pop_front() {
+        while let Some((class, instance, params, args)) =
+            self.host.pending_sync_inits.pop_front()
+        {
             if self.halted {
                 break;
             }
-            self.run_sync_init(&class, instance);
+            self.run_sync_init(&class, instance, &params, &args);
         }
         self.draining_sync_inits = false;
     }
 
-    /// Execute one provider's no-arg `<init>` (see
-    /// `drain_sync_inits`).
-    fn run_sync_init(&mut self, class: &str, instance: Value) {
+    /// Execute one queued `<init>` (see `drain_sync_inits`).
+    /// `params` selects the overload by exact descriptor match;
+    /// `args` are the constructor's arguments after `this`
+    /// (reflection passes only reference values — primitives are
+    /// boxed at that boundary — so no wide-pair handling is
+    /// needed here).
+    fn run_sync_init(
+        &mut self,
+        class: &str,
+        instance: Value,
+        params: &[String],
+        args: &[Value],
+    ) {
         let mut found: Option<u32> = None;
         for (i, m) in self.dex.methods.iter().enumerate() {
-            if m.class == class && m.name == "<init>" && m.proto.parameters.is_empty() {
+            if m.class == class && m.name == "<init>" && m.proto.parameters == params {
                 found = Some(i as u32);
                 break;
             }
@@ -396,7 +461,10 @@ impl Vm {
             return;
         }
         let depth = self.stack.len();
-        if self.push_frame(midx, code, &[instance], 0).is_err() {
+        let mut frame_args = Vec::with_capacity(args.len() + 1);
+        frame_args.push(instance);
+        frame_args.extend_from_slice(args);
+        if self.push_frame(midx, code, &frame_args, 0).is_err() {
             return;
         }
         let mut budget: u64 = 0;
@@ -407,7 +475,7 @@ impl Vm {
                     self.halted = true;
                     if self.halt_reason.is_none() {
                         self.halt_reason = Some(format!(
-                            "ServiceLoader provider constructor of {} failed: {e}",
+                            "queued constructor of {} failed: {e}",
                             crate::android::hle::dotted_name(class)
                         ));
                     }
@@ -418,7 +486,7 @@ impl Vm {
             if budget > 1_000_000 {
                 self.halted = true;
                 self.halt_reason = Some(format!(
-                    "ServiceLoader provider constructor of {} did not terminate",
+                    "queued constructor of {} did not terminate",
                     crate::android::hle::dotted_name(class)
                 ));
                 break;
@@ -1720,9 +1788,14 @@ impl Vm {
     }
 
     fn parent_of(&self, class: &str) -> Option<String> {
-        if let Some(c) = self.dex.classes.iter().find(|c| c.descriptor == class) {
-            if let Some(s) = &c.superclass {
-                return Some(s.clone());
+        // A boot-classpath class's parent comes from the builtin
+        // framework table, never from an APK-bundled shadow def
+        // (fork milestone 18).
+        if !is_boot_classpath(class) {
+            if let Some(c) = self.dex.classes.iter().find(|c| c.descriptor == class) {
+                if let Some(s) = &c.superclass {
+                    return Some(s.clone());
+                }
             }
         }
         builtin_parent(class).map(|s| s.to_string())
@@ -1743,10 +1816,17 @@ impl Vm {
         let mut cur = Some(start_class.to_string());
         for _ in 0..128 {
             let c = cur?;
-            if let Some(def) = self.dex.class_def(&c) {
-                if let Some(em) = self.dex.find_declared_method(def, &method.name, &method.proto)
-                {
-                    return Some(em);
+            // Boot-classpath classes have no DEX bodies — an
+            // APK-bundled shadow def for one is skipped, and the
+            // walk continues along the builtin framework chain
+            // (fork milestone 18).
+            if !is_boot_classpath(&c) {
+                if let Some(def) = self.dex.class_def(&c) {
+                    if let Some(em) =
+                        self.dex.find_declared_method(def, &method.name, &method.proto)
+                    {
+                        return Some(em);
+                    }
                 }
             }
             cur = self.parent_of(&c);
@@ -1825,6 +1905,9 @@ impl Vm {
     ) -> Option<EncodedMethod> {
         let mut candidates: Vec<(String, EncodedMethod)> = Vec::new();
         for iface in self.interface_closure(runtime_class) {
+            if is_boot_classpath(&iface) {
+                continue; // shadow def; framework defaults are HLE-side
+            }
             let Some(def) = self.dex.class_def(&iface) else {
                 continue;
             };
@@ -2309,6 +2392,37 @@ impl Vm {
             }
         }
 
+        // DEX-defined static methods run in the VM (fork
+        // milestone 18). The HLE dispatch below keys several
+        // handlers on the first argument's host-object kind —
+        // right for virtual calls on host objects, wrong for
+        // statics, whose first parameter is not a receiver:
+        // `androidx.core.content.res.TypedArrayUtils.getString(
+        // TypedArray, int, int)` was answered as if it were
+        // `TypedArray.getString(int)`, silently dropping the
+        // fallback-index logic (the app-namespace index first,
+        // the `android:` index second) that AndroidX preference
+        // inflation relies on — every preference in Coffee read
+        // a null key/title and `findPreference` found nothing.
+        // An exact DEX hit for a non-boot class is always the
+        // app's own method and must execute; framework statics
+        // have no DEX definition (or are boot-shadowed) and keep
+        // the HLE path.
+        if matches!(
+            insn.op,
+            opcodes::INVOKE_STATIC | opcodes::INVOKE_STATIC_RANGE
+        ) && !is_boot_classpath(&method.class)
+        {
+            if let Some(em) = find_encoded(&self.dex, insn.b).cloned() {
+                if let Some(code) = em.code.clone() {
+                    let invoke_pc = self.stack[frame_idx].pc;
+                    self.stack[frame_idx].pc += insn.size;
+                    self.push_frame(em.method_idx, code, &args, invoke_pc)?;
+                    return Ok(());
+                }
+            }
+        }
+
         if let Some(ret) = self.host.try_invoke(&method, &hle_args) {
             // An HLE method may have raised (e.g. String.charAt out of
             // range): dispatch before the caller advances, with the
@@ -2416,6 +2530,45 @@ impl Vm {
                 let invoke_pc = self.stack[frame_idx].pc;
                 self.stack[frame_idx].pc += insn.size;
                 self.push_frame(em.method_idx, code, &args, invoke_pc)?;
+                return Ok(());
+            }
+        }
+
+        // Framework collection bases (fork milestone 18): a DEX
+        // class that extends a *framework* collection base —
+        // Kotlin's `kotlin.collections.ArrayDeque` extends
+        // `java.util.AbstractList` — inherits `iterator()` from
+        // the framework, where it has no DEX body; resolution
+        // above therefore found nothing and the stub below would
+        // hand back null (which is exactly what NPE'd
+        // `OnBackPressedDispatcher.updateEnabledCallbacks` when
+        // Coffee navigated). The framework iterator's contract is
+        // defined over the list's own `size()`/`get(int)`, which
+        // *are* DEX methods here, so the interpreter materialises
+        // it as a snapshot: both are called synchronously (the
+        // bounded pattern of `ensure_initialized`), the elements
+        // are copied into a host list, and a host iterator over
+        // that snapshot is returned. Structural changes the app
+        // makes to the real list afterwards are not reflected,
+        // and the iterator's `remove()` edits the snapshot, not
+        // the list — both documented simplifications; read-only
+        // traversals (the dispatcher case, most UI code) are
+        // exact.
+        if matches!(
+            insn.op,
+            opcodes::INVOKE_VIRTUAL
+                | opcodes::INVOKE_VIRTUAL_RANGE
+                | opcodes::INVOKE_INTERFACE
+                | opcodes::INVOKE_INTERFACE_RANGE
+        ) {
+            if let Some(it) = self.snapshot_iterator_for_dex_list(&method, &args) {
+                self.result = it;
+                self.stack[frame_idx].pc += insn.size;
+                return Ok(());
+            }
+            if self.halt_reason.is_some() {
+                // The snapshot's size()/get() calls faulted; the
+                // halt state already carries the exception.
                 return Ok(());
             }
         }
@@ -3332,6 +3485,118 @@ impl Vm {
         CallbackOutcome::Returned(self.result)
     }
 
+    /// Call a DEX method on `recv` synchronously from inside an
+    /// invoke (fork milestone 18): push its frame above the
+    /// current stack and step until the stack returns to its
+    /// previous depth — the bounded pattern `ensure_initialized`
+    /// uses for `<clinit>`. Returns the call's result, or `None`
+    /// when the method has no DEX body or the call faulted (an
+    /// uncaught exception then sits in the halt state, as if the
+    /// calling instruction itself had thrown).
+    fn call_dex_bounded(
+        &mut self,
+        recv: Value,
+        name: &str,
+        params: &[&str],
+        ret: &str,
+        args: &[Value],
+    ) -> Option<Value> {
+        let (midx, code) = self.dex_body_for(recv, name, params, ret)?;
+        let depth = self.stack.len();
+        if self.push_frame(midx, code, args, 0).is_err() {
+            return None;
+        }
+        let mut budget: u64 = 0;
+        while self.stack.len() > depth && !self.halted {
+            match self.step() {
+                Ok(_) => {}
+                Err(e) => {
+                    self.halted = true;
+                    if self.halt_reason.is_none() {
+                        self.halt_reason = Some(format!(
+                            "synchronous DEX call to {name} failed: {e}"
+                        ));
+                    }
+                    break;
+                }
+            }
+            budget += 1;
+            if budget > 1_000_000 {
+                self.halted = true;
+                self.halt_reason = Some(format!(
+                    "synchronous DEX call to {name} did not terminate"
+                ));
+                break;
+            }
+        }
+        if self.halt_reason.is_some() || self.stack.len() != depth {
+            return None;
+        }
+        Some(self.result)
+    }
+
+    /// Materialise `iterator()` / `listIterator()` for a
+    /// DEX-implemented list whose iterator is inherited from a
+    /// framework collection base (fork milestone 18; see the
+    /// call-site comment in `do_invoke_with_regs`). Returns the
+    /// host iterator over a snapshot of the list's current
+    /// elements, or `None` when the receiver is not such a list
+    /// (no DEX `size()`/`get(int)` pair) — the caller then falls
+    /// through to the ordinary stub.
+    fn snapshot_iterator_for_dex_list(
+        &mut self,
+        method: &crate::android::dex::MethodId,
+        args: &[Value],
+    ) -> Option<Value> {
+        use crate::android::hle::IterSource;
+        let is_iterator = method.name == "iterator"
+            && method.proto.parameters.is_empty()
+            && method.proto.return_type == "Ljava/util/Iterator;";
+        let is_list_iterator = method.name == "listIterator"
+            && method.proto.return_type == "Ljava/util/ListIterator;"
+            && (method.proto.parameters.is_empty()
+                || method.proto.parameters == ["I"]);
+        if !is_iterator && !is_list_iterator {
+            return None;
+        }
+        let recv = *args.first()?;
+        if is_null(recv) {
+            return None;
+        }
+        // The list's own accessors must be DEX code; a host
+        // collection would have been claimed by the HLE long
+        // before resolution failed.
+        if self.dex_body_for(recv, "size", &[], "I").is_none()
+            || self
+                .dex_body_for(recv, "get", &["I"], "Ljava/lang/Object;")
+                .is_none()
+        {
+            return None;
+        }
+        let size = self.call_dex_bounded(recv, "size", &[], "I", &[recv])?.as_int();
+        if !(0..=1_000_000).contains(&size) {
+            return None;
+        }
+        let mut elems = Vec::with_capacity(size as usize);
+        for i in 0..size {
+            let item = self.call_dex_bounded(
+                recv,
+                "get",
+                &["I"],
+                "Ljava/lang/Object;",
+                &[recv, Value::Int(i)],
+            )?;
+            elems.push(item);
+        }
+        let snapshot = self.host.alloc_list_snapshot(elems);
+        let it = self.host.alloc_iterator(IterSource::ListOf(snapshot));
+        if is_list_iterator && method.proto.parameters.len() == 1 {
+            let idx = args.get(1)?.as_int();
+            self.host.set_iterator_cursor(it, idx.max(0) as usize);
+        }
+        Some(it)
+    }
+
     /// Snapshot the rows of a `ListView` adapter implemented in DEX
     /// code (fork milestone 13): invoke the adapter's real
     /// `getCount()` and `getItem(int)` through the VM, plus its
@@ -3384,6 +3649,86 @@ impl Vm {
             ids.push(id);
         }
         Some((items, ids))
+    }
+
+    /// Snapshot the rows of an AndroidX preference screen (fork
+    /// milestone 18): the screen's `RecyclerView` is driven by a
+    /// `PreferenceGroupAdapter` whose `getItem(int)` returns the
+    /// flattened `Preference` rows (categories included). Each
+    /// row's display text is read through the preference's own
+    /// DEX getters — `getTitle()`, `getSummary()` (a
+    /// `ListPreference`'s simple summary provider resolves to
+    /// the current entry), and `isChecked()` for
+    /// `TwoStatePreference` rows, rendered with a `[x]`/`[ ]`
+    /// marker. Returns the item values paired with their row
+    /// texts, or `None` when the adapter does not have the
+    /// preference-adapter shape.
+    pub fn call_preference_snapshot(
+        &mut self,
+        adapter: Value,
+    ) -> Option<Vec<(Value, String)>> {
+        let count = self
+            .call_dex_method_result(adapter, "getItemCount", &[], "I", &[adapter])?
+            .as_int();
+        if !(0..=10_000).contains(&count) {
+            return None;
+        }
+        let mut rows = Vec::with_capacity(count as usize);
+        for i in 0..count {
+            let item = self.call_dex_method_result(
+                adapter,
+                "getItem",
+                &["I"],
+                "Landroidx/preference/Preference;",
+                &[adapter, Value::Int(i)],
+            )?;
+            if matches!(item, Value::Obj(0)) {
+                continue;
+            }
+            let text = self.preference_row_text(item);
+            rows.push((item, text));
+        }
+        Some(rows)
+    }
+
+    /// One preference row's display text, read through the
+    /// preference's own getters (see `call_preference_snapshot`).
+    fn preference_row_text(&mut self, item: Value) -> String {
+        let title = self
+            .call_dex_method_result(
+                item,
+                "getTitle",
+                &[],
+                "Ljava/lang/CharSequence;",
+                &[item],
+            )
+            .and_then(|v| self.host.string_content(v))
+            .unwrap_or_default();
+        let summary = self
+            .call_dex_method_result(
+                item,
+                "getSummary",
+                &[],
+                "Ljava/lang/CharSequence;",
+                &[item],
+            )
+            .and_then(|v| self.host.string_content(v))
+            .unwrap_or_default();
+        // Only TwoStatePreference has a DEX `isChecked` body;
+        // for every other row the probe simply finds none.
+        let checked = self
+            .call_dex_method_result(item, "isChecked", &[], "Z", &[item])
+            .map(|v| v.as_int() != 0);
+        let mut line = String::new();
+        if let Some(c) = checked {
+            line.push_str(if c { "[x] " } else { "[ ] " });
+        }
+        line.push_str(&title);
+        if !summary.is_empty() && summary != title {
+            line.push_str(": ");
+            line.push_str(&summary);
+        }
+        line
     }
 
     /// Call `toString()` on `recv` from the host and return the
@@ -4022,8 +4367,33 @@ fn collect_arg_regs(insn: &Insn) -> Vec<u32> {
     regs.into_iter().take(n).collect()
 }
 
+/// Whether `descriptor` names a boot-classpath class (fork
+/// milestone 18). ART loads `android.*`, `java.*`, `javax.*` and
+/// `dalvik.*` from the boot classpath with parent-first
+/// delegation, so a class def an APK happens to bundle under one
+/// of those packages is a *shadow*: R8 emits synthetic ones for
+/// its API-model outlines whose `<clinit>` is literally
+/// `throw new NoClassDefFoundError` (Coffee bundles seven,
+/// including `android.service.quicksettings.TileService`, whose
+/// poison `<clinit>` aborted its service-status observer loop).
+/// A shadow must never be initialised or dispatched into — the
+/// framework class it names is modelled by the HLE and the
+/// builtin hierarchy table instead. `android/support/**` is the
+/// exception: that is the real support library, ordinary app
+/// code that happens to live under `android.*`.
+pub(crate) fn is_boot_classpath(descriptor: &str) -> bool {
+    (descriptor.starts_with("Landroid/")
+        && !descriptor.starts_with("Landroid/support/"))
+        || descriptor.starts_with("Ljava/")
+        || descriptor.starts_with("Ljavax/")
+        || descriptor.starts_with("Ldalvik/")
+}
+
 fn find_encoded(dex: &DexFile, method_idx: u32) -> Option<&EncodedMethod> {
     for c in &dex.classes {
+        if is_boot_classpath(&c.descriptor) {
+            continue; // boot-classpath shadow: never a DEX body
+        }
         for m in c.direct_methods.iter().chain(c.virtual_methods.iter()) {
             if m.method_idx == method_idx {
                 return Some(m);
@@ -4049,6 +4419,7 @@ mod tests {
             classes: Vec::new(),
             method_handles: Vec::new(),
             call_sites: Vec::new(),
+            inner_class_flags: Default::default(),
         })
     }
 
@@ -4458,6 +4829,7 @@ mod tests {
                 },
             ],
             call_sites: Vec::new(),
+            inner_class_flags: Default::default(),
         }
     }
 

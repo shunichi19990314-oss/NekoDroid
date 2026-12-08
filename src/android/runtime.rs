@@ -31,6 +31,9 @@ impl AppRuntime {
         // (milestone 17).
         vm.host.service_providers = apk.service_providers.clone();
         vm.host.assets = apk.assets.clone();
+        // Manifest <service> declarations (fork milestone 18):
+        // the components the service registry may instantiate.
+        vm.host.manifest_services = apk.services.clone();
         Ok(Self { apk, vm })
     }
 
@@ -104,6 +107,7 @@ impl AppRuntime {
         // launch_activity path, whose onCreate already ran.
         self.drain_navigation();
         self.drain_deferred();
+        self.drain_services();
         self.refresh();
         Ok(())
     }
@@ -192,8 +196,9 @@ impl AppRuntime {
         ));
         let r = self.enter_activity(class, None, None, None);
         // The launcher's onCreate/onResume may itself have navigated
-        // (the splash-screen pattern).
+        // (the splash-screen pattern) or started a service.
         self.drain_navigation();
+        self.drain_services();
         r
     }
 
@@ -290,9 +295,15 @@ impl AppRuntime {
                 Ok(())
             }
         };
-        // Android continues onCreate with onResume (through onStart,
-        // which this runtime does not model) — fork milestone 10.
-        // Dispatched only when the class overrides it.
+        // Android continues onCreate with onStart, then onResume
+        // (fork milestone 18 — onStart was not modelled before;
+        // AndroidX's FragmentActivity advances its fragment
+        // manager there, so fragment views never got created
+        // without it). Dispatched only when the class overrides
+        // it.
+        if self.vm.halt_reason.is_none() {
+            self.dispatch_lifecycle(this, "onStart", &[], &[]);
+        }
         if self.vm.halt_reason.is_none() {
             self.dispatch_lifecycle(this, "onResume", &[], &[]);
         }
@@ -469,6 +480,7 @@ impl AppRuntime {
             }
             self.drain_navigation();
             self.drain_deferred();
+            self.drain_services();
             self.refresh();
             return true;
         }
@@ -504,6 +516,7 @@ impl AppRuntime {
         if dispatched {
             self.drain_navigation();
             self.drain_deferred();
+            self.drain_services();
             self.refresh();
         }
         dispatched
@@ -602,15 +615,17 @@ impl AppRuntime {
     /// - `finish()` on the top activity pops it and restores the
     ///   covered activity's parked content view; `finish()` on a
     ///   covered activity just removes its record.
-    /// - Lifecycle (fork milestone 10): the covered activity's
-    ///   `onPause` runs before the new activity's `onCreate`; the
-    ///   new top's `onResume` runs after its `onCreate`. On return,
-    ///   the finishing activity's `onPause` runs first, then the
-    ///   restored caller's `onActivityResult` (when the finished
-    ///   activity was started for a result), then its `onResume` —
-    ///   Android's order. Callbacks dispatch only when the app class
-    ///   overrides them. `onStart`/`onStop`/`onDestroy` are not
-    ///   modelled.
+    /// - Lifecycle (fork milestones 10 + 18): the covered
+    ///   activity's `onPause` runs before the new activity's
+    ///   `onCreate`; the new top then runs `onStart` and
+    ///   `onResume`, and the covered activity `onStop`. On
+    ///   return, the finishing activity's `onPause` runs first,
+    ///   then the restored caller's `onRestart`/`onStart`, its
+    ///   `onActivityResult` (when the finished activity was
+    ///   started for a result), and its `onResume`; the finished
+    ///   activity ends with `onStop`/`onDestroy` — Android's
+    ///   order. Callbacks dispatch only when the app class
+    ///   overrides them.
     fn drain_navigation(&mut self) {
         // An error halt ends the story: do not resurrect the VM to
         // honour a navigation request recorded before the fault.
@@ -634,9 +649,9 @@ impl AppRuntime {
                         }
                         // The covered activity pauses before the
                         // new one is created (Android's order).
-                        if let Some(top) =
-                            self.vm.host.activity_stack.last().map(|s| s.activity)
-                        {
+                        let covered =
+                            self.vm.host.activity_stack.last().map(|s| s.activity);
+                        if let Some(top) = covered {
                             self.dispatch_lifecycle(top, "onPause", &[], &[]);
                         }
                         self.vm.host.log_line(format!(
@@ -649,6 +664,14 @@ impl AppRuntime {
                             start.request_code,
                             Some(start.caller),
                         );
+                        // Once the new activity is resumed, the
+                        // covered one stops (fork milestone 18,
+                        // Android's order).
+                        if let Some(top) = covered {
+                            if self.vm.halt_reason.is_none() {
+                                self.dispatch_lifecycle(top, "onStop", &[], &[]);
+                            }
+                        }
                     }
                     None => {
                         let action = self
@@ -673,6 +696,508 @@ impl AppRuntime {
             if self.vm.halt_reason.is_some() {
                 break;
             }
+        }
+    }
+
+    /// Process the service operations and broadcasts the HLE
+    /// recorded while DEX code ran (fork milestone 18). Like
+    /// navigation, a service start cannot be honoured inside
+    /// `try_invoke` — HLE methods cannot run DEX code — so it is
+    /// drained here, after the caller's batch completes; that is
+    /// also Android's shape, where a started service's `onCreate`
+    /// runs after the caller's current callback returns. The loop
+    /// alternates service ops and broadcast delivery because each
+    /// can produce the other (a service registers receivers; a
+    /// receiver starts services), bounded like the other drains.
+    ///
+    /// Semantics, deliberately minimal and stated honestly:
+    /// - Explicit-component intents only (implicit service intents
+    ///   are illegal on modern Android anyway); the component must
+    ///   be a DEX class in this APK whose hierarchy reaches
+    ///   `android.app.Service`.
+    /// - `onCreate` runs once per instance, `onStartCommand` per
+    ///   start (with an increasing startId), `onDestroy` when the
+    ///   service is stopped and unbound. Lifecycle faults are
+    ///   contained and logged (`Vm::call_callback`), like the
+    ///   Application's `onCreate`.
+    /// - `bindService` delivers `onBind` and the connection's
+    ///   `onServiceConnected`; there is no binder IPC beyond the
+    ///   returned object itself, no process separation, and no
+    ///   restart of sticky services.
+    /// - Broadcast delivery matches on the intent's action
+    ///   against each registered receiver's filter actions;
+    ///   ordered-broadcast priorities and results are not
+    ///   modelled.
+    fn drain_services(&mut self) {
+        use crate::android::hle::ServiceOp;
+        for _ in 0..64 {
+            if self.vm.halt_reason.is_some() {
+                return;
+            }
+            if let Some(op) = self.vm.host.pending_service_ops.pop_front() {
+                match op {
+                    ServiceOp::Start { intent, foreground } => {
+                        self.start_service(intent, foreground)
+                    }
+                    ServiceOp::Stop { intent } => {
+                        if let Some(target) = self.vm.host.intent_target(intent) {
+                            self.stop_service(&target);
+                        }
+                    }
+                    ServiceOp::Bind { intent, conn, .. } => {
+                        self.bind_service(intent, conn)
+                    }
+                    ServiceOp::Unbind { conn } => self.unbind_service(conn),
+                    ServiceOp::StopSelf { service, start_id } => {
+                        self.stop_self(service, start_id)
+                    }
+                }
+                self.drain_navigation();
+                continue;
+            }
+            if !self.vm.host.pending_broadcasts.is_empty() {
+                self.deliver_one_broadcast();
+                self.drain_navigation();
+                continue;
+            }
+            return;
+        }
+    }
+
+    /// Whether `class` may be instantiated as a service: a DEX
+    /// class of this APK whose hierarchy reaches
+    /// `android.app.Service` (fork milestone 18).
+    fn is_service_class(&self, class: &str) -> bool {
+        self.apk.dex.class_def(class).is_some()
+            && self.vm.class_is_a(class, "Landroid/app/Service;")
+    }
+
+    /// Instantiate a service class (fork milestone 18): `<clinit>`,
+    /// the DEX no-arg constructor, registration in
+    /// `running_services` (before the constructor and `onCreate`
+    /// run, so context calls on `this` resolve as a service), then
+    /// `onCreate` when the class overrides it. Returns the
+    /// instance, or `None` when creation faulted (the fault is
+    /// logged; the half-created record is dropped).
+    fn create_service(&mut self, class: &str) -> Option<Value> {
+        use crate::android::interp::CallbackOutcome;
+        let dotted = crate::android::hle::dotted_name(class);
+        if self.vm.halt_reason.is_none() {
+            self.vm.halted = false;
+        }
+        if self.vm.ensure_initialized(class).is_err() || self.vm.halted {
+            self.vm.host.log_line(format!(
+                "service: {dotted} class initialisation failed"
+            ));
+            return None;
+        }
+        let inst = self.vm.host.alloc_instance(class.to_string());
+        self.vm.host.running_services.insert(
+            class.to_string(),
+            crate::android::hle::ServiceRecord {
+                instance: inst,
+                last_start_id: 0,
+                started: false,
+                foreground: false,
+                bindings: Vec::new(),
+            },
+        );
+        let has_init = self.apk.dex.class_def(class).is_some_and(|cd| {
+            cd.direct_methods.iter().any(|m| {
+                let mid = &self.apk.dex.methods[m.method_idx as usize];
+                mid.name == "<init>" && mid.proto.parameters.is_empty()
+            })
+        });
+        if has_init {
+            let ok = self
+                .vm
+                .call_resolved(class, "<init>", &[], "V", &[inst])
+                .is_ok();
+            if ok {
+                let _ = self.vm.run_batch(100_000);
+            }
+            if self.vm.halt_reason.is_some() {
+                self.vm.host.log_line(format!(
+                    "service: {dotted} constructor faulted: {}",
+                    self.vm.halt_reason.clone().unwrap_or_default()
+                ));
+                self.vm.host.running_services.remove(class);
+                return None;
+            }
+        }
+        self.vm.host.log_line(format!("service: created {dotted}"));
+        match self.vm.call_callback(inst, "onCreate", &[], "V", &[inst]) {
+            CallbackOutcome::Faulted(reason) => {
+                self.vm.host.log_line(format!(
+                    "service: {dotted}.onCreate faulted: {reason}"
+                ));
+            }
+            CallbackOutcome::Returned(_) => {
+                self.vm.host.log_line(format!("service: {dotted}.onCreate()"));
+            }
+            CallbackOutcome::NotOverridden => {}
+        }
+        if self.vm.halt_reason.is_none() {
+            self.vm.halted = false;
+        }
+        Some(inst)
+    }
+
+    /// Honour one `startService` / `startForegroundService`
+    /// (fork milestone 18): create the service on first start,
+    /// then deliver `onStartCommand` with the next startId.
+    fn start_service(&mut self, intent: Value, foreground: bool) {
+        use crate::android::interp::CallbackOutcome;
+        let Some(target) = self.vm.host.intent_target(intent) else {
+            self.vm
+                .host
+                .log_line("startService: intent has no component".to_string());
+            return;
+        };
+        if !self.is_service_class(&target) {
+            self.vm.host.log_line(format!(
+                "startService: {} is not a Service in this APK",
+                crate::android::hle::dotted_name(&target)
+            ));
+            return;
+        }
+        if !self.vm.host.running_services.contains_key(&target) {
+            if self.create_service(&target).is_none() {
+                return;
+            }
+        }
+        let (instance, start_id) = {
+            let rec = self
+                .vm
+                .host
+                .running_services
+                .get_mut(&target)
+                .expect("service record exists");
+            rec.last_start_id += 1;
+            rec.started = true;
+            (rec.instance, rec.last_start_id)
+        };
+        let dotted = crate::android::hle::dotted_name(&target);
+        let outcome = self.vm.call_callback(
+            instance,
+            "onStartCommand",
+            &["Landroid/content/Intent;", "I", "I"],
+            "I",
+            &[
+                instance,
+                intent,
+                Value::Int(0),
+                Value::Int(start_id),
+            ],
+        );
+        match outcome {
+            CallbackOutcome::Returned(v) => {
+                let mode = match v.as_int() {
+                    0 => "START_STICKY_COMPATIBILITY",
+                    1 => "START_STICKY",
+                    2 => "START_NOT_STICKY",
+                    3 => "START_REDELIVER_INTENT",
+                    _ => "START_?",
+                };
+                self.vm.host.log_line(format!(
+                    "service: {dotted}.onStartCommand(startId={start_id}, foreground={foreground}) -> {mode}"
+                ));
+            }
+            CallbackOutcome::Faulted(reason) => {
+                self.vm.host.log_line(format!(
+                    "service: {dotted}.onStartCommand faulted: {reason}"
+                ));
+            }
+            CallbackOutcome::NotOverridden => {
+                self.vm.host.log_line(format!(
+                    "service: {dotted}.onStartCommand not overridden (startId={start_id})"
+                ));
+            }
+        }
+        if self.vm.halt_reason.is_none() {
+            self.vm.halted = false;
+        }
+    }
+
+    /// Honour one `stopService` (fork milestone 18): a service
+    /// with live bindings is only un-started — Android destroys
+    /// it when the last binding goes away — otherwise it is
+    /// destroyed now.
+    fn stop_service(&mut self, target: &str) {
+        let has_bindings = self
+            .vm
+            .host
+            .running_services
+            .get(target)
+            .is_some_and(|r| !r.bindings.is_empty());
+        if has_bindings {
+            if let Some(rec) = self.vm.host.running_services.get_mut(target) {
+                rec.started = false;
+            }
+            self.vm.host.log_line(format!(
+                "service: {} stop deferred (still bound)",
+                crate::android::hle::dotted_name(target)
+            ));
+            return;
+        }
+        self.destroy_service(target);
+    }
+
+    /// Destroy a running service (fork milestone 18): dispatch
+    /// `onDestroy` when overridden, then drop the record and its
+    /// bindings. The record is removed *after* `onDestroy` runs —
+    /// the service is still a live context while it tears down
+    /// (Coffee's `onDestroy` calls `getApplicationContext()` and
+    /// `unregisterReceiver` on itself), exactly as in
+    /// `create_service`, which registers before `<init>`.
+    fn destroy_service(&mut self, target: &str) {
+        use crate::android::interp::CallbackOutcome;
+        let Some(rec) = self.vm.host.running_services.get(target).cloned() else {
+            self.vm.host.log_line(format!(
+                "service: {} is not running",
+                crate::android::hle::dotted_name(target)
+            ));
+            return;
+        };
+        let dotted = crate::android::hle::dotted_name(target);
+        match self.vm.call_callback(rec.instance, "onDestroy", &[], "V", &[rec.instance]) {
+            CallbackOutcome::Faulted(reason) => {
+                self.vm.host.log_line(format!(
+                    "service: {dotted}.onDestroy faulted: {reason}"
+                ));
+            }
+            CallbackOutcome::Returned(_) => {
+                self.vm.host.log_line(format!("service: {dotted}.onDestroy()"));
+            }
+            CallbackOutcome::NotOverridden => {}
+        }
+        if let Some(rec) = self.vm.host.running_services.remove(target) {
+            for conn in &rec.bindings {
+                if let Value::Obj(k) = conn {
+                    self.vm.host.service_bindings.remove(k);
+                }
+            }
+        }
+        self.vm.host.log_line(format!("service: destroyed {dotted}"));
+        if self.vm.halt_reason.is_none() {
+            self.vm.halted = false;
+        }
+    }
+
+    /// Honour one `bindService` (fork milestone 18): create the
+    /// service if needed (no `onStartCommand` — binding is not
+    /// starting), deliver `onBind`, record the binding, and
+    /// deliver the connection's `onServiceConnected` with the
+    /// binder `onBind` returned.
+    fn bind_service(&mut self, intent: Value, conn: Value) {
+        use crate::android::interp::CallbackOutcome;
+        let Some(target) = self.vm.host.intent_target(intent) else {
+            return;
+        };
+        if !self.is_service_class(&target) {
+            self.vm.host.log_line(format!(
+                "bindService: {} is not a Service in this APK",
+                crate::android::hle::dotted_name(&target)
+            ));
+            return;
+        }
+        let conn_key = match conn {
+            Value::Obj(k) => k,
+            _ => return,
+        };
+        if self.vm.host.service_bindings.contains_key(&conn_key) {
+            return; // already bound; Android does not redeliver
+        }
+        if !self.vm.host.running_services.contains_key(&target)
+            && self.create_service(&target).is_none()
+        {
+            return;
+        }
+        let instance = self
+            .vm
+            .host
+            .running_services
+            .get(&target)
+            .map(|r| r.instance)
+            .expect("service record exists");
+        let binder = match self.vm.call_callback(
+            instance,
+            "onBind",
+            &["Landroid/content/Intent;"],
+            "Landroid/os/IBinder;",
+            &[instance, intent],
+        ) {
+            CallbackOutcome::Returned(v) => v,
+            _ => Value::Obj(0),
+        };
+        if let Some(rec) = self.vm.host.running_services.get_mut(&target) {
+            rec.bindings.push(conn);
+        }
+        self.vm
+            .host
+            .service_bindings
+            .insert(conn_key, target.clone());
+        let dotted = crate::android::hle::dotted_name(&target);
+        let cn = {
+            let pkg = self.vm.host.package_name.clone();
+            self.vm.host.alloc_component_name(pkg, dotted.clone())
+        };
+        self.vm.host.log_line(format!(
+            "service: bound {dotted}; delivering onServiceConnected"
+        ));
+        self.vm.halted = false;
+        match self.vm.call_object_method(
+            conn,
+            "onServiceConnected",
+            &["Landroid/content/ComponentName;", "Landroid/os/IBinder;"],
+            "V",
+            &[conn, cn, binder],
+        ) {
+            Ok(()) => {
+                let _ = self.vm.run_batch(100_000);
+            }
+            Err(e) => {
+                self.vm.host.log_line(format!(
+                    "service: onServiceConnected dispatch failed: {e}"
+                ));
+            }
+        }
+        if let Some(reason) = self.vm.halt_reason.clone() {
+            self.vm.host.log_line(format!(
+                "service: onServiceConnected halted: {reason}"
+            ));
+        }
+        if self.vm.halt_reason.is_none() {
+            self.vm.halted = false;
+        }
+    }
+
+    /// Honour one `unbindService` (fork milestone 18): drop the
+    /// binding; a service that is neither started nor bound is
+    /// destroyed. (`onServiceDisconnected` is *not* delivered —
+    /// Android reserves it for unexpected connection loss.)
+    fn unbind_service(&mut self, conn: Value) {
+        let conn_key = match conn {
+            Value::Obj(k) => k,
+            _ => return,
+        };
+        let Some(target) = self.vm.host.service_bindings.remove(&conn_key) else {
+            return;
+        };
+        let destroy = match self.vm.host.running_services.get_mut(&target) {
+            Some(rec) => {
+                rec.bindings.retain(|c| *c != conn);
+                !rec.started && rec.bindings.is_empty()
+            }
+            None => false,
+        };
+        self.vm.host.log_line(format!(
+            "service: unbound {}",
+            crate::android::hle::dotted_name(&target)
+        ));
+        if destroy {
+            self.destroy_service(&target);
+        }
+    }
+
+    /// Honour one `stopSelf` (fork milestone 18): a startId that
+    /// is not the latest is ignored, as Android ignores it;
+    /// otherwise the service stops like `stopService`.
+    fn stop_self(&mut self, service: Value, start_id: Option<i32>) {
+        let target = self
+            .vm
+            .host
+            .running_services
+            .iter()
+            .find(|(_, r)| r.instance == service)
+            .map(|(k, r)| (k.clone(), r.last_start_id));
+        let Some((target, last_start_id)) = target else {
+            return;
+        };
+        if let Some(id) = start_id {
+            if id != last_start_id {
+                self.vm.host.log_line(format!(
+                    "service: stopSelf({id}) ignored (latest startId is {last_start_id})"
+                ));
+                return;
+            }
+        }
+        self.vm.host.log_line(format!(
+            "service: {} stopSelf",
+            crate::android::hle::dotted_name(&target)
+        ));
+        self.stop_service(&target);
+    }
+
+    /// Deliver the oldest queued broadcast (fork milestone 18):
+    /// every registered receiver whose filter names the intent's
+    /// action gets `onReceive(context, intent)` through virtual
+    /// dispatch — lambdas included — with the application as the
+    /// context argument. A receiver that faults stops delivery
+    /// of this broadcast (and is logged), as an uncaught
+    /// exception in a receiver would on a real device.
+    fn deliver_one_broadcast(&mut self) {
+        let Some(intent) = self.vm.host.pending_broadcasts.pop_front() else {
+            return;
+        };
+        let action = self.vm.host.intent_action(intent);
+        let targets: Vec<Value> = self
+            .vm
+            .host
+            .broadcast_receivers
+            .iter()
+            .filter(|(_, actions, _)| {
+                action
+                    .as_ref()
+                    .is_some_and(|a| actions.iter().any(|x| x == a))
+            })
+            .map(|(r, _, _)| *r)
+            .collect();
+        let label = action.clone().unwrap_or_else(|| "(no action)".to_string());
+        if targets.is_empty() {
+            self.vm.host.log_line(format!(
+                "broadcast: {label} — no registered receivers"
+            ));
+            return;
+        }
+        let ctx = self.vm.host.application.unwrap_or(Value::Obj(0));
+        for receiver in targets {
+            let rclass = self
+                .vm
+                .host
+                .class_of(receiver)
+                .map(|c| crate::android::hle::dotted_name(&c))
+                .unwrap_or_else(|| "?".to_string());
+            self.vm.host.log_line(format!(
+                "broadcast: {label} -> {rclass}.onReceive"
+            ));
+            self.vm.halted = false;
+            match self.vm.call_object_method(
+                receiver,
+                "onReceive",
+                &["Landroid/content/Context;", "Landroid/content/Intent;"],
+                "V",
+                &[receiver, ctx, intent],
+            ) {
+                Ok(()) => {
+                    let _ = self.vm.run_batch(100_000);
+                }
+                Err(e) => {
+                    self.vm.host.log_line(format!(
+                        "broadcast: onReceive dispatch failed: {e}"
+                    ));
+                    return;
+                }
+            }
+            if let Some(reason) = self.vm.halt_reason.clone() {
+                self.vm.host.log_line(format!(
+                    "broadcast: onReceive halted: {reason}"
+                ));
+                return;
+            }
+        }
+        if self.vm.halt_reason.is_none() {
+            self.vm.halted = false;
         }
     }
 
@@ -719,10 +1244,20 @@ impl AppRuntime {
                 .and_then(|s| s.content_view);
             self.vm.host.content_view = restored;
             self.sync_canvas_to_content();
+            // The restored activity restarts before its result
+            // and resume (fork milestone 18, Android's order:
+            // onRestart → onStart → onActivityResult → onResume),
+            // then the finished one stops and is destroyed.
+            if let Some(top) = self.vm.host.activity_stack.last().map(|s| s.activity) {
+                self.dispatch_lifecycle(top, "onRestart", &[], &[]);
+                self.dispatch_lifecycle(top, "onStart", &[], &[]);
+            }
             self.deliver_result(&state);
             if let Some(top) = self.vm.host.activity_stack.last().map(|s| s.activity) {
                 self.dispatch_lifecycle(top, "onResume", &[], &[]);
             }
+            self.dispatch_lifecycle(activity, "onStop", &[], &[]);
+            self.dispatch_lifecycle(activity, "onDestroy", &[], &[]);
             self.refresh();
         }
     }
@@ -777,10 +1312,20 @@ impl AppRuntime {
             "back: {finished_name} finished, returning to {top_name}"
         ));
         self.sync_canvas_to_content();
+        // Return sequence (fork milestone 18, Android's order):
+        // the restored activity restarts and starts, receives
+        // its result, resumes; the finished one stops/destroys.
+        if let Some(new_top) = self.vm.host.activity_stack.last().map(|s| s.activity) {
+            self.dispatch_lifecycle(new_top, "onRestart", &[], &[]);
+            self.dispatch_lifecycle(new_top, "onStart", &[], &[]);
+        }
         self.deliver_result(&finished);
         if let Some(new_top) = self.vm.host.activity_stack.last().map(|s| s.activity) {
             self.dispatch_lifecycle(new_top, "onResume", &[], &[]);
         }
+        self.dispatch_lifecycle(finished.activity, "onStop", &[], &[]);
+        self.dispatch_lifecycle(finished.activity, "onDestroy", &[], &[]);
+        self.drain_services();
         self.refresh();
         true
     }
@@ -870,8 +1415,13 @@ impl AppRuntime {
         }
         // The handler may have navigated (startActivity/finish):
         // honour it now that the handler's batch has completed, then
-        // repaint from whichever activity ended up on top.
+        // repaint from whichever activity ended up on top. It may
+        // also have started or stopped a service (fork milestone
+        // 18) — Coffee's toggle is exactly that — whose lifecycle
+        // can in turn post runnables and change the UI.
         self.drain_navigation();
+        self.drain_services();
+        self.drain_deferred();
         self.refresh();
         true
     }
@@ -901,8 +1451,113 @@ impl AppRuntime {
             }
         }
         self.resolve_adapter_rows();
+        self.resolve_recycler_rows();
         self.resolve_row_texts();
         self.vm.host.refresh_content_text();
+    }
+
+    /// Fill the row caches for every `RecyclerView` in the
+    /// current content tree (fork milestone 18): preference
+    /// screens (AndroidX `PreferenceFragmentCompat`) render
+    /// through one. The view's adapter is read back through its
+    /// own DEX `getAdapter()` when the host has not recorded
+    /// one, then the adapter is snapshotted through the VM
+    /// (`Vm::call_preference_snapshot`) and the rows land in the
+    /// same caches the `ListView` path uses, so the text
+    /// renderer shows them unchanged. Skipped while halted.
+    fn resolve_recycler_rows(&mut self) {
+        if self.vm.halt_reason.is_some() {
+            return;
+        }
+        let Some(root) = self.vm.host.content_view else {
+            return;
+        };
+        let mut recyclers = Vec::new();
+        self.vm.host.collect_recycler_views(root, &mut recyclers);
+        for rv in recyclers {
+            let adapter = match self.vm.host.view_adapter(rv) {
+                Some(a) => Some(a),
+                None => {
+                    let a = self.vm.call_dex_method_result(
+                        rv,
+                        "getAdapter",
+                        &[],
+                        "Landroidx/recyclerview/widget/RecyclerView$Adapter;",
+                        &[rv],
+                    );
+                    match a {
+                        Some(a) if a != Value::Obj(0) => {
+                            self.vm.host.set_view_adapter(rv, a);
+                            Some(a)
+                        }
+                        _ => None,
+                    }
+                }
+            };
+            let Some(adapter) = adapter else { continue };
+            let Value::Obj(aidx) = adapter else { continue };
+            if let Some(rows) = self.vm.call_preference_snapshot(adapter) {
+                let mut items = Vec::with_capacity(rows.len());
+                for (item, text) in &rows {
+                    if let Value::Obj(iidx) = item {
+                        self.vm.host.row_texts.insert(*iidx, text.clone());
+                    }
+                    items.push(*item);
+                }
+                self.vm.host.dex_adapter_items.insert(aidx, items);
+            }
+            if self.vm.halt_reason.is_some() {
+                return;
+            }
+        }
+    }
+
+    /// Click a preference row by key (fork milestone 18): the
+    /// host-side counterpart of tapping a row on the preference
+    /// screen. Finds the snapshotted `Preference` with the
+    /// given key and runs its real `performClick()` through
+    /// the VM — a `SwitchPreferenceCompat` flips and persists
+    /// to the default SharedPreferences store through the
+    /// app's own code — then refreshes so the rendered rows
+    /// and the prefs reflect the change. Returns false when no
+    /// snapshotted preference carries the key.
+    pub fn click_preference(&mut self, key: &str) -> bool {
+        if self.vm.halt_reason.is_some() {
+            return false;
+        }
+        self.resolve_recycler_rows();
+        let all_items: Vec<Value> = self
+            .vm
+            .host
+            .dex_adapter_items
+            .values()
+            .flat_map(|items| items.iter().copied())
+            .collect();
+        let mut target = None;
+        for item in &all_items {
+            let k = self.vm.call_dex_method_result(
+                *item,
+                "getKey",
+                &[],
+                "Ljava/lang/String;",
+                &[*item],
+            );
+            if let Some(k) = k {
+                if self.vm.host.string_content(k).as_deref() == Some(key) {
+                    target = Some(*item);
+                    break;
+                }
+            }
+        }
+        let Some(item) = target else { return false };
+        let clicked = self
+            .vm
+            .call_dex_method_result(item, "performClick", &[], "V", &[item])
+            .is_some();
+        if clicked {
+            self.refresh();
+        }
+        clicked
     }
 
     /// Fill the host's DEX-adapter row caches for every `ListView`
@@ -1101,6 +1756,8 @@ impl AppRuntime {
                 .log_line(format!("click_item: onItemClick halted: {reason}"));
         }
         self.drain_navigation();
+        self.drain_services();
+        self.drain_deferred();
         self.refresh();
         true
     }
@@ -1187,6 +1844,8 @@ impl AppRuntime {
         // or replaced — the dialog itself).
         self.vm.host.dismiss_dialog(dialog);
         self.drain_navigation();
+        self.drain_services();
+        self.drain_deferred();
         self.refresh();
         true
     }
@@ -1226,6 +1885,7 @@ impl AppRuntime {
         // in `ran`.
         self.drain_navigation();
         self.drain_deferred();
+        self.drain_services();
         self.refresh();
         Ok(ran)
     }
@@ -2884,9 +3544,11 @@ mod tests {
         // constructors included), dynamic-shortcut publishing,
         // onResume through FragmentManager — and the first
         // screen renders with the app's real strings. The run
-        // ends with no uncaught exception. (The toggle button's
-        // state flip itself runs through CoffeeService, which
-        // the runtime does not execute yet.)
+        // ends with no uncaught exception. Milestone 18 (below)
+        // takes it further: services execute, so the toggle
+        // button's state flip runs through the real
+        // ForegroundService, and the Settings screen renders its
+        // preference rows with a working switch toggle.
         let bytes = std::fs::read("testdata/coffee.apk")
             .expect("testdata/coffee.apk (Coffee 2.27 from F-Droid, GPL-3.0)");
         let mut rt = AppRuntime::load(&bytes).expect("load coffee apk");
@@ -2935,14 +3597,157 @@ mod tests {
                 "first screen contains {needle:?}; text: {text}"
             );
         }
-        // The toggle button's click listener (registered by the
-        // app's own onCreate) accepts a click without faulting.
+        // Milestone 18: CoffeeApplication.onCreate now completes
+        // — PreferenceManager.setDefaultValues inflates the
+        // preference XML for real (the milestone-17 run contained
+        // an InflateException from PreferenceInflater.createItem:
+        // Class.getConstructor had no Constructor model, so
+        // AndroidX NPE'd on setAccessible; five stacked gaps were
+        // fixed — see MILESTONE.md). The defaults land in the
+        // app's preference store.
+        assert!(
+            rt.logs_text().contains(
+                "application com.github.muellerma.coffee.CoffeeApplication.onCreate() completed"
+            ),
+            "CoffeeApplication.onCreate completes; logs: {}",
+            rt.logs_text()
+        );
+        let store = rt
+            .vm
+            .host
+            .prefs
+            .get("com.github.muellerma.coffee_preferences")
+            .expect("the app's preference store exists");
+        assert_eq!(
+            store.get("timeout"),
+            Some(&crate::android::hle::StoredValue::Str("0".to_string())),
+            "the ListPreference default persists; store: {store:?}"
+        );
+        assert_eq!(
+            store.get("allow_dimming"),
+            Some(&crate::android::hle::StoredValue::Bool(false))
+        );
+        assert_eq!(
+            store.get("alternate_mode"),
+            Some(&crate::android::hle::StoredValue::Bool(false))
+        );
+
+        // Milestone 18: the toggle drives the real service. The
+        // click runs ForegroundService.Companion.changeState,
+        // which startForegroundService()s the manifest-declared
+        // ForegroundService; the runtime instantiates it, runs
+        // onCreate + onStartCommand, and the service's status
+        // notification flips the activity's status text through
+        // CoffeeApplication's observer list.
         assert!(rt.click(0x7f09_0215), "toggle_coffee is clickable");
         let _ = rt.run_batch(100_000).expect("run after click");
         assert!(
             rt.vm.halt_reason.is_none(),
             "clicking toggle_coffee does not fault, got: {:?}",
             rt.vm.halt_reason
+        );
+        assert!(
+            rt.vm
+                .host
+                .running_services
+                .contains_key("Lcom/github/muellerma/coffee/ForegroundService;"),
+            "the ForegroundService is running; services: {:?}",
+            rt.vm.host.running_services.keys().collect::<Vec<_>>()
+        );
+        assert!(
+            rt.logs_text().contains("onStartCommand(startId=1"),
+            "onStartCommand was dispatched; logs: {}",
+            rt.logs_text()
+        );
+        let text = rt
+            .vm
+            .host
+            .content_view_text()
+            .expect("the main screen still renders");
+        assert!(
+            text.contains("Turned on"),
+            "the status flips to Turned on; text: {text}"
+        );
+        // Toggling again stops the service (onDestroy runs) and
+        // the status returns.
+        assert!(rt.click(0x7f09_0215), "toggle_coffee is clickable again");
+        let _ = rt.run_batch(100_000).expect("run after second click");
+        assert!(
+            rt.vm.halt_reason.is_none(),
+            "the second toggle does not fault, got: {:?}",
+            rt.vm.halt_reason
+        );
+        assert!(
+            rt.vm.host.running_services.is_empty(),
+            "the service is destroyed after the second toggle"
+        );
+        let text = rt
+            .vm
+            .host
+            .content_view_text()
+            .expect("the main screen still renders");
+        assert!(
+            text.contains("Turned off"),
+            "the status returns to Turned off; text: {text}"
+        );
+
+        // Milestone 18: Settings opens PreferenceActivity, the
+        // fragment's RecyclerView binds the PreferenceGroupAdapter
+        // over the inflated pref_main screen, and the rows render.
+        assert!(rt.click(0x7f09_01c3), "the Settings button is clickable");
+        let _ = rt.run_batch(100_000).expect("run after settings click");
+        assert!(
+            rt.vm.halt_reason.is_none(),
+            "opening Settings does not fault, got: {:?}",
+            rt.vm.halt_reason
+        );
+        let text = rt
+            .vm
+            .host
+            .content_view_text()
+            .expect("the settings screen renders");
+        for needle in [
+            "Stop Coffee automatically: Not set",
+            "[ ] Allow screen dimming: Screen will be dimmed based on the system screen timeout",
+            "[ ] Alternate mode: Turn on alternate mode only if Coffee doesn't keep the screen on",
+            "About Coffee",
+        ] {
+            assert!(
+                text.contains(needle),
+                "settings contains {needle:?}; text: {text}"
+            );
+        }
+        // Stretch goal: clicking the switch preference runs its
+        // real performClick — the value persists to the store and
+        // the row re-renders checked.
+        assert!(
+            rt.click_preference("allow_dimming"),
+            "the allow_dimming preference is clickable"
+        );
+        assert!(
+            rt.vm.halt_reason.is_none(),
+            "toggling the preference does not fault, got: {:?}",
+            rt.vm.halt_reason
+        );
+        let store = rt
+            .vm
+            .host
+            .prefs
+            .get("com.github.muellerma.coffee_preferences")
+            .expect("the app's preference store exists");
+        assert_eq!(
+            store.get("allow_dimming"),
+            Some(&crate::android::hle::StoredValue::Bool(true)),
+            "the toggled value persists; store: {store:?}"
+        );
+        let text = rt
+            .vm
+            .host
+            .content_view_text()
+            .expect("the settings screen still renders");
+        assert!(
+            text.contains("[x] Allow screen dimming"),
+            "the row re-renders checked; text: {text}"
         );
     }
 

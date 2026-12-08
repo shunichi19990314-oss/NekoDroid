@@ -2,13 +2,31 @@
 
 NekoDroid's browser APK path is a constrained HLE Dalvik runner. It is not full Android.
 
-## Supported now (Milestone 17)
+## Supported now (Milestone 18)
 
 | APK | Notes |
 |-----|-------|
 | `testdata/editor.apk` | Editor 1.98 (milestone 15) gains its **options menu** in milestone 16: the runner now drives `onCreateOptionsMenu` + `onPrepareOptionsMenu` (37 XML-inflated entries; prepare populates the charset/typeface submenus to 85 entries and checks the current settings), and menu selection dispatches `onOptionsItemSelected` — Highlight toggles its checked state across two selections, About opens its dialog. With `Build.VERSION.SDK_INT` now honestly 35, the first run also shows Editor's "Access all files" rationale dialog (dismissed with Cancel in the test). Still unreachable: file open/save flows (implicit intents / Storage Access Framework). Verified by the extended Rust test `thirdparty_editor_apk_launches_and_counts_words` |
-| `testdata/coffee.apk` | **The first third-party Kotlin APK**: **Coffee 2.27** by Mueller Matthias (`com.github.muellerma.coffee`, GPL-3.0, 2,798,019 bytes from F-Droid; single `classes.dex`, no native libraries, no Play Services; Kotlin stdlib + AndroidX AppCompat in the DEX). Milestone 16 stopped at AppCompat's Theme.AppCompat check; milestone 17 models theme resolution for real (arsc style bags, parent chains, `?attr` resolution, value-backed TypedArrays, platform drawable classes), and the launch now **completes with no uncaught exception**: the AppCompat sub-decor inflates (Toolbar included), ViewBinding binds `activity_main`, and the first screen renders ("Turned off", "Toggle Coffee", "Add tile", "Settings", …). The toggle button's listener accepts clicks; the state flip itself is driven by `CoffeeService`, which is not executed yet. One contained fault remains in `CoffeeApplication.onCreate`'s `PreferenceManager.setDefaultValues` (preference inflation, undiagnosed). Verified by the Rust test `thirdparty_coffee_kotlin_apk_renders_first_screen` |
+| `testdata/coffee.apk` | **The first third-party Kotlin APK**: **Coffee 2.27** by Mueller Matthias (`com.github.muellerma.coffee`, GPL-3.0, 2,798,019 bytes from F-Droid; single `classes.dex`, no native libraries, no Play Services; Kotlin stdlib + AndroidX AppCompat in the DEX). Milestone 16 stopped at AppCompat's Theme.AppCompat check; milestone 17 models theme resolution for real (arsc style bags, parent chains, `?attr` resolution, value-backed TypedArrays, platform drawable classes), and the launch **completes with no uncaught exception**: the AppCompat sub-decor inflates (Toolbar included), ViewBinding binds `activity_main`, and the first screen renders ("Turned off", "Toggle Coffee", "Add tile", "Settings", …). Milestone 18 executes **services**: the Toggle Coffee button drives the real `ForegroundService` (`startForegroundService` → `onCreate` → `onStartCommand` → `startForeground`), the status text flips to "Turned on", and a second click stops the service (`onDestroy`) and flips it back. `CoffeeApplication.onCreate` also completes now — the milestone-17 contained fault in `PreferenceManager.setDefaultValues` was five stacked generic gaps (no `Constructor` reflection model, a document string-pool bug in TypedArray materialisation, host dispatch hijacking DEX statics, unmodelled `TextUtils`, unmodelled `WeakHashMap`), all fixed; the preference defaults (`timeout="0"`, `allow_dimming=false`, `alternate_mode=false`) persist. **Settings renders**: PreferenceActivity + fragment + RecyclerView bind the real preference rows ("Stop Coffee automatically: Not set", "[ ] Allow screen dimming: …", "[ ] Alternate mode: …", "About Coffee"), and clicking the dimming switch persists `allow_dimming=true` and re-renders it checked. Not yet: the ListPreference/EditTextPreference chooser dialogs. Verified by the extended Rust test `thirdparty_coffee_kotlin_apk_renders_first_screen` |
 | `testdata/diary.apk` | **A third third-party APK**: **Diary 1.105** by Bill Farmer (`org.billthefarmer.diary`, GPL-3.0, 238,619 bytes from F-Droid; single `classes.dex`, no native libraries). Milestone 17 corrects the milestone-16 diagnosis: the markdown engine is **commonmark-java + autolink** (not flexmark), the APK has no `META-INF/services`/ServiceLoader usage at all, and the wall was an unmodelled `java.util.EnumSet`. With EnumSet, LinkedHashSet, ServiceLoader, the in-memory `java.io` layer and AssetManager in place, the launch **completes with no uncaught exception**: onCreate/onResume run, the options menu is created (18 items), the missing-entry `FileNotFoundException` is caught by the app itself, and the first screen renders the bundled `assets/help.md` parsed by the real commonmark engine. Verified by the Rust test `thirdparty_diary_apk_launches_and_renders_help` |
+
+Milestone 18 adds **service execution and preference
+screens**: manifest `<service>` declarations feed a host-side
+service registry; `startService`/`startForegroundService`/
+`stopService`/`bindService` record ops that drain at the
+navigation batch boundaries, running the service's real
+`<init>`/`onCreate`/`onStartCommand`/`onDestroy` (plus a
+minimal registerReceiver/sendBroadcast slice); the activity
+lifecycle is completed (onStart/onStop/onRestart/onDestroy),
+which unblocks AndroidX fragment view creation; and
+preference screens inflate for real (reflection
+`Constructor` model, `TextUtils`, `WeakHashMap`,
+`ViewConfiguration`, `DisplayMetrics`), render as rows
+through the RecyclerView adapter snapshot path, and accept
+host-side clicks that persist to SharedPreferences. The
+ranked remaining blockers (native libraries, implicit
+intents/SAF, SQLite, canvas/WebView engines, service
+fidelity, preference dialogs) are in MILESTONE.md.
 
 Milestone 17 adds **AppCompat theme resolution and the
 `java.io`/ServiceLoader layer**: arsc style bags + parent
@@ -19,10 +37,7 @@ over `META-INF/services` with synchronous provider
 construction; an in-memory file store behind the
 `java.io` stream/reader/writer family; and `AssetManager`
 over the APK's assets. Coffee and Diary both launch to
-rendered first screens (see their rows above). The ranked
-remaining blockers (services, preference screens, native
-libraries, implicit intents/SAF, SQLite, canvas/WebView
-engines) are in MILESTONE.md.
+rendered first screens (see their rows above).
 
 Milestone 16 adds **options menus and the Kotlin launch
 path**: a real HLE Menu/MenuItem model (XML inflation +

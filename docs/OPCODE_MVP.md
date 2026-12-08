@@ -851,3 +851,68 @@ both milestone-16 third-party apps to rendered first screens
   Coffee's `setDefaultValues` (contained); native `.so`,
   implicit intents/SAF, SQLite/Room, canvas/WebView engines
   remain. Ranked list in MILESTONE.md.
+
+## Milestone 18 — service execution, preference screens, lifecycle completion
+
+No opcode changes; a generic HLE + runtime expansion that
+runs Coffee's service-driven toggle end-to-end and renders
+its Settings screen (see MILESTONE.md for the full log).
+
+- [x] **Service execution slice**: manifest `<service>`
+  parsing; a host-side registry keyed by component; context
+  start/stop/bind calls record ops drained at the navigation
+  batch boundaries; real `<init>`/`onCreate`/
+  `onStartCommand` (start mode logged)/`onDestroy`;
+  `stopSelf`/`stopSelfResult`; `bindService` delivering
+  `onBind` + `onServiceConnected`; `startForeground`
+  recorded (id + notification), not rendered. A minimal
+  **broadcast slice**: `IntentFilter` host objects,
+  `registerReceiver`/`unregisterReceiver`, queued
+  `sendBroadcast` delivered to matching receivers between
+  batches. Not modelled: implicit service intents, binder
+  IPC beyond the `onBind` object, process separation,
+  sticky restart, ordered-broadcast results, alarms.
+- [x] **Reflection `Constructor` model**: DEX-indexed
+  declared constructors; `getConstructor`/
+  `getDeclaredConstructor` (miss → catchable
+  `NoSuchMethodException`), `getConstructors`,
+  `setAccessible`, and `newInstance` running the real DEX
+  `<init>` through the synchronous constructor drain.
+- [x] **Preference screens**: the `PreferenceInflater`
+  chain fixed generically — Constructor model (above);
+  literal strings in compiled XML carried from the
+  document's own string pool into TypedArray
+  materialisation; invoke-static on non-boot classes with
+  an exact DEX definition now executes in the VM instead
+  of being hijacked by receiver-kind host handlers
+  (`TypedArrayUtils.getString`); real `TextUtils` statics;
+  identity-keyed `WeakHashMap`; AOSP `coerceToString` in
+  `TypedArray.getString`. RecyclerView adapters snapshot
+  through `getItemCount`/`getItem` like ListView adapters;
+  Preference rows render as `Title: summary` with
+  `[x]`/`[ ]` two-state prefixes; `click_preference(key)`
+  runs the real `performClick()` and the value persists.
+- [x] **Lifecycle completion**: `onStart` dispatched
+  between onCreate and onResume (FragmentActivity advances
+  its fragments there), covered activity's `onStop` after
+  entry, and `onRestart`/`onStart` → result → `onResume` →
+  finished activity's `onStop`/`onDestroy` on returns —
+  Android's order, override-only dispatch.
+- [x] **Supporting models**: canonical Class objects +
+  identity `Object.equals`/`hashCode` for host objects;
+  InnerClass annotation parsing → `Class.getModifiers` +
+  `Modifier` statics; `Boolean.TRUE`/`FALSE` and primitive
+  `TYPE` statics; snapshot iterators for DEX lists with
+  framework iterators (Kotlin `ArrayDeque`); `java.util.
+  UUID`; AndroidX `PreferenceManager.
+  getDefaultSharedPreferences`; `Notification$Builder` +
+  `PendingIntent`; `LayoutInflater.cloneInContext`;
+  `ViewConfiguration` scaled values; `DisplayMetrics`
+  fields; the accessibility service's real class;
+  `Observable.mObservers` field reads.
+- [ ] **Walls hit, honestly**: native `.so` libraries
+  (architectural); implicit intents / Storage Access
+  Framework; SQLite / Room; canvas/custom-view drawing and
+  WebView; service fidelity (binder IPC, processes,
+  TileService); ListPreference/EditTextPreference chooser
+  dialogs. Ranked list in MILESTONE.md.

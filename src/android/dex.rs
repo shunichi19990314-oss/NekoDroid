@@ -21,6 +21,15 @@ pub struct DexFile {
     /// `call_site_ids` (DEX 038+; empty for older files), the targets
     /// of `invoke-custom` / `invoke-custom/range` (fork milestone 8).
     pub call_sites: Vec<CallSite>,
+    /// Access flags from each member class's own
+    /// `dalvik.annotation.InnerClass` annotation, keyed by class
+    /// descriptor (fork milestone 18). A member class's real
+    /// modifiers (notably `static`) live there, *not* in the
+    /// class def's `access_flags` — ART's `Class.getModifiers()`
+    /// reads them from the annotation, and so does this map.
+    /// Filled eagerly at parse time (annotation offsets are
+    /// per-file and would not survive a merge).
+    pub inner_class_flags: std::collections::HashMap<String, u32>,
 }
 
 /// A parsed DEX `encoded_value`. Indices are into the owning DEX's
@@ -335,12 +344,17 @@ impl DexFile {
         }
 
         let mut classes = Vec::with_capacity(class_defs_size);
+        // InnerClasses annotation flags per class descriptor
+        // (fork milestone 18); see `DexFile::inner_class_flags`.
+        let mut inner_class_flags: std::collections::HashMap<String, u32> =
+            std::collections::HashMap::new();
         for i in 0..class_defs_size {
             let base = class_defs_off + i * 32;
             let class_idx = read_u32(data, base)? as usize;
             let access_flags = read_u32(data, base + 4)?;
             let superclass_idx = read_u32(data, base + 8)?;
             let interfaces_off = read_u32(data, base + 12)?;
+            let annotations_off = read_u32(data, base + 20)?;
             let class_data_off = read_u32(data, base + 24)?;
             let static_values_off = read_u32(data, base + 28)?;
             let descriptor = types
@@ -385,6 +399,21 @@ impl DexFile {
                     );
                 }
             }
+            // The `dalvik.annotation.InnerClass` annotation
+            // (fork milestone 18): a member class carries it on
+            // *itself*, and its `accessFlags` element is the
+            // class's real modifier set — including `static`,
+            // which the class def's own flags omit.
+            if annotations_off != 0 {
+                if let Some(flags) = parse_inner_class_flags(
+                    data,
+                    &strings,
+                    &types,
+                    annotations_off as usize,
+                ) {
+                    inner_class_flags.insert(descriptor.clone(), flags as u32);
+                }
+            }
             classes.push(ClassDef {
                 descriptor,
                 access_flags,
@@ -416,6 +445,7 @@ impl DexFile {
             classes,
             method_handles,
             call_sites,
+            inner_class_flags,
         })
     }
 
@@ -728,6 +758,11 @@ impl DexFile {
                 }
             }
             self.classes.push(class);
+        }
+        // InnerClasses flags are keyed by descriptor (fork
+        // milestone 18): no index remap applies.
+        for (desc, flags) in other.inner_class_flags {
+            self.inner_class_flags.entry(desc).or_insert(flags);
         }
     }
 }
@@ -1163,6 +1198,116 @@ fn parse_encoded_value(data: &[u8], off: usize) -> Result<(EncodedValue, usize)>
         }
     };
     Ok((v, end))
+}
+
+/// An encoded annotation value (fork milestone 18): the shapes
+/// `encoded_value` takes inside annotations — plain values,
+/// arrays, and sub-annotations as (element name, value) pairs.
+/// `parse_encoded_value` covers the leaves but rejects the
+/// annotation type (0x1d) itself, hence this parallel walker.
+enum AnnValue {
+    Simple(EncodedValue),
+    Array(Vec<AnnValue>),
+    Annotation(Vec<(String, AnnValue)>),
+}
+
+fn parse_ann_value(
+    data: &[u8],
+    off: usize,
+    strings: &[String],
+) -> Option<(AnnValue, usize)> {
+    let b = *data.get(off)?;
+    match b & 0x1f {
+        0x1c => {
+            let (count, n) = read_uleb128(data, off + 1).ok()?;
+            let mut pos = off + 1 + n;
+            let mut vals = Vec::with_capacity(count as usize);
+            for _ in 0..count {
+                let (v, np) = parse_ann_value(data, pos, strings)?;
+                vals.push(v);
+                pos = np;
+            }
+            Some((AnnValue::Array(vals), pos))
+        }
+        0x1d => {
+            // Sub-annotation: a type index (consumed; the caller
+            // knows which annotation it asked for), then the
+            // element list.
+            let (_type_idx, n) = read_uleb128(data, off + 1).ok()?;
+            let (elems, end) = parse_annotation_body(data, off + 1 + n, strings)?;
+            Some((AnnValue::Annotation(elems), end))
+        }
+        _ => {
+            let (v, end) = parse_encoded_value(data, off).ok()?;
+            Some((AnnValue::Simple(v), end))
+        }
+    }
+}
+
+/// Parse the element list of an `encoded_annotation` (the part
+/// after the type index): a uleb128 element count, then
+/// (name index, value) pairs, with names resolved through
+/// `strings`.
+fn parse_annotation_body(
+    data: &[u8],
+    off: usize,
+    strings: &[String],
+) -> Option<(Vec<(String, AnnValue)>, usize)> {
+    let (count, n) = read_uleb128(data, off).ok()?;
+    let mut pos = off + n;
+    let mut elems = Vec::with_capacity(count as usize);
+    for _ in 0..count {
+        let (name_idx, n) = read_uleb128(data, pos).ok()?;
+        pos += n;
+        let (v, np) = parse_ann_value(data, pos, strings)?;
+        pos = np;
+        let name = strings.get(name_idx as usize).cloned()?;
+        elems.push((name, v));
+    }
+    Some((elems, pos))
+}
+
+/// Extract the `accessFlags` of a class's own
+/// `dalvik.annotation.InnerClass` annotation (fork milestone
+/// 18): the modifier set ART's `Class.getModifiers()` reports
+/// for a member class. Walks the class's annotations directory
+/// → annotation set → annotation items looking for that one
+/// annotation type. Any structural surprise yields `None` —
+/// the annotation is advisory metadata, never worth failing a
+/// load over.
+fn parse_inner_class_flags(
+    data: &[u8],
+    strings: &[String],
+    types: &[String],
+    annotations_off: usize,
+) -> Option<i32> {
+    let set_off = read_u32(data, annotations_off).ok()?;
+    if set_off == 0 {
+        return None;
+    }
+    let set_off = set_off as usize;
+    let count = read_u32(data, set_off).ok()?;
+    for i in 0..count as usize {
+        let item_off = read_u32(data, set_off + 4 + i * 4).ok()?;
+        // annotation_item: one visibility byte, then the
+        // encoded_annotation (type index, then elements).
+        let start = item_off as usize + 1;
+        let (type_idx, n) = read_uleb128(data, start).ok()?;
+        if types.get(type_idx as usize).map(|s| s.as_str())
+            != Some("Ldalvik/annotation/InnerClass;")
+        {
+            continue;
+        }
+        let (elems, _) = parse_annotation_body(data, start + n, strings)?;
+        for (ename, val) in &elems {
+            if ename == "accessFlags" {
+                if let AnnValue::Simple(EncodedValue::Int(f)) = val {
+                    return Some(*f);
+                }
+            }
+        }
+    }
+    None
 }
 
 /// Read an encoded_value sized payload: `value_arg + 1` little-endian

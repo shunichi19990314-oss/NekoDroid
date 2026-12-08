@@ -1873,3 +1873,240 @@ document.
   drive Coffee's Settings screen.
 - `java.util.TreeSet`; `MethodHandles.Lookup` — unchanged
   from before.
+
+## Milestone 18 — services execute; Coffee toggles and its Settings render
+
+Both milestone-17 leftovers fell. **Services run**: Coffee's
+Toggle Coffee button drives the real `ForegroundService`
+through `startForegroundService` → `onCreate` →
+`onStartCommand`, and the activity's status text flips
+"Turned off" → "Turned on" and back. **Preference screens
+run**: the contained `InflateException` in
+`PreferenceManager.setDefaultValues` is diagnosed and fixed
+(five stacked generic gaps, below), `CoffeeApplication.
+onCreate()` now completes, and Coffee's Settings screen
+opens and renders its real preference rows — with a working
+switch toggle that persists to SharedPreferences. Tests:
+258 → **259 passing** (one new unit test for the
+`WeakHashMap` model; the Coffee regression test was extended
+in place to pin the whole arc), `npm run build` passes.
+
+### Service model — what's modelled
+
+- **Manifest**: the binary (and text) manifest parsers now
+  collect `<service android:name>` declarations into
+  `LoadedApk.services`; the runtime seeds them into the host.
+- **Registry**: running services live host-side in
+  `running_services`, keyed by component class descriptor,
+  each with its instance, last startId, started/foreground
+  flags and connection bindings. Context calls
+  (`startService`, `startForegroundService`, `stopService`,
+  `bindService`, `unbindService`, `Service.stopSelf` /
+  `stopSelfResult`) only *record* ops into a queue — nothing
+  runs DEX re-entrantly from inside a running batch.
+- **Drain**: queued service ops and broadcasts drain at the
+  same batch boundaries as navigation (after launch, clicks,
+  menu selection, back, result delivery), alternating with
+  broadcast delivery, bounded per drain.
+- **Lifecycle**: an explicit-component start instantiates the
+  app's Service subclass (verified against the DEX class
+  hierarchy — the class must reach `android.app.Service`),
+  registers the record *before* `<init>`/`onCreate` so the
+  service is itself a working context, runs `onCreate` once,
+  then `onStartCommand(intent, flags=0, startId)` per start;
+  the returned start mode is logged by name
+  (START_STICKY etc.). `stopService` dispatches `onDestroy`
+  (deferred while bindings exist — it only clears the
+  started flag); `stopSelfResult` honours the startId check.
+  `bindService` creates the service without `onStartCommand`,
+  delivers `onBind`, and calls the connection's
+  `onServiceConnected`; `unbindService` deliberately does
+  **not** deliver `onServiceDisconnected`, per Android.
+- **Foreground**: `startForeground(id, notification)`
+  records the (id, notification) pair and marks the record
+  foreground — logged, not rendered.
+- **Broadcast slice**: `registerReceiver` (all overloads;
+  the null-receiver sticky-query form answers null),
+  `unregisterReceiver`, `sendBroadcast` /
+  `sendOrderedBroadcast` queue intents; delivery matches the
+  intent's action against registered receivers' `IntentFilter`
+  actions and dispatches `onReceive` by virtual dispatch
+  between batches. `IntentFilter` is a real host object
+  (actions recorded; categories/data/priority accepted and
+  ignored).
+- **Not modelled** (documented in the runtime): implicit
+  service intents (logged, answered null); binder IPC beyond
+  the `onBind` object itself; process separation; sticky
+  service restart after death; broadcast priorities and
+  ordered-broadcast results; alarms / JobScheduler execution;
+  quick-settings TileService driving.
+
+### Coffee toggle — end-to-end evidence
+
+Clicking Toggle Coffee runs
+`ForegroundService.Companion.changeState`, whose real code
+reads the last status and calls
+`ContextCompat.startForegroundService`. The drain then logs
+`service: created …ForegroundService`,
+`service: startForeground(id=1)`, `onCreate()`, and
+`onStartCommand(startId=1, foreground=true) -> START_STICKY`;
+the app shows its "Turned on" toast and the status text
+flips to **"Turned on"** (the flip channel is
+`CoffeeApplication`'s observer list — plain DEX). A second
+click runs `stopService` → `onDestroy`, the registry
+empties, and the status returns to **"Turned off"**. The
+regression test asserts all of it, including the service's
+presence in `running_services` between the clicks.
+
+### PreferenceInflater — the diagnosis (five stacked causes)
+
+The contained `InflateException` was an NPE inside
+`androidx.preference.PreferenceInflater.createItem` at the
+`Constructor.setAccessible` call. Fixing that exposed four
+further gaps behind `findPreference` returning null; all
+five are generic:
+
+1. **No `java.lang.reflect.Constructor` model** —
+   `Class.getConstructor` fell through to the generic stub
+   and answered null, so AndroidX NPE'd on `setAccessible`.
+   Fixed with reflection over the DEX: `Vm::new` indexes
+   every class's declared constructors; `getConstructor` /
+   `getDeclaredConstructor` return real Constructor objects
+   (a miss raises a catchable `NoSuchMethodException`, never
+   null), and `newInstance` allocates the instance and runs
+   the real DEX `<init>` (queued through the synchronous
+   constructor drain, selected by exact parameter match).
+2. **Document string-pool bug in TypedArray materialisation**
+   — literal strings in a compiled XML document are indices
+   into the *document's* string pool, but materialisation
+   resolved them against the *resources.arsc* pool, so
+   `android:key="allow_dimming"` materialised as an unrelated
+   table string. (Reference-typed attributes were unaffected,
+   which is why layouts rendered fine.) `attr_set_of` now
+   carries each attribute's literal string through to
+   `obtain_styled`, which prefers it for TYPE_STRING slots.
+3. **Host dispatch hijacked DEX statics** — the HLE is
+   consulted before DEX dispatch for every invoke kind, and
+   receiver-kind handlers key on the first argument's object
+   kind, so the DEX static `TypedArrayUtils.getString(
+   TypedArray, int, int)` was answered as if it were
+   `TypedArray.getString(int)`, silently dropping the
+   two-index fallback logic AndroidX relies on. Now an
+   invoke-static on a non-boot-classpath class with an exact
+   DEX definition executes in the VM first (mirroring the
+   existing `<init>` precedent).
+4. **`TextUtils` unmodelled** — `PreferenceGroup.
+   findPreference` compares keys via the framework static
+   `TextUtils.equals`, which stubbed to constant false, so
+   no key could ever match. `equals`, `isEmpty`,
+   `isDigitsOnly`, `nullIfEmpty`, `getTrimmedLength`,
+   `concat` and `join` are now answered exactly.
+5. **`java.util.WeakHashMap` unmodelled** —
+   `SafeIterableMap`'s iterator registry is a WeakHashMap
+   whose `keySet()` stubbed to null. Modelled with
+   **identity** key comparison (the class's defining trait);
+   entries are strongly held (no GC expunging — documented
+   simplification), with the standard Map surface and views.
+
+Supporting fixes on the same path: **class-object identity**
+(`alloc_class` canonicalises through a cache, and
+`Object.equals`/`hashCode` on non-Instance host objects
+answer identity semantics — `InitializerViewModelFactory`
+compares Class objects); **InnerClass annotation parsing**
+(the DEX `dalvik.annotation.InnerClass` accessFlags now feed
+`Class.getModifiers`, with real `Modifier` statics —
+AndroidX's fragment-recreation check rejected every fragment
+without them); **framework static objects** (`Boolean.TRUE`/
+`FALSE` singletons, primitive `TYPE` Class objects);
+**snapshot iterators** for DEX lists inheriting a framework
+iterator (Kotlin's `ArrayDeque` extends `AbstractList`, whose
+`iterator()` has no DEX body — `size()`/`get(int)` are called
+synchronously and copied into a host snapshot); a
+**`java.util.UUID` model** (`Fragment.<init>` stringifies a
+random UUID); the AndroidX `PreferenceManager.
+getDefaultSharedPreferences` arm; `Notification$Builder` +
+`PendingIntent` (the foreground-service notification path);
+and AOSP `TypedValue.coerceToString` semantics in
+`TypedArray.getString` (an int-typed `defaultValue` now
+reads back as `"0"`, so the `timeout` ListPreference default
+persists).
+
+### Lifecycle completion + view-creation support
+
+Fragment views never appeared because the runtime never
+dispatched **`Activity.onStart`** — `FragmentActivity.
+onStart` is what advances the FragmentManager to
+VIEW_CREATED. The lifecycle is now complete and in Android's
+order: entry runs onCreate → onStart → onResume and then the
+covered activity's onStop; returns run onPause → onRestart →
+onStart → onActivityResult → onResume → the finished
+activity's onStop/onDestroy. Callbacks still dispatch only
+when the app class overrides them, so the milestone-10
+pinned sequences are unchanged. Along the fragment
+view-creation path: `LayoutInflater.cloneInContext` returns
+the (stateless) host inflater instead of null, a
+**`ViewConfiguration`** model answers AOSP's scaled values
+at the emulated density, **`DisplayMetrics`** fields are
+served (1080×1920 @ 320 dpi), the **accessibility** system
+service reports its real class (RecyclerView's constructor
+casts it), and `android.database.Observable.mObservers`
+answers field reads with a live empty list (the framework
+class's own constructor never runs for DEX subclasses, and
+its register/notify methods are stubbed no-ops, so the list
+is always empty in practice).
+
+### Preference screens — how far Settings gets
+
+`PreferenceActivity` enters, `MainSettingsFragment` is
+added by the real FragmentManager code, its RecyclerView is
+created, and `PreferenceGroupAdapter` binds over the
+inflated `xml/pref_main` screen. The runtime snapshots
+DEX-implemented RecyclerView adapters the same way it
+snapshots ListView adapters (via `getItemCount`/`getItem`),
+and a Preference item renders as `Title: summary` with a
+`[x]`/`[ ]` prefix for two-state preferences. Coffee's
+Settings renders exactly:
+
+```
+Stop Coffee automatically: Not set
+[ ] Allow screen dimming: Screen will be dimmed based on the system screen timeout
+[ ] Alternate mode: Turn on alternate mode only if Coffee doesn't keep the screen on; other features may not work. The alternate mode will temporarily increase the system screen timeout.
+About Coffee
+```
+
+The stretch goal works: `AppRuntime::click_preference(key)`
+finds the snapshotted Preference by key and runs its real
+`performClick()` — toggling "Allow screen dimming" persists
+`allow_dimming = true` in the
+`com.github.muellerma.coffee_preferences` store and the row
+re-renders as `[x] Allow screen dimming`. Not modelled:
+the ListPreference/EditTextPreference *dialog* editors
+(the rows render and the values persist; the chooser
+dialogs don't open yet), and PreferenceCategory headers
+render as blank rows.
+
+### Updated ranked blockers
+
+1. **Native `.so` libraries** — excluded by architecture
+   (no JNI); unchanged.
+2. **Implicit intents / Storage Access Framework** — file
+   pickers and share flows (Editor's open/save).
+3. **SQLite / Room** — no database engine slice yet.
+4. **Canvas/custom-view drawing and the WebView engine** —
+   whole subsystems, deliberately untouched.
+5. **Service fidelity** — binder IPC beyond the `onBind`
+   object, process separation, sticky restart, ordered
+   broadcasts, TileService driving.
+6. **Preference dialogs** — ListPreference/EditTextPreference
+   chooser dialogs; category headers as blank rows.
+7. Layout geometry (measured sizes are 0), disk-persisted
+   SharedPreferences — fidelity items.
+
+### Next (milestone 19 candidates)
+
+- Preference chooser dialogs (ListPreference first — it
+  reuses the AlertDialog item machinery).
+- `java.util.TreeSet`; `MethodHandles.Lookup` — unchanged
+  from before.
+- A third-party app that leans on SQLite, to scope the
+  database slice honestly.

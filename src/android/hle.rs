@@ -8,6 +8,14 @@ pub struct HleHost {
     pub logs: Vec<String>,
     pub canvas_text: String,
     pub objects: Vec<HleObject>,
+    /// Canonical `Class` objects by descriptor (fork milestone
+    /// 18): on a real device `Foo.class`, `Class.forName` and
+    /// `getClass()` all return the *same* Class instance, and
+    /// library code compares them with `==`/`equals` (identity
+    /// for Class) — AndroidX's InitializerViewModelFactory finds
+    /// its initializers that way. `alloc_class` consults this
+    /// cache so identity holds here too.
+    pub class_cache: std::collections::HashMap<String, Value>,
     /// Static field storage, keyed by DEX field index.
     pub static_fields: std::collections::HashMap<u32, Value>,
     pub touch_x: i32,
@@ -159,6 +167,51 @@ pub struct HleHost {
     /// way ART does — Kotlin's `Reflection` factory bootstrap, for
     /// one, branches on exactly that exception.
     pub dex_classes: std::collections::HashSet<String>,
+    /// Constructors the loaded DEX declares (fork milestone 18),
+    /// filled by `Vm::new`: class descriptor → `(parameter
+    /// descriptors, is-public)` per declared `<init>`. Backs
+    /// `Class.getConstructor` / `getDeclaredConstructor` with real
+    /// DEX reflection — before this, the lookup fell through to
+    /// the generic stub, answered null, and AndroidX's
+    /// `PreferenceInflater.createItem` NPE'd on
+    /// `Constructor.setAccessible`.
+    pub dex_constructors:
+        std::collections::HashMap<String, Vec<(Vec<String>, bool)>>,
+    /// The manifest's `<service>` class descriptors (fork
+    /// milestone 18), seeded by `AppRuntime::load`: the
+    /// components the service registry may instantiate.
+    pub manifest_services: Vec<String>,
+    /// Service operations recorded by the HLE (fork milestone
+    /// 18), drained by `AppRuntime::drain_services` between host
+    /// entry points — the `pending_start` pattern: HLE methods
+    /// cannot run the service's DEX lifecycle, so the runtime
+    /// instantiates and dispatches it after the caller's batch.
+    pub pending_service_ops: std::collections::VecDeque<ServiceOp>,
+    /// Running services (fork milestone 18), keyed by component
+    /// class descriptor: the instance and its start state. A
+    /// service is "running" from its `onCreate` until its
+    /// `onDestroy`; the runtime owns the lifecycle, the host
+    /// owns this record.
+    pub running_services: std::collections::HashMap<String, ServiceRecord>,
+    /// Live `bindService` bindings (fork milestone 18), keyed by
+    /// the `ServiceConnection` object's key: the component it is
+    /// bound to. `onServiceConnected` is delivered by the runtime
+    /// when the binding is established.
+    pub service_bindings: std::collections::HashMap<u32, String>,
+    /// Notifications handed to `Service.startForeground` (fork
+    /// milestone 18): `(notification id, notification object)`.
+    /// There is no notification shade here; the record and the
+    /// log line are the observable effect, exactly like toasts.
+    pub foreground_notifications: Vec<(i32, Value)>,
+    /// Dynamically registered broadcast receivers (fork milestone
+    /// 18): `(receiver object, filter actions, registrant
+    /// context)`. `sendBroadcast` queues into
+    /// `pending_broadcasts`; the runtime delivers `onReceive`
+    /// between batches to every receiver whose filter names the
+    /// intent's action.
+    pub broadcast_receivers: Vec<(Value, Vec<String>, Value)>,
+    /// Broadcast intents waiting for delivery (fork milestone 18).
+    pub pending_broadcasts: std::collections::VecDeque<Value>,
     /// Per-activity options menus (fork milestone 16), keyed by the
     /// activity object's handle: the `android.view.Menu` object the
     /// runtime built for that activity's `onCreateOptionsMenu`.
@@ -279,6 +332,14 @@ pub struct HleHost {
     /// milestone 17), served for the framework static field —
     /// AndroidX reads it in class initialisers.
     pub window_insets_consumed: Option<Value>,
+    /// The shared `Boolean.TRUE` / `Boolean.FALSE` singletons
+    /// (fork milestone 18), served for the framework static
+    /// fields: library code reads them with `sget-object`
+    /// (FragmentManager's op generation stores `Boolean.FALSE`
+    /// into a list it later unboxes), and the framework class
+    /// initialiser that would set them never runs here.
+    pub boolean_true: Option<Value>,
+    pub boolean_false: Option<Value>,
     /// The loaded APK's `targetSdkVersion` (fork milestone 17),
     /// seeded from the manifest by the runtime: what
     /// `ApplicationInfo.targetSdkVersion` reports.
@@ -308,15 +369,75 @@ pub struct HleHost {
     /// sessions. `file_files` / `file_dirs` remain the existence
     /// index; every store entry is also in `file_files`.
     pub file_store: std::collections::HashMap<String, Vec<u8>>,
-    /// Provider instantiations a `ServiceLoader` iterator asked
-    /// for (fork milestone 17): `(provider class descriptor,
-    /// instance)`. HLE methods cannot run DEX code, so the
-    /// iterator allocates the instance and queues its no-arg
-    /// `<init>` here; the interpreter drains the queue
-    /// synchronously right after the HLE invoke returns — before
-    /// the calling DEX code can observe the object — which is
-    /// the same re-entrant pattern `<clinit>` execution uses.
-    pub pending_sync_inits: std::collections::VecDeque<(String, Value)>,
+    /// Constructor runs a host factory asked for (fork milestone
+    /// 17, generalised in 18): `(class descriptor, instance,
+    /// parameter descriptors, argument values)`. HLE methods
+    /// cannot run DEX code, so the factory allocates the instance
+    /// and queues its `<init>` here; the interpreter drains the
+    /// queue synchronously right after the HLE invoke returns —
+    /// before the calling DEX code can observe the object — which
+    /// is the same re-entrant pattern `<clinit>` execution uses.
+    /// Producers: `ServiceLoader` iteration (no-arg provider
+    /// constructors) and `Constructor.newInstance` (fork milestone
+    /// 18, arbitrary signatures).
+    pub pending_sync_inits:
+        std::collections::VecDeque<(String, Value, Vec<String>, Vec<Value>)>,
+    /// Entropy state for `UUID.randomUUID` (fork milestone 18):
+    /// a xorshift64* generator, seeded from the wall clock on
+    /// first use (0 = unseeded). Not cryptographic — UUIDs here
+    /// are identity tokens (fragment tags), not secrets.
+    pub rng_state: u64,
+    /// `Class.getModifiers()` answers (fork milestone 18):
+    /// descriptor → access flags, filled by `Vm::new` from the
+    /// DEX — the InnerClasses annotation's flags when present
+    /// (a member class's `static` bit lives there), else the
+    /// class def's own flags.
+    pub dex_modifiers: std::collections::HashMap<String, u32>,
+}
+
+/// One running service's record (fork milestone 18).
+#[derive(Debug, Clone)]
+pub struct ServiceRecord {
+    /// The service instance (a DEX object of the service class).
+    pub instance: Value,
+    /// The most recent `startId` delivered to `onStartCommand`
+    /// (0 when the service was only ever bound). `stopSelfResult`
+    /// compares against this.
+    pub last_start_id: i32,
+    /// Whether the service is in the started state (a `startService`
+    /// is outstanding). A bound-only service has this false and is
+    /// destroyed when its last binding goes away.
+    pub started: bool,
+    /// Whether `startForeground` is in effect.
+    pub foreground: bool,
+    /// The `ServiceConnection` objects currently bound.
+    pub bindings: Vec<Value>,
+}
+
+/// A service operation recorded by the HLE (fork milestone 18),
+/// drained by `AppRuntime::drain_services`.
+#[derive(Debug, Clone)]
+pub enum ServiceOp {
+    /// `startService` / `startForegroundService` for an explicit
+    /// component intent.
+    Start { intent: Value, foreground: bool },
+    /// `stopService` for an explicit component intent.
+    Stop { intent: Value },
+    /// `bindService(intent, conn, flags)`.
+    Bind {
+        intent: Value,
+        conn: Value,
+        flags: i32,
+    },
+    /// `unbindService(conn)`.
+    Unbind { conn: Value },
+    /// `Service.stopSelf()` / `stopSelf(startId)` /
+    /// `stopSelfResult(startId)` issued by the service instance
+    /// itself.
+    StopSelf {
+        service: Value,
+        start_id: Option<i32>,
+    },
 }
 
 /// One entry of the activity stack (fork milestone 9).
@@ -491,6 +612,16 @@ pub enum HleObject {
         /// The MIME type (`setType`/`getType`, milestone 15).
         mime_type: Option<String>,
     },
+    /// An `android.content.IntentFilter` (fork milestone 18):
+    /// the action list is the only state broadcast delivery
+    /// matches on; categories, data schemes and priorities are
+    /// accepted by the setters and not modelled.
+    IntentFilter { actions: Vec<String> },
+    /// A `java.util.UUID` (fork milestone 18): the two 64-bit
+    /// halves (most, least). Fragment identity is
+    /// `UUID.randomUUID().toString()` (`Fragment.mWho`), so a
+    /// stubbed null here NPEs every fragment construction.
+    Uuid(u64, u64),
     /// An `android.net.Uri` (fork milestone 15): the string form;
     /// scheme/host/path are parsed out of it on demand.
     Uri(String),
@@ -639,6 +770,16 @@ pub enum HleObject {
     /// whose `Map.put` fell through to the stub and silently
     /// dropped every entry.
     LinkedHashMap(Vec<(Value, Value)>),
+    /// A `java.util.WeakHashMap` (fork milestone 18): the same
+    /// pair-vector storage, but keys compare by *identity* (the
+    /// class's contract — it exists to key registries by object,
+    /// e.g. AndroidX's SafeIterableMap iterator registry, whose
+    /// `remove` iterates `keySet()` and NPE'd on the stubbed
+    /// null). References are held strongly: entries are not
+    /// expunged when a key would be garbage-collected on a real
+    /// device (no GC exists here to observe it) — the documented
+    /// simplification.
+    WeakHashMap(Vec<(Value, Value)>),
     /// The live `keySet()` view of the map object behind the value
     /// (fork milestone 11): size/contains/iteration delegate to the
     /// map, exactly like Android's view.
@@ -698,6 +839,20 @@ pub enum HleObject {
     ReflectMethod {
         class: String,
         name: String,
+        params: Vec<String>,
+        accessible: bool,
+    },
+    /// A `java.lang.reflect.Constructor` handle (fork milestone
+    /// 18), produced by `Class.getConstructor` /
+    /// `getDeclaredConstructor` for a constructor the loaded DEX
+    /// actually declares (see `HleHost::dex_constructors`).
+    /// `newInstance` allocates the instance and queues the real
+    /// DEX `<init>` on `pending_sync_inits`, so the object the
+    /// caller receives is fully constructed before its next
+    /// instruction — the mechanism AndroidX's `PreferenceInflater`
+    /// (and every other reflective factory) depends on.
+    ReflectConstructor {
+        class: String,
         params: Vec<String>,
         accessible: bool,
     },
@@ -765,6 +920,13 @@ pub enum HleObject {
     /// current thread are constants, which is all framework code
     /// (AndroidX lifecycle checks) ever asks.
     Looper,
+    /// An `android.view.ViewConfiguration` (fork milestone 18):
+    /// a stateless handle — the scaled getters answer AOSP's
+    /// standard values at the emulated density (see
+    /// `try_invoke_view_configuration`). RecyclerView's
+    /// constructor dereferences the object, so the stubbed
+    /// null from `ViewConfiguration.get` was fatal to it.
+    ViewConfiguration,
     /// A `java.lang.Thread` (fork milestone 16): just a name —
     /// the runtime's single thread is `"main"`.
     Thread(String),
@@ -1469,6 +1631,10 @@ impl HleHost {
             HleObject::Class(_) => Some("Ljava/lang/Class;".to_string()),
             HleObject::Bundle(_) => Some("Landroid/os/Bundle;".to_string()),
             HleObject::Intent { .. } => Some("Landroid/content/Intent;".to_string()),
+            HleObject::IntentFilter { .. } => {
+                Some("Landroid/content/IntentFilter;".to_string())
+            }
+            HleObject::Uuid(..) => Some("Ljava/util/UUID;".to_string()),
             HleObject::ComponentName { .. } => {
                 Some("Landroid/content/ComponentName;".to_string())
             }
@@ -1506,6 +1672,9 @@ impl HleHost {
             }
             HleObject::ReflectMethod { .. } => {
                 Some("Ljava/lang/reflect/Method;".to_string())
+            }
+            HleObject::ReflectConstructor { .. } => {
+                Some("Ljava/lang/reflect/Constructor;".to_string())
             }
             HleObject::MethodType(_) => {
                 Some("Ljava/lang/invoke/MethodType;".to_string())
@@ -1625,6 +1794,20 @@ impl HleHost {
                 "appops" => "Landroid/app/AppOpsManager;".to_string(),
                 "storage" => "Landroid/os/storage/StorageManager;".to_string(),
                 "batterymanager" => "Landroid/os/BatteryManager;".to_string(),
+                // Fork milestone 18: RecyclerView's constructor
+                // casts the accessibility service to its class.
+                "accessibility" => {
+                    "Landroid/view/accessibility/AccessibilityManager;".to_string()
+                }
+                "sensor" => "Landroid/hardware/SensorManager;".to_string(),
+                "download" => "Landroid/app/DownloadManager;".to_string(),
+                "media_session" => {
+                    "Landroid/media/session/MediaSessionManager;".to_string()
+                }
+                "textclassification" => {
+                    "Landroid/view/textclassifier/TextClassificationManager;"
+                        .to_string()
+                }
                 _ => "Ljava/lang/Object;".to_string(),
             }),
             HleObject::SharedPreferences { .. } => {
@@ -1634,6 +1817,9 @@ impl HleHost {
                 Some("Landroid/content/SharedPreferences$Editor;".to_string())
             }
             HleObject::Boxed(b) => Some(b.class_desc().to_string()),
+            HleObject::ViewConfiguration => {
+                Some("Landroid/view/ViewConfiguration;".to_string())
+            }
             HleObject::ArrayList(_) => Some("Ljava/util/ArrayList;".to_string()),
             HleObject::CopyOnWriteArrayList(_) => {
                 Some("Ljava/util/concurrent/CopyOnWriteArrayList;".to_string())
@@ -1647,6 +1833,9 @@ impl HleHost {
             HleObject::HashMap(_) => Some("Ljava/util/HashMap;".to_string()),
             HleObject::LinkedHashMap(_) => {
                 Some("Ljava/util/LinkedHashMap;".to_string())
+            }
+            HleObject::WeakHashMap(_) => {
+                Some("Ljava/util/WeakHashMap;".to_string())
             }
             HleObject::HashSet(_) => Some("Ljava/util/HashSet;".to_string()),
             HleObject::LinkedHashSet(_) => {
@@ -1724,8 +1913,14 @@ impl HleHost {
     /// Allocate a `java.lang.Class` object for a type descriptor
     /// (what `const-class` produces, fork milestone 9).
     pub fn alloc_class(&mut self, descriptor: String) -> Value {
-        self.objects.push(HleObject::Class(descriptor));
-        Value::Obj(self.objects.len() as u32)
+        // Canonical per descriptor (see `class_cache`).
+        if let Some(v) = self.class_cache.get(&descriptor) {
+            return *v;
+        }
+        self.objects.push(HleObject::Class(descriptor.clone()));
+        let v = Value::Obj(self.objects.len() as u32);
+        self.class_cache.insert(descriptor, v);
+        v
     }
 
     /// The type descriptor a Class object represents, if `v` is one.
@@ -2013,6 +2208,37 @@ impl HleHost {
         match &self.objects[self.obj_slot(v)?] {
             HleObject::View { adapter, .. } => *adapter,
             _ => None,
+        }
+    }
+
+    /// Bind an adapter to a view (the `RecyclerView.setAdapter`
+    /// effect, recorded between batches by the runtime — fork
+    /// milestone 18).
+    pub fn set_view_adapter(&mut self, v: Value, adapter: Value) {
+        if let Some(slot) = self.obj_slot(v) {
+            if let HleObject::View { adapter: a, .. } = &mut self.objects[slot] {
+                *a = Some(adapter);
+            }
+        }
+    }
+
+    /// Depth-first collection of every `RecyclerView` in the
+    /// tree (fork milestone 18): preference screens render their
+    /// rows through one, and the runtime snapshots its adapter
+    /// between batches like a `ListView`'s.
+    pub fn collect_recycler_views(&self, root: Value, out: &mut Vec<Value>) {
+        let Some(slot) = self.obj_slot(root) else { return };
+        if let HleObject::View {
+            class, children, ..
+        } = &self.objects[slot]
+        {
+            if class == "Landroidx/recyclerview/widget/RecyclerView;" {
+                out.push(root);
+            }
+            let children = children.clone();
+            for child in children {
+                self.collect_recycler_views(child, out);
+            }
         }
     }
 
@@ -2514,6 +2740,9 @@ impl HleHost {
                 _ => x == y,
             };
         }
+        if let (Some(x), Some(y)) = (self.uuid_halves(a), self.uuid_halves(b)) {
+            return x == y;
+        }
         false
     }
 
@@ -2586,7 +2815,7 @@ impl HleHost {
     /// sorted, milestone 14).
     pub fn map_keys(&self, v: Value) -> Option<Vec<Value>> {
         match &self.objects[self.obj_slot(v)?] {
-            HleObject::HashMap(pairs) | HleObject::TreeMap(pairs) | HleObject::LinkedHashMap(pairs) => {
+            HleObject::HashMap(pairs) | HleObject::TreeMap(pairs) | HleObject::LinkedHashMap(pairs) | HleObject::WeakHashMap(pairs) => {
                 Some(pairs.iter().map(|(k, _)| *k).collect())
             }
             _ => None,
@@ -2597,7 +2826,7 @@ impl HleHost {
     /// `HashMap`, key-sorted order for `TreeMap`).
     pub fn map_values(&self, v: Value) -> Option<Vec<Value>> {
         match &self.objects[self.obj_slot(v)?] {
-            HleObject::HashMap(pairs) | HleObject::TreeMap(pairs) | HleObject::LinkedHashMap(pairs) => {
+            HleObject::HashMap(pairs) | HleObject::TreeMap(pairs) | HleObject::LinkedHashMap(pairs) | HleObject::WeakHashMap(pairs) => {
                 Some(pairs.iter().map(|(_, val)| *val).collect())
             }
             _ => None,
@@ -2608,7 +2837,7 @@ impl HleHost {
     /// `HashMap`, key-sorted order for `TreeMap`).
     pub fn map_pairs(&self, v: Value) -> Option<Vec<(Value, Value)>> {
         match &self.objects[self.obj_slot(v)?] {
-            HleObject::HashMap(pairs) | HleObject::TreeMap(pairs) | HleObject::LinkedHashMap(pairs) => {
+            HleObject::HashMap(pairs) | HleObject::TreeMap(pairs) | HleObject::LinkedHashMap(pairs) | HleObject::WeakHashMap(pairs) => {
                 Some(pairs.clone())
             }
             _ => None,
@@ -2689,6 +2918,26 @@ impl HleHost {
             (Value::Wide(x), Value::Wide(y)) => x.cmp(&y),
             (Value::Obj(x), Value::Obj(y)) => x.cmp(&y),
             _ => Ordering::Equal,
+        }
+    }
+
+    /// Allocate a `java.util.ArrayList` holding `elems` (fork
+    /// milestone 18): the snapshot backing for iterators over
+    /// DEX-implemented lists (see
+    /// `Vm::snapshot_iterator_for_dex_list` in interp.rs).
+    pub fn alloc_list_snapshot(&mut self, elems: Vec<Value>) -> Value {
+        self.objects.push(HleObject::ArrayList(elems));
+        Value::Obj(self.objects.len() as u32)
+    }
+
+    /// Set a collection iterator's cursor (fork milestone 18):
+    /// the starting index of a `listIterator(int)` materialised
+    /// for a DEX-implemented list.
+    pub fn set_iterator_cursor(&mut self, it: Value, idx: usize) {
+        if let Some(slot) = self.obj_slot(it) {
+            if let HleObject::CollectionIter { cursor, .. } = &mut self.objects[slot] {
+                *cursor = idx;
+            }
         }
     }
 
@@ -2818,6 +3067,37 @@ impl HleHost {
         // produced); an object nobody wrote to reads as a fresh
         // TypedValue (type NULL / data 0), which is the JVM
         // default state anyway.
+        // `android.database.Observable.mObservers` (fork
+        // milestone 18): the field is initialised by the
+        // framework class's own constructor, which never runs
+        // for a DEX subclass instance (RecyclerView's
+        // AdapterDataObservable is the classic case — its
+        // `hasObservers()` reads the field directly). The
+        // class's methods (`registerObserver`, `notify*`) are
+        // framework-stubbed no-ops in this runtime, so the
+        // observer list is always empty in practice; answering
+        // the read with a live empty list matches that exactly.
+        if class == "Landroid/database/Observable;" && name == "mObservers" {
+            self.objects.push(HleObject::ArrayList(Vec::new()));
+            return Some(Value::Obj(self.objects.len() as u32));
+        }
+        // `android.util.DisplayMetrics` (fork milestone 18):
+        // the emulated display — 1080×1920 at 320 dpi (density
+        // 2.0), matching the Configuration's densityDpi. The
+        // fields are public and read directly by widget code
+        // (RecyclerView scales its snap distances by `density`).
+        if class == "Landroid/util/DisplayMetrics;" {
+            return Some(match name {
+                "density" | "scaledDensity" => {
+                    Value::Int(2.0f32.to_bits() as i32)
+                }
+                "densityDpi" => Value::Int(320),
+                "widthPixels" => Value::Int(1080),
+                "heightPixels" => Value::Int(1920),
+                "xdpi" | "ydpi" => Value::Int(320.0f32.to_bits() as i32),
+                _ => return None,
+            });
+        }
         if class == "Landroid/util/TypedValue;" {
             let key = self.obj_key(obj)?;
             let tv = self.typed_values.get(&key)?;
@@ -3070,7 +3350,7 @@ impl HleHost {
                         self.collection_to_string(elems)
                     }
                     HleObject::LinkedList(elems) => self.collection_to_string(elems),
-                    HleObject::HashMap(pairs) | HleObject::TreeMap(pairs) | HleObject::LinkedHashMap(pairs) => {
+                    HleObject::HashMap(pairs) | HleObject::TreeMap(pairs) | HleObject::LinkedHashMap(pairs) | HleObject::WeakHashMap(pairs) => {
                         let parts: Vec<String> = pairs
                             .iter()
                             .map(|(k, v)| {
@@ -3116,12 +3396,22 @@ impl HleHost {
                     HleObject::CollectionIter { .. } => {
                         format!("Iterator@{:x}", slot + 1)
                     }
+                    HleObject::ViewConfiguration => {
+                        format!("ViewConfiguration@{:x}", slot + 1)
+                    }
                     HleObject::MethodHandle { .. } => {
                         format!("MethodHandle@{:x}", slot + 1)
                     }
                     HleObject::ReflectMethod { name, .. } => {
                         format!("Method[{name}]@{:x}", slot + 1)
                     }
+                    HleObject::ReflectConstructor { class, .. } => {
+                        format!("Constructor[{}]@{:x}", dotted_name(class), slot + 1)
+                    }
+                    HleObject::IntentFilter { actions } => {
+                        format!("IntentFilter[{}]@{:x}", actions.join(", "), slot + 1)
+                    }
+                    HleObject::Uuid(most, least) => format_uuid(*most, *least),
                     HleObject::MethodType(p) => {
                         let mut s = String::from("(");
                         for param in &p.parameters {
@@ -3422,6 +3712,24 @@ impl HleHost {
             return Some(Value::Int(0));
         }
 
+        // android.text.TextUtils statics (fork milestone 18):
+        // pure functions over CharSequences. `equals` matters
+        // most — AndroidX's PreferenceGroup.findPreference
+        // compares keys with it, and the generic stub's constant
+        // `false` made every key lookup miss.
+        if method.class == "Landroid/text/TextUtils;" {
+            if let Some(v) = self.try_invoke_text_utils(method, args) {
+                return Some(v);
+            }
+        }
+
+        // android.view.ViewConfiguration (fork milestone 18).
+        if method.class == "Landroid/view/ViewConfiguration;" {
+            if let Some(v) = self.try_invoke_view_configuration(method, args) {
+                return Some(v);
+            }
+        }
+
         // java.lang string family: String, StringBuilder/StringBuffer,
         // CharSequence. Must run before the generic <init> stub below.
         if let Some(v) = self.try_invoke_string(method, args) {
@@ -3710,6 +4018,32 @@ impl HleHost {
             return Some(Value::Int(0));
         }
 
+        // `Object.equals` / `Object.hashCode` on host objects
+        // (fork milestone 18): identity semantics, Object's own
+        // contract. Specific handlers (String, collections,
+        // boxed values, Class) run earlier in this chain and win;
+        // what reaches here is a host object with no modelled
+        // equality — Class objects among them, whose stubbed
+        // `equals` made Kotlin's `Intrinsics.areEqual` report
+        // a class unequal to itself. Plain DEX instances are
+        // excluded: their own overrides dispatch in the VM.
+        if class == "Ljava/lang/Object;"
+            && (name == "equals" || name == "hashCode")
+        {
+            if let Some(recv) = args.first().copied() {
+                if let Some(slot) = self.obj_slot(recv) {
+                    if !matches!(self.objects[slot], HleObject::Instance { .. }) {
+                        if name == "equals" {
+                            let other =
+                                args.get(1).copied().unwrap_or(Value::Obj(0));
+                            return Some(Value::Int((recv == other) as i32));
+                        }
+                        return Some(Value::Int(slot as i32 + 1));
+                    }
+                }
+            }
+        }
+
         // MotionEvent-ish: Activity stubs can read last touch via HLE fields
         if name == "getLastTouchX" {
             return Some(Value::Int(self.touch_x));
@@ -3737,6 +4071,19 @@ impl HleHost {
         match method.class.as_str() {
             "Landroid/os/Bundle;" => return self.try_invoke_bundle(method, args),
             "Landroid/content/Intent;" => return self.try_invoke_intent(method, args),
+            "Landroid/content/IntentFilter;" => {
+                return self.try_invoke_intent_filter(method, args)
+            }
+            "Landroid/app/Notification$Builder;" => {
+                return self.try_invoke_notification_builder(method, args)
+            }
+            "Landroid/app/PendingIntent;" => {
+                return self.try_invoke_pending_intent(method, args)
+            }
+            "Ljava/util/UUID;" => return self.try_invoke_uuid(method, args),
+            "Ljava/lang/reflect/Modifier;" => {
+                return self.try_invoke_modifier(method, args)
+            }
             "Landroid/net/Uri;" => return self.try_invoke_uri(method, args),
             "Landroid/content/ComponentName;" => {
                 return self.try_invoke_component_name(method, args)
@@ -3806,7 +4153,11 @@ impl HleHost {
             // is how most pre-AndroidX apps get their prefs. The
             // default store's name is `<package>_preferences`, the
             // same store `getSharedPreferences` with that name sees.
+            // The AndroidX class's static has identical semantics
+            // (fork milestone 18: Coffee's `Prefs` calls the
+            // AndroidX one and null-checks the result).
             "Landroid/preference/PreferenceManager;"
+            | "Landroidx/preference/PreferenceManager;"
                 if method.name == "getDefaultSharedPreferences" =>
             {
                 let prefs_name = format!("{}_preferences", self.package_name);
@@ -5887,7 +6238,23 @@ impl HleHost {
             &self.objects[self.obj_slot(recv)?],
             HleObject::SystemService(name) if name == "layout_inflater"
         );
-        if !is_inflater || method.name != "inflate" {
+        if !is_inflater {
+            return None;
+        }
+        match method.name.as_str() {
+            // The host inflater is a single stateless service
+            // object: a clone bound to another context is the
+            // same handle (fork milestone 18 — Fragment's
+            // `onGetLayoutInflater` dereferences the result, and
+            // the stubbed null NPE'd fragment view creation).
+            "cloneInContext" => return Some(recv),
+            // Factories are not consulted by the host inflater
+            // (it instantiates by class name itself), so the
+            // setters are accepted and dropped.
+            "setFactory" | "setFactory2" => return Some(Value::Int(0)),
+            _ => {}
+        }
+        if method.name != "inflate" {
             return None;
         }
         let res_id = args.get(1)?.as_int();
@@ -7919,12 +8286,18 @@ impl HleHost {
                         _ => def_int,
                     })),
                     "getString" => match slot_val.and_then(|tv| self.typed_string(tv)) {
-                        Some(s) => Some(self.alloc_string(s)),
-                        None => Some(Value::Obj(0)),
+                        Some(s) => {
+                            Some(self.alloc_string(s))
+                        }
+                        None => {
+                            Some(Value::Obj(0))
+                        }
                     },
                     "getText" => match slot_val {
                         Some(tv) => match self.typed_string(tv) {
-                            Some(s) => Some(self.alloc_string(s)),
+                            Some(s) => {
+                                Some(self.alloc_string(s))
+                            }
                             None => {
                                 let f = crate::apkrt::arsc::format_value(ResValue {
                                     ty: tv.ty,
@@ -7933,7 +8306,9 @@ impl HleHost {
                                 Some(self.alloc_string(f))
                             }
                         },
-                        None => Some(Value::Obj(0)),
+                        None => {
+                            Some(Value::Obj(0))
+                        }
                     },
                     "getDrawable" | "getDrawableIfKnown" => match slot_val {
                         Some(tv) if tv.ty == 0x01 => {
@@ -9191,6 +9566,316 @@ impl HleHost {
     /// carry a target component; implicit (action-only) intents are
     /// recorded faithfully but the runtime refuses to navigate with
     /// them (see `AppRuntime::drain_navigation`).
+    /// `android.content.IntentFilter` (fork milestone 18): the
+    /// action list only — it exists so `registerReceiver` can
+    /// record what a receiver subscribes to and `sendBroadcast`
+    /// delivery can match on it. Categories / data / priority
+    /// setters are accepted and ignored.
+    fn try_invoke_intent_filter(
+        &mut self,
+        method: &MethodId,
+        args: &[Value],
+    ) -> Option<Value> {
+        let recv = *args.first()?;
+        let name = method.name.as_str();
+        if name == "<init>" {
+            let mut actions = Vec::new();
+            if method.proto.parameters.first().map(|s| s.as_str())
+                == Some("Ljava/lang/String;")
+            {
+                if let Some(a) = args.get(1).and_then(|v| self.string_content(*v)) {
+                    actions.push(a);
+                }
+            }
+            return if self.convert_fresh_instance(recv, HleObject::IntentFilter { actions }) {
+                Some(Value::Int(0))
+            } else {
+                None
+            };
+        }
+        let slot = self.obj_slot(recv)?;
+        let actions = match &self.objects[slot] {
+            HleObject::IntentFilter { actions } => actions.clone(),
+            _ => return None,
+        };
+        match name {
+            "addAction" => {
+                let a = args.get(1).and_then(|v| self.string_content(*v))?;
+                if let HleObject::IntentFilter { actions } = &mut self.objects[slot] {
+                    if !actions.contains(&a) {
+                        actions.push(a);
+                    }
+                }
+                Some(Value::Int(0))
+            }
+            "getAction" => {
+                let idx = args.get(1)?.as_int();
+                match actions.get(idx as usize) {
+                    Some(a) => Some(self.alloc_string(a.clone())),
+                    None => Some(Value::Obj(0)),
+                }
+            }
+            "countActions" => Some(Value::Int(actions.len() as i32)),
+            "hasAction" => {
+                let a = args.get(1).and_then(|v| self.string_content(*v));
+                Some(Value::Int(
+                    a.is_some_and(|a| actions.iter().any(|x| *x == a)) as i32,
+                ))
+            }
+            _ => None,
+        }
+    }
+
+    /// `android.app.Notification$Builder` (fork milestone 18):
+    /// the fluent builder AndroidX's `NotificationCompat` drives
+    /// when an app builds a notification (Coffee's foreground
+    /// service does, in `onCreate`). The builder carries no state
+    /// the renderer needs — notifications are recorded, not
+    /// rendered — so the model is the *protocol*: constructors
+    /// return the instance, every `set*`/`add*` returns `this`
+    /// for chaining (returning null here is what NPE'd
+    /// `NotificationCompatBuilder.<init>` on `setSmallIcon`), and
+    /// `build()` hands back a plain `Notification` instance whose
+    /// fields read as defaults.
+    fn try_invoke_notification_builder(
+        &mut self,
+        method: &MethodId,
+        args: &[Value],
+    ) -> Option<Value> {
+        let recv = *args.first()?;
+        match method.name.as_str() {
+            "<init>" => Some(recv),
+            "build" | "getNotification" => {
+                Some(self.alloc_instance("Landroid/app/Notification;".to_string()))
+            }
+            name if name.starts_with("set") || name.starts_with("add") => Some(recv),
+            _ => None,
+        }
+    }
+
+    /// `java.lang.reflect.Modifier` (fork milestone 18): the
+    /// `is*` statics are pure bit tests on the modifiers int —
+    /// stubbing them to 0 made every class look non-public,
+    /// which is what tripped AndroidX's fragment check once
+    /// `Class.getModifiers` started answering honestly.
+    /// `toString(int)` renders the keywords in Java's order.
+    fn try_invoke_modifier(
+        &mut self,
+        method: &MethodId,
+        args: &[Value],
+    ) -> Option<Value> {
+        let mods = args.first()?.as_int();
+        let bit = |b: i32| Value::Int((mods & b != 0) as i32);
+        match method.name.as_str() {
+            "isPublic" => Some(bit(0x0001)),
+            "isPrivate" => Some(bit(0x0002)),
+            "isProtected" => Some(bit(0x0004)),
+            "isStatic" => Some(bit(0x0008)),
+            "isFinal" => Some(bit(0x0010)),
+            "isSynchronized" => Some(bit(0x0020)),
+            "isVolatile" => Some(bit(0x0040)),
+            "isTransient" => Some(bit(0x0080)),
+            "isNative" => Some(bit(0x0100)),
+            "isInterface" => Some(bit(0x0200)),
+            "isAbstract" => Some(bit(0x0400)),
+            "isStrict" => Some(bit(0x0800)),
+            "toString" => {
+                const WORDS: [(i32, &str); 12] = [
+                    (0x0001, "public"),
+                    (0x0004, "protected"),
+                    (0x0002, "private"),
+                    (0x0400, "abstract"),
+                    (0x0008, "static"),
+                    (0x0010, "final"),
+                    (0x0080, "transient"),
+                    (0x0040, "volatile"),
+                    (0x0020, "synchronized"),
+                    (0x0100, "native"),
+                    (0x0200, "interface"),
+                    (0x0800, "strictfp"),
+                ];
+                let text = WORDS
+                    .iter()
+                    .filter(|(b, _)| mods & b != 0)
+                    .map(|(_, w)| *w)
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                Some(self.alloc_string(text))
+            }
+            _ => None,
+        }
+    }
+
+    /// The next 64 bits of the host's xorshift64* generator
+    /// (fork milestone 18), seeded from the wall clock on first
+    /// use. Only `UUID.randomUUID` consumes it today.
+    fn next_random_u64(&mut self) -> u64 {
+        if self.rng_state == 0 {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(0x9e37_79b9_7f4a_7c15);
+            self.rng_state = nanos ^ 0x9e37_79b9_7f4a_7c15;
+        }
+        let mut x = self.rng_state;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.rng_state = x;
+        x.wrapping_mul(0x2545_f491_4f6c_dd1d)
+    }
+
+    /// Allocate a `java.util.UUID` object with the given halves
+    /// (fork milestone 18).
+    fn alloc_uuid(&mut self, most: u64, least: u64) -> Value {
+        self.objects.push(HleObject::Uuid(most, least));
+        Value::Obj(self.objects.len() as u32)
+    }
+
+    /// The halves of a UUID object (fork milestone 18).
+    fn uuid_halves(&self, v: Value) -> Option<(u64, u64)> {
+        match self.obj_slot(v).map(|s| &self.objects[s]) {
+            Some(HleObject::Uuid(m, l)) => Some((*m, *l)),
+            _ => None,
+        }
+    }
+
+    /// `java.util.UUID` (fork milestone 18): real value
+    /// semantics — `randomUUID` (version-4 bits set per RFC
+    /// 4122), `fromString` (canonical form; malformed input
+    /// raises `IllegalArgumentException`), the `(long, long)`
+    /// constructor, `toString`, the half getters, and
+    /// value-based `equals`/`hashCode`/`compareTo`.
+    /// `nameUUIDFromBytes` (MD5) is not modelled.
+    fn try_invoke_uuid(&mut self, method: &MethodId, args: &[Value]) -> Option<Value> {
+        match method.name.as_str() {
+            "randomUUID" => {
+                let most = self.next_random_u64();
+                let least = self.next_random_u64();
+                // RFC 4122 version 4 / variant 1 bit layout.
+                let most = (most & 0xffff_ffff_ffff_0fff) | 0x4000;
+                let least = (least & 0x3fff_ffff_ffff_ffff) | 0x8000_0000_0000_0000;
+                Some(self.alloc_uuid(most, least))
+            }
+            "fromString" => {
+                let text = self.string_content(*args.first()?)?;
+                let parts: Vec<&str> = text.split('-').collect();
+                let parsed = (|| {
+                    if parts.len() != 5 {
+                        return None;
+                    }
+                    let g = |i: usize| u64::from_str_radix(parts[i], 16).ok();
+                    let most = (g(0)? << 32) | (g(1)? << 16) | g(2)?;
+                    let least = (g(3)? << 48) | g(4)?;
+                    Some((most, least))
+                })();
+                match parsed {
+                    Some((most, least)) => Some(self.alloc_uuid(most, least)),
+                    None => {
+                        self.raise_exception(
+                            "Ljava/lang/IllegalArgumentException;",
+                            format!("Invalid UUID string: {text}"),
+                        );
+                        Some(Value::Obj(0))
+                    }
+                }
+            }
+            "<init>" => {
+                // (long, long): wide arguments arrive as (lo, hi)
+                // register pairs at the HLE boundary.
+                let recv = *args.first()?;
+                let most = wide_pair(args, 1) as u64;
+                let least = wide_pair(args, 3) as u64;
+                let slot = self.obj_slot(recv)?;
+                self.objects[slot] = HleObject::Uuid(most, least);
+                Some(recv)
+            }
+            "toString" => {
+                let (most, least) = self.uuid_halves(*args.first()?)?;
+                Some(self.alloc_string(format_uuid(most, least)))
+            }
+            "getMostSignificantBits" => {
+                let (most, _) = self.uuid_halves(*args.first()?)?;
+                Some(Value::Wide(most as i64))
+            }
+            "getLeastSignificantBits" => {
+                let (_, least) = self.uuid_halves(*args.first()?)?;
+                Some(Value::Wide(least as i64))
+            }
+            "version" => {
+                let (most, _) = self.uuid_halves(*args.first()?)?;
+                Some(Value::Int(((most >> 12) & 0xf) as i32))
+            }
+            "variant" => {
+                let (_, least) = self.uuid_halves(*args.first()?)?;
+                let v = if least & 0x8000_0000_0000_0000 == 0 {
+                    0
+                } else if least & 0x4000_0000_0000_0000 == 0 {
+                    2
+                } else if least & 0x2000_0000_0000_0000 == 0 {
+                    6
+                } else {
+                    7
+                };
+                Some(Value::Int(v))
+            }
+            "equals" => {
+                let a = self.uuid_halves(*args.first()?);
+                let b = args.get(1).and_then(|v| self.uuid_halves(*v));
+                Some(Value::Int((a.is_some() && a == b) as i32))
+            }
+            "hashCode" => {
+                let (most, least) = self.uuid_halves(*args.first()?)?;
+                let hilo = (most ^ least) as i64;
+                Some(Value::Int(((hilo >> 32) as i32) ^ (hilo as i32)))
+            }
+            "compareTo" => {
+                let (am, al) = self.uuid_halves(*args.first()?)?;
+                let (bm, bl) = self.uuid_halves(*args.get(1)?)?;
+                let ord = (am as i64)
+                    .cmp(&(bm as i64))
+                    .then_with(|| (al as i64).cmp(&(bl as i64)));
+                Some(Value::Int(match ord {
+                    std::cmp::Ordering::Less => -1,
+                    std::cmp::Ordering::Equal => 0,
+                    std::cmp::Ordering::Greater => 1,
+                }))
+            }
+            _ => None,
+        }
+    }
+
+    /// `android.app.PendingIntent` (fork milestone 18): the
+    /// static factories hand back a real (inert) PendingIntent
+    /// object — apps null-check the result (Kotlin's
+    /// `Intrinsics.checkNotNull` in Coffee's
+    /// `getPendingIntentForService` threw on the stub's null).
+    /// `send`/`cancel` are no-ops: nothing here can deliver a
+    /// PendingIntent, and no app in scope observes the send.
+    fn try_invoke_pending_intent(
+        &mut self,
+        method: &MethodId,
+        args: &[Value],
+    ) -> Option<Value> {
+        match method.name.as_str() {
+            "getActivity" | "getService" | "getForegroundService" | "getBroadcast"
+            | "getActivities" => {
+                Some(self.alloc_instance("Landroid/app/PendingIntent;".to_string()))
+            }
+            "send" | "cancel" => Some(Value::Int(0)),
+            _ => None,
+        }
+    }
+
+    /// The actions an `IntentFilter` object subscribes to (fork
+    /// milestone 18); empty for anything that is not a filter.
+    pub fn intent_filter_actions(&self, v: Value) -> Vec<String> {
+        match self.obj_slot(v).map(|s| &self.objects[s]) {
+            Some(HleObject::IntentFilter { actions }) => actions.clone(),
+            _ => Vec::new(),
+        }
+    }
+
     fn try_invoke_intent(&mut self, method: &MethodId, args: &[Value]) -> Option<Value> {
         let recv = *args.first()?;
         let name = method.name.as_str();
@@ -9615,6 +10300,24 @@ impl HleHost {
         let recv = *args.first()?;
         let desc = self.class_descriptor(recv)?;
         match method.name.as_str() {
+            // `Class` does not override equals/hashCode: they are
+            // Object's identity semantics, which — Class objects
+            // being canonical per descriptor (see `class_cache`)
+            // — reduce to descriptor equality here (fork
+            // milestone 18). The generic stub's constant false
+            // broke Kotlin's `Intrinsics.areEqual(clazz, clazz)`
+            // inside AndroidX's InitializerViewModelFactory.
+            "equals" => {
+                let other = *args.get(1)?;
+                let eq = self
+                    .class_descriptor(other)
+                    .map(|d| d == desc)
+                    .unwrap_or(false);
+                Some(Value::Int(eq as i32))
+            }
+            "hashCode" => Some(Value::Int(
+                self.obj_slot(recv).map(|s| s as i32 + 1).unwrap_or(0),
+            )),
             "getName" => Some(self.alloc_string(dotted_name(&desc))),
             // The app class loader (fork milestone 16): a real
             // handle whose loadClass resolves like forName.
@@ -9686,9 +10389,104 @@ impl HleHost {
                     None => Some(Value::Obj(0)),
                 }
             }
+            // Constructor reflection over DEX classes (fork
+            // milestone 18): resolved against the constructors
+            // the DEX actually declares (`dex_constructors`,
+            // filled by `Vm::new`). A miss raises a catchable
+            // `NoSuchMethodException`, exactly as ART does —
+            // the previous behaviour (falling through to the
+            // generic stub, which answers null for object
+            // returns) is what NPE'd AndroidX's
+            // `PreferenceInflater.createItem` on
+            // `Constructor.setAccessible`. `getConstructor`
+            // sees only public constructors;
+            // `getDeclaredConstructor` sees them all.
+            "getConstructor" | "getDeclaredConstructor" => {
+                let declared_only = method.name == "getDeclaredConstructor";
+                let params = self.class_array_descriptors(*args.get(1)?);
+                let found = self
+                    .dex_constructors
+                    .get(&desc)
+                    .and_then(|ctors| {
+                        ctors.iter().find(|(p, public)| {
+                            *p == params && (declared_only || *public)
+                        })
+                    })
+                    .map(|(p, _)| p.clone());
+                match found {
+                    Some(params) => {
+                        self.objects.push(HleObject::ReflectConstructor {
+                            class: desc.clone(),
+                            params,
+                            accessible: false,
+                        });
+                        Some(Value::Obj(self.objects.len() as u32))
+                    }
+                    None => {
+                        self.raise_exception(
+                            "Ljava/lang/NoSuchMethodException;",
+                            format!(
+                                "{}<init>({})",
+                                dotted_name(&desc),
+                                params.join(",")
+                            ),
+                        );
+                        Some(Value::Obj(0))
+                    }
+                }
+            }
+            "getConstructors" | "getDeclaredConstructors" => {
+                let declared_only = method.name == "getDeclaredConstructors";
+                let ctors = self
+                    .dex_constructors
+                    .get(&desc)
+                    .cloned()
+                    .unwrap_or_default();
+                let mut elems = Vec::new();
+                for (params, public) in ctors {
+                    if !declared_only && !public {
+                        continue;
+                    }
+                    self.objects.push(HleObject::ReflectConstructor {
+                        class: desc.clone(),
+                        params,
+                        accessible: false,
+                    });
+                    elems.push(Value::Obj(self.objects.len() as u32));
+                }
+                Some(self.alloc_array_elems_typed(
+                    elems,
+                    Some("Ljava/lang/reflect/Constructor;".to_string()),
+                ))
+            }
             "isMemberClass" => Some(Value::Int(
                 (desc.contains('$') && !is_anonymous_class(&desc)) as i32,
             )),
+            // `Class.getModifiers()` (fork milestone 18): the
+            // DEX-recorded flags (InnerClasses annotation first,
+            // class def second — see `HleHost::dex_modifiers`).
+            // Classes the DEX does not define are framework
+            // classes, whose flags the host does not tabulate;
+            // they answer public (0x1), plus abstract+final for
+            // arrays and primitives, which is ART's shape for
+            // those. AndroidX's fragment check
+            // (`Modifier.isPublic`/`isStatic` in
+            // `FragmentTransaction.doAddOp`) is the consumer
+            // that made this load-bearing.
+            "getModifiers" => {
+                let target = self.class_descriptor(recv)?;
+                let mods = if target.starts_with('[')
+                    || (target.len() == 1 && "VZBCSIJFD".contains(target.as_str()))
+                {
+                    0x0411 // public | abstract | final
+                } else {
+                    self.dex_modifiers
+                        .get(&target)
+                        .copied()
+                        .unwrap_or(0x0001)
+                };
+                Some(Value::Int(mods as i32))
+            }
             "isArray" => Some(Value::Int(desc.starts_with('[') as i32)),
             "isPrimitive" => Some(Value::Int(
                 (desc.len() == 1 && "VZBCSIJFD".contains(desc.as_str())) as i32,
@@ -9744,6 +10542,85 @@ impl HleHost {
     ) -> Option<Value> {
         let recv = *args.first()?;
         let slot = self.obj_slot(recv)?;
+        // `java.lang.reflect.Constructor` handles (fork milestone
+        // 18): `newInstance` is the load-bearing method — it
+        // allocates the instance and queues the real DEX `<init>`
+        // on `pending_sync_inits`, which the interpreter drains
+        // synchronously before the caller continues, so the
+        // returned object is fully constructed (the contract
+        // AndroidX's PreferenceInflater relies on). A constructor
+        // that itself throws surfaces through the drain's halt
+        // path rather than an `InvocationTargetException` wrapper;
+        // that simplification is documented in MILESTONE.md.
+        if let HleObject::ReflectConstructor {
+            class,
+            params,
+            accessible,
+        } = &self.objects[slot]
+        {
+            let (class, params, accessible) =
+                (class.clone(), params.clone(), *accessible);
+            return match method.name.as_str() {
+                "isAccessible" => Some(Value::Int(accessible as i32)),
+                "setAccessible" => {
+                    let flag = args.get(1).map(|v| v.as_int() != 0).unwrap_or(false);
+                    if let HleObject::ReflectConstructor { accessible, .. } =
+                        &mut self.objects[slot]
+                    {
+                        *accessible = flag;
+                    }
+                    Some(Value::Int(0))
+                }
+                "getDeclaringClass" => Some(self.alloc_class(class.clone())),
+                "getName" => Some(self.alloc_string(dotted_name(&class))),
+                "getParameterTypes" => {
+                    let mut elems = Vec::with_capacity(params.len());
+                    for p in &params {
+                        elems.push(self.alloc_class(p.clone()));
+                    }
+                    Some(self.alloc_array_elems_typed(
+                        elems,
+                        Some("Ljava/lang/Class;".to_string()),
+                    ))
+                }
+                "getParameterCount" => Some(Value::Int(params.len() as i32)),
+                "newInstance" => {
+                    // newInstance(Object... args): the varargs
+                    // arrive as one Object[] (or null for none).
+                    let init_args = match args.get(1) {
+                        Some(v) => match self.obj_slot(*v) {
+                            Some(s) => match &self.objects[s] {
+                                HleObject::Array { elems, .. } => elems.clone(),
+                                _ => Vec::new(),
+                            },
+                            None => Vec::new(),
+                        },
+                        None => Vec::new(),
+                    };
+                    if init_args.len() != params.len() {
+                        self.raise_exception(
+                            "Ljava/lang/IllegalArgumentException;",
+                            format!(
+                                "wrong number of arguments for {}<init>: {} for {}",
+                                dotted_name(&class),
+                                init_args.len(),
+                                params.len()
+                            ),
+                        );
+                        return Some(Value::Obj(0));
+                    }
+                    let instance = self.alloc_instance(class.clone());
+                    self.pending_sync_inits.push_back((
+                        class,
+                        instance,
+                        params,
+                        init_args,
+                    ));
+                    Some(instance)
+                }
+                _ => None,
+            };
+        }
         let (class, name, params, accessible) = match &self.objects[slot] {
             HleObject::ReflectMethod {
                 class,
@@ -9832,6 +10709,15 @@ impl HleHost {
                     .unwrap_or_default();
                 Some(self.alloc_string(text))
             }
+            // `getDisplayMetrics` (fork milestone 18): a real
+            // DisplayMetrics instance whose public fields are
+            // answered by `framework_field_value` (density 2.0 /
+            // 320 dpi / 1080×1920, matching the Configuration).
+            // RecyclerView's constructor dereferences it, and
+            // the stubbed null was fatal there.
+            "getDisplayMetrics" => Some(
+                self.alloc_instance("Landroid/util/DisplayMetrics;".to_string()),
+            ),
             // Milestone 15: `getConfiguration` returns the host's
             // shared Configuration object; its fields are answered
             // by `framework_field_value`.
@@ -10230,6 +11116,42 @@ impl HleHost {
                 self.objects.push(HleObject::HashMap(Vec::new()));
                 Some(Value::Obj(self.objects.len() as u32))
             }
+            // `Boolean.TRUE` / `Boolean.FALSE` (fork milestone
+            // 18): the boxed singletons, allocated once — code
+            // stores them in collections and unboxes them later
+            // (FragmentManager's pending-op lists), so a null
+            // here surfaces as an NPE far from the cause.
+            ("Ljava/lang/Boolean;", "TRUE") => {
+                if self.boolean_true.is_none() {
+                    self.boolean_true =
+                        Some(self.alloc_boxed(BoxedValue::Bool(true)));
+                }
+                self.boolean_true
+            }
+            ("Ljava/lang/Boolean;", "FALSE") => {
+                if self.boolean_false.is_none() {
+                    self.boolean_false =
+                        Some(self.alloc_boxed(BoxedValue::Bool(false)));
+                }
+                self.boolean_false
+            }
+            // The primitive `TYPE` Class objects (fork milestone
+            // 18): `Integer.TYPE` and friends are how reflection
+            // names primitive parameter types (Kotlin's
+            // intrinsics and every JSON/reflective mapper read
+            // them). Each read allocates a fresh Class object,
+            // like the host's other Class answers.
+            ("Ljava/lang/Boolean;", "TYPE") => Some(self.alloc_class("Z".to_string())),
+            ("Ljava/lang/Byte;", "TYPE") => Some(self.alloc_class("B".to_string())),
+            ("Ljava/lang/Character;", "TYPE") => {
+                Some(self.alloc_class("C".to_string()))
+            }
+            ("Ljava/lang/Short;", "TYPE") => Some(self.alloc_class("S".to_string())),
+            ("Ljava/lang/Integer;", "TYPE") => Some(self.alloc_class("I".to_string())),
+            ("Ljava/lang/Long;", "TYPE") => Some(self.alloc_class("J".to_string())),
+            ("Ljava/lang/Float;", "TYPE") => Some(self.alloc_class("F".to_string())),
+            ("Ljava/lang/Double;", "TYPE") => Some(self.alloc_class("D".to_string())),
+            ("Ljava/lang/Void;", "TYPE") => Some(self.alloc_class("V".to_string())),
             _ => None,
         }
     }
@@ -10955,9 +11877,20 @@ impl HleHost {
 
     /// The `AttributeSet` contents of an XML parser object: the
     /// attributes of the element the parser is positioned on, as
-    /// (attribute ID, typed value) pairs, plus the element's
-    /// `style` attribute reference when it carries one.
-    fn attr_set_of(&self, v: Value) -> Option<(Vec<(u32, ResValue)>, u32)> {
+    /// (attribute ID, typed value, literal string) triples, plus
+    /// the element's `style` attribute reference when it carries
+    /// one. The literal string matters (fork milestone 18): a
+    /// compiled document's string attribute indexes the
+    /// *document's* string pool, which the binxml parser already
+    /// resolved into `XmlAttr::raw` — the resource table's pool
+    /// that `materialise_typed` consults knows nothing of it, so
+    /// without the raw string a preference's `android:key`
+    /// (a literal in the XML) materialised as an unrelated
+    /// table string and `findPreference` found nothing.
+    fn attr_set_of(
+        &self,
+        v: Value,
+    ) -> Option<(Vec<(u32, ResValue, Option<String>)>, u32)> {
         let slot = self.obj_slot(v)?;
         let HleObject::XmlParser { events, pos } = &self.objects[slot] else {
             return None;
@@ -10973,7 +11906,12 @@ impl HleHost {
                 style = a.value.data;
             }
             if a.res_id != 0 {
-                values.push((a.res_id, a.value));
+                let literal = if a.value.ty == crate::apkrt::binxml::TYPE_STRING {
+                    a.raw.clone()
+                } else {
+                    None
+                };
+                values.push((a.res_id, a.value, literal));
             }
         }
         Some((values, style))
@@ -10987,7 +11925,7 @@ impl HleHost {
     fn obtain_styled(
         &mut self,
         styles: &[u32],
-        set: Option<(Vec<(u32, ResValue)>, u32)>,
+        set: Option<(Vec<(u32, ResValue, Option<String>)>, u32)>,
         attrs: &[i32],
         def_style_attr: i32,
         def_style_res: i32,
@@ -10997,8 +11935,17 @@ impl HleHost {
             let attr = attr as u32;
             let mut found: Option<TypedVal> = None;
             if let Some((set_values, set_style)) = &set {
-                if let Some((_, v)) = set_values.iter().find(|(a, _)| *a == attr) {
-                    found = Some(self.materialise_typed(styles, *v, 0));
+                if let Some((_, v, literal)) =
+                    set_values.iter().find(|(a, _, _)| *a == attr)
+                {
+                    let mut tv = self.materialise_typed(styles, *v, 0);
+                    // A document-literal string (fork milestone
+                    // 18): the document pool's resolution wins
+                    // over the table pool's (see `attr_set_of`).
+                    if let Some(lit) = literal {
+                        tv.string = Some(lit.clone());
+                    }
+                    found = Some(tv);
                 } else if *set_style != 0 {
                     if let Some(v) = self.style_chain_attr(*set_style, attr) {
                         found = Some(self.materialise_typed(styles, v, 0));
@@ -11294,6 +12241,16 @@ impl HleHost {
                     None
                 }
             }
+            // AOSP `TypedValue.coerceToString` (fork milestone
+            // 18): `TypedArray.getString` on a scalar slot formats
+            // it rather than returning null — a preference's
+            // `android:defaultValue="0"` compiles to an int-typed
+            // value, and ListPreference reads its default through
+            // getString.
+            0x10 => Some((tv.data as i32).to_string()),
+            0x11 => Some(format!("0x{:x}", tv.data)),
+            0x12 => Some(if tv.data != 0 { "true" } else { "false" }.to_string()),
+            0x04 => Some(java_float_string(f32::from_bits(tv.data))),
             _ => None,
         }
     }
@@ -11317,7 +12274,16 @@ impl HleHost {
         // during delegate setup, and the application is never on
         // the activity stack.
         let is_application = self.application == Some(recv);
-        if !on_stack && !is_application && !self.activity_stack.is_empty() {
+        // A running service is a context too (fork milestone 18):
+        // services call `getApplicationContext()`,
+        // `registerReceiver(...)`, `stopSelf()` and friends on
+        // themselves, and none of that works if the surface only
+        // recognises activities.
+        let is_service = self
+            .running_services
+            .values()
+            .any(|r| r.instance == recv);
+        if !on_stack && !is_application && !is_service && !self.activity_stack.is_empty() {
             return None;
         }
         let name = method.name.as_str();
@@ -11518,6 +12484,228 @@ impl HleHost {
                 });
                 Some(Value::Obj(self.objects.len() as u32))
             }
+            // ---------------------------------------------------------------
+            // Services and broadcasts (fork milestone 18). Like
+            // startActivity, these are recorded, not executed: HLE
+            // methods cannot run DEX code, so the runtime drains
+            // `pending_service_ops` / `pending_broadcasts` between
+            // host entry points (`AppRuntime::drain_services`),
+            // which is also Android's shape — a started service's
+            // onCreate runs after the caller's current callback.
+            // Only explicit-component intents are honoured;
+            // implicit service intents have been illegal on real
+            // Android since API 21 and answer null/false here.
+            // ---------------------------------------------------------------
+            "startService" | "startForegroundService" => {
+                let intent = *args.get(1)?;
+                let islot = self.obj_slot(intent)?;
+                if !matches!(self.objects[islot], HleObject::Intent { .. }) {
+                    return None;
+                }
+                let foreground = name == "startForegroundService";
+                match self.intent_target(intent) {
+                    Some(target) => {
+                        self.log_line(format!(
+                            "{}: -> {}",
+                            if foreground {
+                                "startForegroundService"
+                            } else {
+                                "startService"
+                            },
+                            dotted_name(&target)
+                        ));
+                        self.pending_service_ops.push_back(ServiceOp::Start {
+                            intent,
+                            foreground,
+                        });
+                        let pkg = self.package_name.clone();
+                        Some(self.alloc_component_name(pkg, dotted_name(&target)))
+                    }
+                    None => {
+                        self.log_line(format!(
+                            "{}: implicit service intent is not supported",
+                            if foreground {
+                                "startForegroundService"
+                            } else {
+                                "startService"
+                            }
+                        ));
+                        Some(Value::Obj(0))
+                    }
+                }
+            }
+            "stopService" => {
+                let intent = *args.get(1)?;
+                match self.intent_target(intent) {
+                    Some(target) => {
+                        let live = self.running_services.contains_key(&target)
+                            || self.pending_service_ops.iter().any(|op| matches!(
+                                op,
+                                ServiceOp::Start { intent: i, .. }
+                                    if self.intent_target(*i).as_deref()
+                                        == Some(target.as_str())
+                            ));
+                        self.log_line(format!(
+                            "stopService: -> {}",
+                            dotted_name(&target)
+                        ));
+                        self.pending_service_ops
+                            .push_back(ServiceOp::Stop { intent });
+                        Some(Value::Int(live as i32))
+                    }
+                    None => Some(Value::Int(0)),
+                }
+            }
+            "bindService" => {
+                let intent = *args.get(1)?;
+                let conn = *args.get(2)?;
+                let flags = args.get(3).map(|v| v.as_int()).unwrap_or(0);
+                match self.intent_target(intent) {
+                    Some(target) => {
+                        self.log_line(format!(
+                            "bindService: -> {} (flags={flags})",
+                            dotted_name(&target)
+                        ));
+                        self.pending_service_ops.push_back(ServiceOp::Bind {
+                            intent,
+                            conn,
+                            flags,
+                        });
+                        Some(Value::Int(1))
+                    }
+                    None => Some(Value::Int(0)),
+                }
+            }
+            "unbindService" => {
+                let conn = *args.get(1)?;
+                self.pending_service_ops
+                    .push_back(ServiceOp::Unbind { conn });
+                Some(Value::Int(0))
+            }
+            "registerReceiver" => {
+                // Overloads: (receiver, filter), (receiver,
+                // filter, int), (receiver, filter, String,
+                // Handler[, int]). The receiver is the first
+                // argument; the filter is whichever argument is
+                // an IntentFilter object. A null receiver is the
+                // sticky-broadcast query form — no registration,
+                // and no sticky intent is modelled, so it answers
+                // null like the rest.
+                let receiver = *args.get(1)?;
+                if Self::is_null_ref(receiver) {
+                    return Some(Value::Obj(0));
+                }
+                let filter = args
+                    .iter()
+                    .skip(2)
+                    .find(|v| {
+                        self.obj_slot(**v).is_some_and(|s| {
+                            matches!(self.objects[s], HleObject::IntentFilter { .. })
+                        })
+                    })
+                    .copied();
+                let actions = filter
+                    .map(|f| self.intent_filter_actions(f))
+                    .unwrap_or_default();
+                self.log_line(format!(
+                    "registerReceiver: {} for [{}]",
+                    self.class_of(receiver)
+                        .map(|c| dotted_name(&c))
+                        .unwrap_or_else(|| "?".to_string()),
+                    actions.join(", ")
+                ));
+                self.broadcast_receivers.push((receiver, actions, recv));
+                Some(Value::Obj(0))
+            }
+            "unregisterReceiver" => {
+                let receiver = *args.get(1)?;
+                self.broadcast_receivers
+                    .retain(|(r, _, _)| *r != receiver);
+                Some(Value::Int(0))
+            }
+            "sendBroadcast" | "sendOrderedBroadcast" => {
+                let intent = *args.get(1)?;
+                let islot = self.obj_slot(intent)?;
+                if !matches!(self.objects[islot], HleObject::Intent { .. }) {
+                    return None;
+                }
+                let action = self
+                    .intent_action(intent)
+                    .unwrap_or_else(|| "(no action)".to_string());
+                self.log_line(format!("sendBroadcast: {action}"));
+                self.pending_broadcasts.push_back(intent);
+                Some(Value::Int(0))
+            }
+            // `Service.startForeground(int, Notification[, int])`
+            // (fork milestone 18): the notification is recorded
+            // and logged — there is no shade to post it to — and
+            // the service's record is marked foreground.
+            "startForeground" => {
+                let id = args.get(1)?.as_int();
+                let notification = args.get(2).copied().unwrap_or(Value::Obj(0));
+                if let Some(rec) = self
+                    .running_services
+                    .values_mut()
+                    .find(|r| r.instance == recv)
+                {
+                    rec.foreground = true;
+                }
+                self.foreground_notifications.retain(|(n, _)| *n != id);
+                self.foreground_notifications.push((id, notification));
+                self.log_line(format!("service: startForeground(id={id})"));
+                Some(Value::Int(0))
+            }
+            "stopForeground" => {
+                if let Some(rec) = self
+                    .running_services
+                    .values_mut()
+                    .find(|r| r.instance == recv)
+                {
+                    rec.foreground = false;
+                }
+                self.log_line("service: stopForeground".to_string());
+                Some(Value::Int(0))
+            }
+            // `Service.stopSelf()` / `stopSelf(int)` (fork
+            // milestone 18): recorded like every other service
+            // operation; the runtime destroys the service at the
+            // next drain.
+            "stopSelf" => {
+                let start_id = args.get(1).map(|v| v.as_int());
+                self.pending_service_ops.push_back(ServiceOp::StopSelf {
+                    service: recv,
+                    start_id,
+                });
+                Some(Value::Int(0))
+            }
+            "stopSelfResult" => {
+                let start_id = args.get(1)?.as_int();
+                let matches_latest = self
+                    .running_services
+                    .values()
+                    .find(|r| r.instance == recv)
+                    .is_some_and(|r| r.last_start_id == start_id);
+                if matches_latest {
+                    self.pending_service_ops.push_back(ServiceOp::StopSelf {
+                        service: recv,
+                        start_id: Some(start_id),
+                    });
+                }
+                Some(Value::Int(matches_latest as i32))
+            }
+            // `ContextWrapper.getBaseContext` (fork milestone
+            // 18): the base context of every runtime-created
+            // component is the application context in this model.
+            "getBaseContext" => Some(self.application()),
+            // `Context.getApplicationContext()` (fork milestone
+            // 18): every context in an app process — activity,
+            // service, or the application itself — reaches the
+            // one Application object. A *service* receiver lands
+            // here (the activity handler has its own arm), and
+            // Coffee's `ForegroundService.onDestroy` null-checks
+            // the result: "getApplicationContext(...) must not
+            // be null" was the fault when this fell through.
+            "getApplicationContext" | "getApplication" => Some(self.application()),
             _ => None,
         }
     }
@@ -12683,6 +13871,159 @@ impl HleHost {
         }
     }
 
+    /// `android.view.ViewConfiguration` (fork milestone 18):
+    /// `get(Context)` hands out a real handle; the scaled
+    /// getters answer AOSP's standard values at the emulated
+    /// density (320 dpi ⇒ density 2.0, the density this
+    /// runtime's `Configuration` reports): touch slop 8dp,
+    /// paging slop twice that, double-tap slop 100dp, fling
+    /// velocities 50/8000 dp-scaled. The timeouts are AOSP's
+    /// named constants.
+    fn try_invoke_view_configuration(
+        &mut self,
+        method: &MethodId,
+        args: &[Value],
+    ) -> Option<Value> {
+        let name = method.name.as_str();
+        // Statics first (no receiver object).
+        match name {
+            "get" => {
+                self.objects.push(HleObject::ViewConfiguration);
+                return Some(Value::Obj(self.objects.len() as u32));
+            }
+            "getTapTimeout" => return Some(Value::Int(100)),
+            "getDoubleTapTimeout" => return Some(Value::Int(300)),
+            "getDoubleTapMinTime" => return Some(Value::Int(40)),
+            "getLongPressTimeout" => return Some(Value::Int(400)),
+            "getKeyRepeatTimeout" => return Some(Value::Int(500)),
+            "getKeyRepeatDelay" => return Some(Value::Int(50)),
+            "getGlobalActionKeyTimeout" => return Some(Value::Int(500)),
+            "getZoomControlsTimeout" => return Some(Value::Int(1000)),
+            "getScrollFriction" => {
+                return Some(Value::Int(0.015f32.to_bits() as i32))
+            }
+            _ => {}
+        }
+        let recv = *args.first()?;
+        let slot = self.obj_slot(recv)?;
+        if !matches!(self.objects[slot], HleObject::ViewConfiguration) {
+            return None;
+        }
+        let scaled = match name {
+            "getScaledTouchSlop" => 16,
+            "getScaledPagingTouchSlop" => 32,
+            "getScaledDoubleTapSlop" => 200,
+            "getScaledEdgeSlop" => 24,
+            "getScaledWindowTouchSlop" => 16,
+            "getScaledFadingEdgeLength" => 24,
+            "getScaledMinimumFlingVelocity" => 100,
+            "getScaledMaximumFlingVelocity" => 16000,
+            "getScaledHoverSlop" => 8,
+            "hasPermanentMenuKey" => 0,
+            "getScaledHorizontalScrollFactor" => {
+                return Some(Value::Int(128f32.to_bits() as i32))
+            }
+            "getScaledVerticalScrollFactor" => {
+                return Some(Value::Int(128f32.to_bits() as i32))
+            }
+            _ => return None,
+        };
+        Some(Value::Int(scaled))
+    }
+
+    /// `android.text.TextUtils` statics (fork milestone 18):
+    /// pure functions over CharSequences, answered exactly.
+    /// `equals` is the load-bearing one (preference key lookup);
+    /// the rest are the small deterministic members of the same
+    /// family. Anything else keeps the generic stub.
+    fn try_invoke_text_utils(
+        &mut self,
+        method: &MethodId,
+        args: &[Value],
+    ) -> Option<Value> {
+        let content = |v: Value| self.string_content(v);
+        match method.name.as_str() {
+            "equals" => {
+                let a = args.first().copied().unwrap_or(Value::Obj(0));
+                let b = args.get(1).copied().unwrap_or(Value::Obj(0));
+                let eq = match (content(a), content(b)) {
+                    (Some(x), Some(y)) => x == y,
+                    (None, None) => {
+                        Self::is_null_ref(a) && Self::is_null_ref(b)
+                    }
+                    _ => false,
+                };
+                Some(Value::Int(eq as i32))
+            }
+            "isEmpty" => {
+                let a = args.first().copied().unwrap_or(Value::Obj(0));
+                let empty = match content(a) {
+                    Some(s) => s.is_empty(),
+                    None => true,
+                };
+                Some(Value::Int(empty as i32))
+            }
+            "isDigitsOnly" => {
+                let a = args.first().copied().unwrap_or(Value::Obj(0));
+                let digits = content(a)
+                    .map(|s| s.chars().all(|c| c.is_ascii_digit()))
+                    .unwrap_or(false);
+                Some(Value::Int(digits as i32))
+            }
+            "nullIfEmpty" => {
+                let a = *args.first()?;
+                match content(a) {
+                    Some(s) if s.is_empty() => Some(Value::Obj(0)),
+                    _ => Some(a),
+                }
+            }
+            "getTrimmedLength" => {
+                let a = args.first().copied().unwrap_or(Value::Obj(0));
+                let len = content(a).map(|s| s.trim().len()).unwrap_or(0);
+                Some(Value::Int(len as i32))
+            }
+            "concat" => {
+                // Varargs of CharSequence, concatenated in order;
+                // a null element contributes nothing.
+                let mut out = String::new();
+                if let Some(arr) = args.first() {
+                    for e in self.array_elems(*arr) {
+                        if let Some(s) = content(e) {
+                            out.push_str(&s);
+                        }
+                    }
+                }
+                Some(self.alloc_string(out))
+            }
+            "join" => {
+                // join(CharSequence delimiter, Iterable|Object[]).
+                let delim = args
+                    .first()
+                    .and_then(|v| content(*v))
+                    .unwrap_or_default();
+                let mut elems: Vec<Value> = Vec::new();
+                if let Some(v) = args.get(1) {
+                    elems = self.array_elems(*v);
+                    if elems.is_empty() {
+                        if let Some(slot) = self.obj_slot(*v) {
+                            if let HleObject::ArrayList(items) =
+                                &self.objects[slot]
+                            {
+                                elems = items.clone();
+                            }
+                        }
+                    }
+                }
+                let parts: Vec<String> = elems
+                    .iter()
+                    .filter_map(|e| content(*e))
+                    .collect();
+                Some(self.alloc_string(parts.join(&delim)))
+            }
+            _ => None,
+        }
+    }
+
     /// String-content methods dispatched on the *receiver's* runtime
     /// type rather than the method reference's class. Real code calls
     /// `toString()` / `length()` / `charAt()` through static types
@@ -12993,6 +14334,7 @@ impl HleHost {
                 | HleObject::ArrayBackedList(_)
                 | HleObject::HashMap(_)
                 | HleObject::LinkedHashMap(_)
+                | HleObject::WeakHashMap(_)
                 | HleObject::HashSet(_)
                 | HleObject::LinkedHashSet(_)
                 | HleObject::LinkedList(_)
@@ -13143,6 +14485,7 @@ impl HleHost {
             }
             HleObject::HashMap(_) => self.invoke_hash_map(recv, method, args),
             HleObject::LinkedHashMap(_) => self.invoke_hash_map(recv, method, args),
+            HleObject::WeakHashMap(_) => self.invoke_weak_map(recv, method, args),
             HleObject::LinkedList(_) => self.invoke_linked_list(recv, method, args),
             HleObject::TreeMap(_) => self.invoke_tree_map(recv, method, args),
             HleObject::MapKeys(_) | HleObject::MapValues(_) | HleObject::MapEntries(_) => {
@@ -13283,6 +14626,24 @@ impl HleHost {
                     _ => return None,
                 };
                 if self.convert_exact_instance(recv, class, HleObject::HashMap(pairs)) {
+                    Some(Value::Int(0))
+                } else {
+                    None
+                }
+            }
+            "Ljava/util/WeakHashMap;" => {
+                let pairs = match p0 {
+                    None | Some("I") | Some("IF") => Vec::new(),
+                    Some("Ljava/util/Map;") => {
+                        self.map_pairs(*args.get(1)?)?
+                    }
+                    _ => return None,
+                };
+                if self.convert_exact_instance(
+                    recv,
+                    class,
+                    HleObject::WeakHashMap(pairs),
+                ) {
                     Some(Value::Int(0))
                 } else {
                     None
@@ -13731,6 +15092,147 @@ impl HleHost {
             | HleObject::LinkedHashSet(e)
             | HleObject::CopyOnWriteArraySet(e) => *e = elems,
             _ => {}
+        }
+        result
+    }
+
+    /// `java.util.WeakHashMap` methods (fork milestone 18): the
+    /// Map surface with *identity* key comparison — the class's
+    /// defining trait (it does not consult `equals`/`hashCode`).
+    /// The views delegate to the same live view objects the
+    /// HashMap family uses.
+    fn invoke_weak_map(
+        &mut self,
+        recv: Value,
+        method: &MethodId,
+        args: &[Value],
+    ) -> Option<Value> {
+        let name = method.name.as_str();
+        let slot = self.obj_slot(recv)?;
+        let HleObject::WeakHashMap(p) = &self.objects[slot] else {
+            return None;
+        };
+        let mut pairs = p.clone();
+        let same = |a: Value, b: Value| a == b;
+        let result = match name {
+            "put" => {
+                let key = *args.get(1)?;
+                let val = *args.get(2)?;
+                match pairs.iter_mut().find(|(k, _)| same(*k, key)) {
+                    Some((_, old)) => Some(std::mem::replace(old, val)),
+                    None => {
+                        pairs.push((key, val));
+                        Some(Value::Obj(0))
+                    }
+                }
+            }
+            "get" => {
+                let key = *args.get(1)?;
+                Some(
+                    pairs
+                        .iter()
+                        .find(|(k, _)| same(*k, key))
+                        .map(|(_, v)| *v)
+                        .unwrap_or(Value::Obj(0)),
+                )
+            }
+            "getOrDefault" => {
+                let key = *args.get(1)?;
+                let def = *args.get(2)?;
+                match pairs.iter().find(|(k, _)| same(*k, key)) {
+                    Some((_, v)) => Some(*v),
+                    None => Some(def),
+                }
+            }
+            "putIfAbsent" => {
+                let key = *args.get(1)?;
+                let val = *args.get(2)?;
+                match pairs.iter().find(|(k, _)| same(*k, key)) {
+                    Some((_, v)) if *v != Value::Obj(0) => Some(*v),
+                    _ => {
+                        match pairs.iter_mut().find(|(k, _)| same(*k, key)) {
+                            Some((_, old)) => *old = val,
+                            None => pairs.push((key, val)),
+                        }
+                        Some(Value::Obj(0))
+                    }
+                }
+            }
+            "containsKey" => {
+                let key = *args.get(1)?;
+                Some(Value::Int(
+                    pairs.iter().any(|(k, _)| same(*k, key)) as i32,
+                ))
+            }
+            "containsValue" => {
+                let target = *args.get(1)?;
+                let found = pairs.iter().any(|(_, v)| self.values_equal(*v, target));
+                Some(Value::Int(found as i32))
+            }
+            "remove" => {
+                let key = *args.get(1)?;
+                if method.proto.parameters.len() == 2 {
+                    let val = *args.get(2)?;
+                    match pairs.iter().position(|(k, v)| {
+                        same(*k, key) && self.values_equal(*v, val)
+                    }) {
+                        Some(i) => {
+                            pairs.remove(i);
+                            Some(Value::Int(1))
+                        }
+                        None => Some(Value::Int(0)),
+                    }
+                } else {
+                    match pairs.iter().position(|(k, _)| same(*k, key)) {
+                        Some(i) => Some(pairs.remove(i).1),
+                        None => Some(Value::Obj(0)),
+                    }
+                }
+            }
+            "replace" => {
+                let key = *args.get(1)?;
+                let val = *args.get(2)?;
+                match pairs.iter_mut().find(|(k, _)| same(*k, key)) {
+                    Some((_, old)) => Some(std::mem::replace(old, val)),
+                    None => Some(Value::Obj(0)),
+                }
+            }
+            "putAll" => {
+                let src = self.map_pairs(*args.get(1)?)?;
+                for (k, v) in src {
+                    match pairs.iter_mut().find(|(ek, _)| same(*ek, k)) {
+                        Some((_, old)) => *old = v,
+                        None => pairs.push((k, v)),
+                    }
+                }
+                Some(Value::Int(0))
+            }
+            "clear" => {
+                pairs.clear();
+                Some(Value::Int(0))
+            }
+            "size" => Some(Value::Int(pairs.len() as i32)),
+            "isEmpty" => Some(Value::Int(pairs.is_empty() as i32)),
+            "keySet" => {
+                self.objects.push(HleObject::MapKeys(recv));
+                Some(Value::Obj(self.objects.len() as u32))
+            }
+            "values" => {
+                self.objects.push(HleObject::MapValues(recv));
+                Some(Value::Obj(self.objects.len() as u32))
+            }
+            "entrySet" => {
+                self.objects.push(HleObject::MapEntries(recv));
+                Some(Value::Obj(self.objects.len() as u32))
+            }
+            "clone" => {
+                self.objects.push(HleObject::WeakHashMap(pairs.clone()));
+                Some(Value::Obj(self.objects.len() as u32))
+            }
+            _ => None,
+        };
+        if let HleObject::WeakHashMap(p) = &mut self.objects[slot] {
+            *p = pairs;
         }
         result
     }
@@ -14474,7 +15976,8 @@ impl HleHost {
                     _ => return None,
                 };
                 let instance = self.alloc_instance(class.clone());
-                self.pending_sync_inits.push_back((class, instance));
+                self.pending_sync_inits
+                    .push_back((class, instance, Vec::new(), Vec::new()));
                 Some(instance)
             }
         }
@@ -15728,6 +17231,9 @@ fn service_name_for_class(desc: &str) -> &'static str {
         "Landroid/app/AppOpsManager;" => "appops",
         "Landroid/os/storage/StorageManager;" => "storage",
         "Landroid/os/BatteryManager;" => "batterymanager",
+        "Landroid/view/accessibility/AccessibilityManager;" => "accessibility",
+        "Landroid/hardware/SensorManager;" => "sensor",
+        "Landroid/app/DownloadManager;" => "download",
         _ => "",
     }
 }
@@ -16112,6 +17618,20 @@ fn compare_units(a: &[u16], b: &[u16]) -> i32 {
 }
 
 /// `java.lang.String.hashCode`: h = 31*h + unit over UTF-16 code units.
+/// The canonical `java.util.UUID.toString()` form (fork
+/// milestone 18): 8-4-4-4-12 lowercase hex groups taken from the
+/// two 64-bit halves, most-significant first.
+fn format_uuid(most: u64, least: u64) -> String {
+    format!(
+        "{:08x}-{:04x}-{:04x}-{:04x}-{:012x}",
+        (most >> 32) as u32,
+        (most >> 16) as u16,
+        most as u16,
+        (least >> 48) as u16,
+        least & 0xffff_ffff_ffff
+    )
+}
+
 fn java_string_hash(s: &str) -> i32 {
     let mut h: i32 = 0;
     for u in s.encode_utf16() {
@@ -16245,6 +17765,7 @@ fn is_collection_ref_class(class: &str) -> bool {
             | "Ljava/util/concurrent/CopyOnWriteArraySet;"
             | "Ljava/util/HashMap;"
             | "Ljava/util/LinkedHashMap;"
+            | "Ljava/util/WeakHashMap;"
             | "Ljava/util/HashSet;"
             | "Ljava/util/LinkedList;"
             | "Ljava/util/TreeMap;"
@@ -17771,6 +19292,59 @@ mod tests {
     }
 
     #[test]
+    #[test]
+    fn weak_hash_map_identity_semantics() {
+        // Fork milestone 18: WeakHashMap is modelled with
+        // identity key comparison (its defining trait) — AndroidX
+        // SafeIterableMap's iterator registry is one, and its
+        // `remove` iterates `keySet()` when non-empty.
+        let mut host = HleHost::default();
+        let map = host.alloc_instance("Ljava/util/WeakHashMap;".to_string());
+        let init = mid("Ljava/util/WeakHashMap;", "<init>", "V", &[]);
+        assert_eq!(host.try_invoke(&init, &[map]), Some(Value::Int(0)));
+        let key = host.alloc_string("k".to_string());
+        let val = host.alloc_string("v".to_string());
+        let put = mid(
+            "Ljava/util/WeakHashMap;",
+            "put",
+            "Ljava/lang/Object;",
+            &["Ljava/lang/Object;", "Ljava/lang/Object;"],
+        );
+        assert_eq!(
+            host.try_invoke(&put, &[map, key, val]),
+            Some(Value::Obj(0)),
+            "first put returns null"
+        );
+        let get = mid(
+            "Ljava/util/WeakHashMap;",
+            "get",
+            "Ljava/lang/Object;",
+            &["Ljava/lang/Object;"],
+        );
+        assert_eq!(host.try_invoke(&get, &[map, key]), Some(val));
+        // An equal-but-distinct key object must NOT match:
+        // WeakHashMap compares by identity, not equals().
+        let key2 = host.alloc_string("k".to_string());
+        assert_eq!(
+            host.try_invoke(&get, &[map, key2]),
+            Some(Value::Obj(0)),
+            "identity semantics: an equal twin key misses"
+        );
+        let is_empty = mid("Ljava/util/WeakHashMap;", "isEmpty", "Z", &[]);
+        assert_eq!(host.try_invoke(&is_empty, &[map]), Some(Value::Int(0)));
+        let ks = mid("Ljava/util/WeakHashMap;", "keySet", "Ljava/util/Set;", &[]);
+        let view = host.try_invoke(&ks, &[map]).expect("keySet view");
+        assert_ne!(view, Value::Obj(0), "keySet is a real view object");
+        let remove = mid(
+            "Ljava/util/WeakHashMap;",
+            "remove",
+            "Ljava/lang/Object;",
+            &["Ljava/lang/Object;"],
+        );
+        assert_eq!(host.try_invoke(&remove, &[map, key]), Some(val));
+        assert_eq!(host.try_invoke(&is_empty, &[map]), Some(Value::Int(1)));
+    }
+
     fn intent_component_extras_and_class_literal() {
         let mut host = HleHost::default();
         // const-class produces the Class object the constructor reads.

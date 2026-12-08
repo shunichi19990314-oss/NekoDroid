@@ -27,6 +27,10 @@ pub struct LoadedApk {
     /// The manifest's `<uses-sdk android:targetSdkVersion>`
     /// (fork milestone 17); 0 when undeclared.
     pub target_sdk: u32,
+    /// The manifest's `<service>` class descriptors (fork
+    /// milestone 18), in document order: what the service
+    /// registry may instantiate on `startService`/`bindService`.
+    pub services: Vec<String>,
     /// `META-INF/services/<interface>` provider lists (fork
     /// milestone 17): the interface's binary name mapped to the
     /// provider class binary names the file declares, in file
@@ -138,6 +142,7 @@ pub fn load_apk_bytes(apk_bytes: &[u8]) -> Result<LoadedApk> {
         app_theme,
         activity_themes,
         target_sdk,
+        services,
     ) =
         if let Some(m) = manifest_bytes.as_deref() {
             match axml::parse_manifest(m) {
@@ -148,6 +153,7 @@ pub fn load_apk_bytes(apk_bytes: &[u8]) -> Result<LoadedApk> {
                     info.app_theme,
                     info.activity_themes.into_iter().collect(),
                     info.target_sdk,
+                    info.services,
                 ),
                 Err(_) => (
                     guess_package_from_dex(&dex),
@@ -156,6 +162,7 @@ pub fn load_apk_bytes(apk_bytes: &[u8]) -> Result<LoadedApk> {
                     0,
                     HashMap::new(),
                     0,
+                    Vec::new(),
                 ),
             }
         } else {
@@ -166,6 +173,7 @@ pub fn load_apk_bytes(apk_bytes: &[u8]) -> Result<LoadedApk> {
                 0,
                 HashMap::new(),
                 0,
+                Vec::new(),
             )
         };
 
@@ -178,6 +186,7 @@ pub fn load_apk_bytes(apk_bytes: &[u8]) -> Result<LoadedApk> {
         app_theme,
         activity_themes,
         target_sdk,
+        services,
         service_providers,
         assets,
         dex,

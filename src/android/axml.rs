@@ -39,6 +39,12 @@ pub struct ManifestInfo {
     /// 17): what `ApplicationInfo.targetSdkVersion` reports and
     /// what version-gated library code reads. 0 when undeclared.
     pub target_sdk: u32,
+    /// The `<service android:name>` classes as DEX type
+    /// descriptors (fork milestone 18), in document order: the
+    /// components `startService` / `bindService` may instantiate.
+    /// TileService and other system-bound services are listed too;
+    /// the runtime only starts what app code asks it to start.
+    pub services: Vec<String>,
 }
 
 /// Returns (package_name, launcher activity descriptor).
@@ -54,7 +60,7 @@ pub fn parse_manifest(data: &[u8]) -> Result<ManifestInfo> {
 
     // Text fallback used by our own fixtures: "package=com.foo\nactivity=Lcom/foo/Hello;\n"
     if data.starts_with(b"package=") || data.starts_with(b"#nekodroid-manifest") {
-        let (package, launcher_activity, application_class) =
+        let (package, launcher_activity, application_class, services) =
             parse_text_manifest(data)?;
         return Ok(ManifestInfo {
             package,
@@ -63,6 +69,7 @@ pub fn parse_manifest(data: &[u8]) -> Result<ManifestInfo> {
             app_theme: 0,
             activity_themes: Vec::new(),
             target_sdk: 0,
+            services,
         });
     }
 
@@ -82,6 +89,7 @@ pub fn parse_manifest(data: &[u8]) -> Result<ManifestInfo> {
                         app_theme: 0,
                         activity_themes: Vec::new(),
                         target_sdk: 0,
+                        services: Vec::new(),
                     });
                 }
                 return Err(e);
@@ -129,6 +137,7 @@ fn parse_binary_axml(data: &[u8]) -> Result<ManifestInfo> {
     let mut app_theme: u32 = 0;
     let mut activity_themes: Vec<(String, u32)> = Vec::new();
     let mut target_sdk: u32 = 0;
+    let mut services: Vec<String> = Vec::new();
 
     // Activity currently being read: (name attr, saw MAIN, saw
     // LAUNCHER, theme style resource ID or 0).
@@ -163,6 +172,21 @@ fn parse_binary_axml(data: &[u8]) -> Result<ManifestInfo> {
                             if application.is_none() {
                                 application = el.attr("name");
                                 app_theme = el.attr_ref("theme").unwrap_or(0);
+                            }
+                        }
+                        "service" => {
+                            // <service android:name> (fork milestone
+                            // 18): resolved against the package like
+                            // an activity name, once the package is
+                            // known (the manifest element precedes
+                            // <application>, so it always is).
+                            if let (Some(pkg), Some(name)) =
+                                (&package, el.attr("name"))
+                            {
+                                let desc = activity_descriptor(pkg, &name);
+                                if !services.contains(&desc) {
+                                    services.push(desc);
+                                }
                             }
                         }
                         "activity" | "activity-alias" => {
@@ -236,6 +260,7 @@ fn parse_binary_axml(data: &[u8]) -> Result<ManifestInfo> {
         app_theme,
         activity_themes,
         target_sdk,
+        services,
     })
 }
 
@@ -403,11 +428,12 @@ fn read_pool_string_utf8(chunk: &[u8], mut off: usize) -> Option<String> {
 
 fn parse_text_manifest(
     data: &[u8],
-) -> Result<(String, Option<String>, Option<String>)> {
+) -> Result<(String, Option<String>, Option<String>, Vec<String>)> {
     let text = String::from_utf8_lossy(data);
     let mut package = None;
     let mut activity = None;
     let mut application = None;
+    let mut services = Vec::new();
     for line in text.lines() {
         let line = line.trim();
         if let Some(rest) = line.strip_prefix("package=") {
@@ -416,12 +442,16 @@ fn parse_text_manifest(
             activity = Some(rest.trim().to_string());
         } else if let Some(rest) = line.strip_prefix("application=") {
             application = Some(rest.trim().to_string());
+        } else if let Some(rest) = line.strip_prefix("service=") {
+            // `service=<descriptor>` (fork milestone 18), repeatable.
+            services.push(rest.trim().to_string());
         }
     }
     Ok((
         package.ok_or_else(|| AndroidError::Manifest("no package=".into()))?,
         activity,
         application,
+        services,
     ))
 }
 
@@ -448,7 +478,8 @@ mod tests {
             (
                 "com.example.app".to_string(),
                 Some("Lcom/example/MainActivity;".to_string()),
-                None
+                None,
+                Vec::new()
             )
         );
     }
@@ -458,7 +489,7 @@ mod tests {
         let manifest = b"package=com.example.app\n";
         assert_eq!(
             parse_text_manifest(manifest).unwrap(),
-            ("com.example.app".to_string(), None, None)
+            ("com.example.app".to_string(), None, None, Vec::new())
         );
     }
 
