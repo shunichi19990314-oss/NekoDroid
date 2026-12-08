@@ -519,3 +519,110 @@ in the order such APKs hit them. Tests: `cargo test --lib` went from
   execution, if a real APK ever demands them here.
 - Layout geometry/hints if a visual renderer ever replaces the
   text one.
+
+## Milestone 9 — multi-screen apps: Intent, Bundle, navigation, SharedPreferences
+
+The next layer of ordinary-app behaviour: apps that have more than
+one screen. Tests: `cargo test --lib` went from **216 → 220
+passing**. Web build (`npm run build`) passes.
+
+- **`const-class` (0x1c)**: was an unimplemented-opcode halt; now
+  produces a real `java.lang.Class` object holding the type
+  descriptor (a class literal does not trigger `<clinit>`, per the
+  ART rule). This is the instruction every
+  `new Intent(ctx, Foo.class)` starts with, so navigation was
+  impossible without it. `Class.getName` / `getSimpleName` answer
+  from the descriptor.
+- **Real `android.os.Bundle`**: a new HLE object backed by a
+  `BTreeMap<String, StoredValue>` (String/int/long/boolean).
+  `putString`/`getString` (both overloads), `putInt`/`getInt`,
+  `putLong`/`getLong`, `putBoolean`/`getBoolean`, `containsKey`,
+  `remove`, `size`, `isEmpty`, and the copy constructor. Missing
+  keys and type mismatches answer with the caller's default, as
+  Android does; `putString(key, null)` removes the key. The
+  `onCreate(Bundle)` argument is a real empty Bundle now, not a
+  plain stub instance.
+- **Real `android.content.Intent` + `ComponentName`**: constructors
+  `()`, `(String)`, `(Context, Class)`, `(Intent)`; extras
+  `putExtra` (fluent) / `getStringExtra` / `getIntExtra` /
+  `getLongExtra` / `getBooleanExtra` / `hasExtra` / `getExtras` over
+  a real extras map; `setClass` / `setComponent` / `getComponent` /
+  `setAction` / `getAction`. `ComponentName` in its `(String,
+  String)`, `(Context, Class)` and `(Context, String)` forms.
+- **Activity navigation**: `startActivity` /
+  `startActivityForResult` cannot run DEX code from inside the HLE,
+  so the host records the intent (`HleHost::pending_start`) and
+  `AppRuntime::drain_navigation` honours it after the caller's
+  batch completes — the same point Android creates the target. The
+  launcher path and navigation share `enter_activity`
+  (instantiate → push stack record → `<init>` → `onCreate` with a
+  real Bundle). The stack parks each covered activity's content
+  view in its record; `Activity.finish()` (also drained) and the
+  host-side `AppRuntime::back()` (wasm `hle_back`, a "Back" button
+  in the demo) pop the top and restore the parked tree.
+  `getIntent()` returns the intent an activity was started with,
+  from a per-activity map in the host. The Context surface is
+  dispatched by name on context-ish receivers — javac refs those
+  methods through the *app* activity class (verified in the real
+  DEX: `Lcom/nekodroid/realnav/MainActivity;->startActivity`) — with
+  a receiver guard: navigation methods are only honoured on an
+  activity that is on the runtime's stack (or when no stack exists,
+  the bare-VM fixture case), so an app class defining its own
+  `finish()` keeps its DEX semantics.
+- **`Context`/`Resources` surface**: `getResources()` returns a
+  Resources handle whose `getString(int)`/`getText(int)` resolve
+  through the milestone-7 resource table; `Activity.getString(int)`
+  / `getText(int)` resolve directly; `getPackageName()` returns the
+  manifest package (the host learned it at load). An unresolvable
+  string ID yields an empty string where real Android would throw
+  `NotFoundException`.
+- **`SharedPreferences`, in-memory**: handles carry only the file
+  name; the store lives in the host (`prefs: name → key →
+  StoredValue`), shared by every activity for the whole
+  `AppRuntime` session and never persisted to disk. Getters take
+  caller defaults; `edit()` returns an Editor that stages
+  `put*`/`remove`/`clear` and applies them on `commit()` /
+  `apply()`, so an uncommitted edit is invisible — as on Android.
+- **Honest limits**: explicit intents only — an implicit
+  (action-only) intent halts the VM with an
+  `unsupported: implicit intent (action=…)` report, since there is
+  no package manager to resolve it against. Standard launch mode
+  only: every `startActivity` creates a new instance (`singleTop`,
+  `CLEAR_TOP` and other flags unmodelled). No lifecycle callbacks
+  beyond `onCreate`: a restored activity is not re-created and
+  receives no `onResume` — its parked view tree simply becomes
+  visible again. `startActivityForResult` starts the activity but
+  results are not delivered (`onActivityResult` is never called).
+  SharedPreferences are session-memory only.
+- **The fourth real APK** (`examples/real-nav/` →
+  `testdata/real-nav.apk`, 12,847 bytes): two activities, XML
+  layouts for both, same aapt2 → javac → d8 → zipalign → apksigner
+  pipeline, javac at `-source 8` (string concat is `StringBuilder`,
+  the listener an anonymous class — stated in the example README;
+  the invokedynamic shapes are real-modern's coverage). The new
+  test `real_nav_apk_navigates_with_extras_and_prefs` asserts the
+  arc step by step: launch renders `Pick a greeting` / `Go`; click
+  Go → DetailActivity shows `Hello from MainActivity` (the extra,
+  composed with `getString(R.string.sender_name)`) and `visits=1`;
+  `back()` restores the main screen; click again → a new detail
+  instance shows `visits=2` from the shared prefs store; `back()`
+  at the root is refused. Three new HLE unit tests cover Bundle
+  defaults/type mismatch, Intent component + extras, and Editor
+  staging/commit visibility. The three existing real-APK tests pass
+  unchanged.
+
+### Next (milestone 10 candidates)
+
+- Interface default methods; array component-type tracking for
+  `instance-of`/`check-cast`; `monitor-enter`/`exit`.
+- `startActivityForResult` result delivery (`setResult` +
+  `onActivityResult`) and lifecycle callbacks (`onResume`/`onPause`
+  on navigation) — the next layer of multi-screen fidelity.
+- `invoke-polymorphic` and `const-method-handle`/`const-method-type`
+  execution, if a real APK ever demands them here.
+- A broader widget/framework surface as real APKs demand it
+  (`Toast`, `AlertDialog`, menus, `getSystemService`), and
+  disk-persisted SharedPreferences if a session model ever wants
+  it.
+- Layout geometry/hints if a visual renderer ever replaces the
+  text one.

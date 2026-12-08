@@ -19,6 +19,9 @@ impl AppRuntime {
         // Share the resource table with the HLE host so
         // setContentView(int) can inflate layouts (milestone 7).
         vm.host.resources = apk.resources.clone();
+        // The package name backs Context.getPackageName() and
+        // ComponentName construction (milestone 9).
+        vm.host.package_name = apk.package_name.clone();
         Ok(Self { apk, vm })
     }
 
@@ -84,6 +87,12 @@ impl AppRuntime {
                 "no main/onCreate on {class}"
             )));
         }
+        // The entry method may have called startActivity (a splash
+        // screen pattern); honour it once its batch has run. For the
+        // frame-pushing paths above the batch runs in the caller's
+        // run_batch, which drains again — this call covers the
+        // launch_activity path, whose onCreate already ran.
+        self.drain_navigation();
         Ok(())
     }
 
@@ -95,6 +104,26 @@ impl AppRuntime {
             "launch: package={} activity={}",
             self.apk.package_name, dotted
         ));
+        self.enter_activity(class, None)
+    }
+
+    /// Instantiate an Activity class and dispatch its `onCreate` —
+    /// the shared body of the launcher path and `startActivity`
+    /// navigation (fork milestone 9). The instance is pushed onto
+    /// the activity stack first (parking the covered activity's
+    /// content view), its starting intent is registered for
+    /// `getIntent()`, its DEX constructor runs to completion, and
+    /// `onCreate` receives a real (empty) `android.os.Bundle`.
+    fn enter_activity(&mut self, class: &str, intent: Option<Value>) -> Result<()> {
+        let dotted = crate::android::hle::dotted_name(class);
+        // Navigation drains run after a completed batch, when the VM
+        // sits stopped (halted, no halt reason). Clear that benign
+        // stopped state so <clinit>'s internal step loop can run;
+        // an error halt (halt_reason set) never reaches here —
+        // drain_navigation refuses to resurrect it.
+        if self.vm.halt_reason.is_none() {
+            self.vm.halted = false;
+        }
         // Instantiating a class is an active use: run its <clinit>
         // (and its superclasses') before the constructor (milestone 8).
         self.vm.ensure_initialized(class)?;
@@ -102,6 +131,7 @@ impl AppRuntime {
             return Ok(());
         }
         let this = self.vm.host.alloc_instance(class.to_string());
+        self.vm.host.push_activity(this, intent);
         // Real Android instantiates an Activity by running its
         // constructor (milestone 6): when the DEX defines a no-arg
         // `<init>` on the activity class itself, execute it to
@@ -123,9 +153,10 @@ impl AppRuntime {
                 return Ok(());
             }
         }
-        // A Bundle stub object: a plain instance of android.os.Bundle;
-        // its HLE surface (getString etc.) is stubbed for now.
-        let bundle = self.vm.host.alloc_instance("Landroid/os/Bundle;".to_string());
+        // A real (empty) Bundle: since milestone 9 its getters and
+        // putters work, so an activity that reads its saved-state
+        // bundle gets Android's defaults, not a stub object.
+        let bundle = self.vm.host.alloc_bundle();
         self.vm.host.log_line(format!(
             "launch: calling {dotted}.onCreate(Bundle)"
         ));
@@ -136,11 +167,164 @@ impl AppRuntime {
             "V",
             &[this, bundle],
         ) {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                let _ = self.vm.run_batch(100_000)?;
+                Ok(())
+            }
             Err(_) => {
                 // Tolerate a no-arg onCreate (some hand-written code).
-                self.vm.call_resolved(class, "onCreate", &[], "V", &[this])
+                self.vm.call_resolved(class, "onCreate", &[], "V", &[this])?;
+                let _ = self.vm.run_batch(100_000)?;
+                Ok(())
             }
+        }
+    }
+
+    /// Process navigation requests the HLE recorded while DEX code
+    /// ran (fork milestone 9). `startActivity` cannot be honoured
+    /// inside `try_invoke` — HLE methods cannot run DEX code — so it
+    /// is drained here, after the caller's batch completes; that
+    /// also matches Android, where the target activity is created
+    /// after the caller's current callback returns. Each started
+    /// activity may itself navigate, so this loops until no request
+    /// is left (or the VM halts).
+    ///
+    /// Semantics, deliberately minimal and stated honestly:
+    /// - Explicit intents only. An implicit (action-only) intent
+    ///   halts the VM with an `unsupported: implicit intent` report —
+    ///   there is no package manager to resolve it against.
+    /// - `startActivity` always creates a *new* instance of the
+    ///   target (Android's standard launch mode); launch modes and
+    ///   flags (`singleTop`, `CLEAR_TOP`, …) are not modelled.
+    /// - `finish()` on the top activity pops it and restores the
+    ///   covered activity's parked content view; `finish()` on a
+    ///   covered activity just removes its record. Lifecycle
+    ///   callbacks beyond `onCreate` (`onResume`, `onPause`, …) are
+    ///   not dispatched — the covered activity's view tree simply
+    ///   becomes visible again.
+    fn drain_navigation(&mut self) {
+        // An error halt ends the story: do not resurrect the VM to
+        // honour a navigation request recorded before the fault.
+        if self.vm.halt_reason.is_some() {
+            self.vm.host.pending_start = None;
+            self.vm.host.pending_finish = None;
+            return;
+        }
+        loop {
+            if let Some(intent) = self.vm.host.pending_start.take() {
+                match self.vm.host.intent_target(intent) {
+                    Some(target) => {
+                        if self.apk.dex.class_def(&target).is_none()
+                            || !self.vm.class_is_a(&target, "Landroid/app/Activity;")
+                        {
+                            self.vm.host.log_line(format!(
+                                "startActivity: {} is not an Activity in this APK",
+                                crate::android::hle::dotted_name(&target)
+                            ));
+                            continue;
+                        }
+                        self.vm.host.log_line(format!(
+                            "startActivity: entering {}",
+                            crate::android::hle::dotted_name(&target)
+                        ));
+                        let _ = self.enter_activity(&target, Some(intent));
+                    }
+                    None => {
+                        let action = self
+                            .vm
+                            .host
+                            .intent_action(intent)
+                            .unwrap_or_else(|| "(no action)".to_string());
+                        self.vm.host.log_line(format!(
+                            "startActivity: implicit intent (action={action}) is not supported"
+                        ));
+                        self.vm.halted = true;
+                        self.vm.halt_reason = Some(format!(
+                            "unsupported: implicit intent (action={action})"
+                        ));
+                    }
+                }
+            } else if let Some(activity) = self.vm.host.pending_finish.take() {
+                self.finish_activity(activity);
+            } else {
+                break;
+            }
+            if self.vm.halt_reason.is_some() {
+                break;
+            }
+        }
+    }
+
+    /// Remove an activity from the stack after its `finish()` call
+    /// (fork milestone 9). When it was the top activity, the covered
+    /// activity's parked content view becomes visible again.
+    fn finish_activity(&mut self, activity: Value) {
+        let host = &mut self.vm.host;
+        let Some(pos) = host
+            .activity_stack
+            .iter()
+            .position(|s| s.activity == activity)
+        else {
+            host.log_line("finish: activity is not on the stack".to_string());
+            return;
+        };
+        let was_top = pos + 1 == host.activity_stack.len();
+        let state = host.activity_stack.remove(pos);
+        let dotted = host
+            .class_of(state.activity)
+            .map(|c| crate::android::hle::dotted_name(&c))
+            .unwrap_or_else(|| "?".to_string());
+        host.log_line(format!("finish: {dotted} finished"));
+        if was_top {
+            let restored = host
+                .activity_stack
+                .last()
+                .and_then(|s| s.content_view);
+            host.content_view = restored;
+            self.sync_canvas_to_content();
+        }
+    }
+
+    /// The Back button (fork milestone 9): finish the top activity
+    /// and restore the covered activity's parked content view.
+    /// Returns false at the root activity (Android would leave the
+    /// app; the runtime keeps the root on screen). The restored
+    /// activity is *not* re-created and gets no lifecycle callback —
+    /// its view tree is exactly the one it had when it was covered.
+    pub fn back(&mut self) -> bool {
+        let host = &mut self.vm.host;
+        if host.activity_stack.len() <= 1 {
+            host.log_line("back: already at the root activity".to_string());
+            return false;
+        }
+        let finished = host.activity_stack.pop().expect("stack len > 1");
+        let finished_name = host
+            .class_of(finished.activity)
+            .map(|c| crate::android::hle::dotted_name(&c))
+            .unwrap_or_else(|| "?".to_string());
+        let restored = host.activity_stack.last().and_then(|s| s.content_view);
+        host.content_view = restored;
+        let top_name = host
+            .activity_stack
+            .last()
+            .and_then(|s| host.class_of(s.activity))
+            .map(|c| crate::android::hle::dotted_name(&c))
+            .unwrap_or_else(|| "?".to_string());
+        host.log_line(format!(
+            "back: {finished_name} finished, returning to {top_name}"
+        ));
+        self.sync_canvas_to_content();
+        true
+    }
+
+    /// Repaint the canvas from the current content view (or clear it
+    /// when the visible activity has none). `refresh_content_text`
+    /// alone cannot express the "no view" case — it keeps the old
+    /// text — so navigation uses this.
+    fn sync_canvas_to_content(&mut self) {
+        match self.vm.host.content_view_text() {
+            Some(text) => self.vm.host.canvas_text = text,
+            None => self.vm.host.canvas_text.clear(),
         }
     }
 
@@ -216,6 +400,10 @@ impl AppRuntime {
                 .host
                 .log_line(format!("click: onClick halted: {reason}"));
         }
+        // The handler may have navigated (startActivity/finish):
+        // honour it now that the handler's batch has completed, then
+        // repaint from whichever activity ended up on top.
+        self.drain_navigation();
         self.vm.host.refresh_content_text();
         true
     }
@@ -249,7 +437,12 @@ impl AppRuntime {
     }
 
     pub fn run_batch(&mut self, n: u32) -> Result<u32> {
-        self.vm.run_batch(n)
+        let ran = self.vm.run_batch(n)?;
+        // Code that ran in this batch may have navigated; the new
+        // activity's onCreate runs as part of the drain, not counted
+        // in `ran`.
+        self.drain_navigation();
+        Ok(ran)
     }
 
     pub fn logs_text(&self) -> String {
@@ -908,6 +1101,112 @@ mod tests {
             Some("Tapped: Greeting from clinit #42!\nTap")
         );
         assert_eq!(rt.canvas_text(), "Tapped: Greeting from clinit #42!\nTap");
+    }
+
+    #[test]
+    fn real_nav_apk_navigates_with_extras_and_prefs() {
+        // Milestone 9: a fourth real-toolchain APK with two
+        // activities (examples/real-nav/). MainActivity's button
+        // builds an explicit Intent (const-class -> Intent.<init>)
+        // carrying a String extra composed via
+        // Context.getString(int); DetailActivity reads the extra via
+        // getIntent().getStringExtra and bumps a SharedPreferences
+        // visit counter. The arc under test: navigation, extras,
+        // back-stack restore, and a prefs store shared across
+        // activity instances.
+        let bytes = std::fs::read("testdata/real-nav.apk")
+            .expect("testdata/real-nav.apk (rebuild: examples/real-nav/build.sh)");
+        let mut rt = AppRuntime::load(&bytes).expect("load real nav apk");
+        assert_eq!(rt.apk.package_name, "com.nekodroid.realnav");
+        assert_eq!(
+            rt.apk.launcher_activity.as_deref(),
+            Some("Lcom/nekodroid/realnav/MainActivity;")
+        );
+
+        let res = rt.apk.resources.as_ref().expect("resources.arsc parsed");
+        let go_id = res.id_of("id", "go_button").expect("R.id.go_button") as i32;
+        let message_id = res.id_of("id", "message").expect("R.id.message") as i32;
+        let visits_id = res.id_of("id", "visits").expect("R.id.visits") as i32;
+        // Context.getString's backing store resolves the same table.
+        let sender_id = res
+            .id_of("string", "sender_name")
+            .expect("R.string.sender_name");
+        assert_eq!(res.string(sender_id).as_deref(), Some("MainActivity"));
+
+        // 1. Launch: the main screen renders from its XML layout.
+        rt.launch().expect("launch");
+        let _ = rt.run_batch(100_000).expect("run");
+        assert_eq!(rt.vm.halt_reason, None, "onCreate returns normally");
+        assert_eq!(
+            rt.vm.host.content_view_text().as_deref(),
+            Some("Pick a greeting\nGo"),
+            "logs were: {}",
+            rt.logs_text()
+        );
+        assert_eq!(rt.vm.host.activity_stack.len(), 1);
+
+        // 2. Tap Go: the click handler composes the extra and calls
+        // startActivity; the drain enters DetailActivity, whose
+        // onCreate shows the extra and the first visit count.
+        assert!(rt.click(go_id), "click dispatched; logs: {}", rt.logs_text());
+        assert_eq!(rt.vm.halt_reason, None, "navigation returns normally");
+        assert_eq!(
+            rt.view_text(message_id).as_deref(),
+            Some("Hello from MainActivity"),
+            "logs were: {}",
+            rt.logs_text()
+        );
+        assert_eq!(rt.view_text(visits_id).as_deref(), Some("visits=1"));
+        assert_eq!(
+            rt.vm.host.content_view_text().as_deref(),
+            Some("Hello from MainActivity\nvisits=1")
+        );
+        assert_eq!(rt.vm.host.activity_stack.len(), 2);
+
+        // 3. Back: MainActivity's parked view tree is restored
+        // exactly (the button still has its listener, as step 4
+        // proves); a second Back at the root is refused.
+        assert!(rt.back(), "back from detail");
+        assert_eq!(
+            rt.vm.host.content_view_text().as_deref(),
+            Some("Pick a greeting\nGo")
+        );
+        assert_eq!(rt.canvas_text(), "Pick a greeting\nGo");
+        assert_eq!(rt.vm.host.activity_stack.len(), 1);
+
+        // 4. Tap Go again: a NEW DetailActivity instance is created
+        // (standard launch mode), but the SharedPreferences store is
+        // shared, so the counter reaches 2.
+        assert!(rt.click(go_id), "second click; logs: {}", rt.logs_text());
+        assert_eq!(rt.vm.halt_reason, None);
+        assert_eq!(
+            rt.view_text(message_id).as_deref(),
+            Some("Hello from MainActivity")
+        );
+        assert_eq!(rt.view_text(visits_id).as_deref(), Some("visits=2"));
+        assert_eq!(
+            rt.vm.host.content_view_text().as_deref(),
+            Some("Hello from MainActivity\nvisits=2")
+        );
+
+        // 5. Back to the root; one more Back is refused and the main
+        // screen stays up.
+        assert!(rt.back(), "back from detail again");
+        assert!(!rt.back(), "back at the root is refused");
+        assert_eq!(
+            rt.vm.host.content_view_text().as_deref(),
+            Some("Pick a greeting\nGo")
+        );
+
+        let logs = rt.logs_text();
+        assert!(
+            logs.contains("startActivity: -> com.nekodroid.realnav.DetailActivity"),
+            "logs were: {logs}"
+        );
+        assert!(
+            logs.contains("back: com.nekodroid.realnav.DetailActivity finished, returning to com.nekodroid.realnav.MainActivity"),
+            "logs were: {logs}"
+        );
     }
 
     #[test]

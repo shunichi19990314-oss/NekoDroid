@@ -2,7 +2,28 @@
 
 NekoDroid's browser APK path is a constrained HLE Dalvik runner. It is not full Android.
 
-## Supported now (Milestone 8)
+## Supported now (Milestone 9)
+
+| APK | Notes |
+|-----|--------|
+| `testdata/real-nav.apk` | **A fourth real APK built with the Android SDK toolchain** (sources in `examples/real-nav/`; javac at `-source 8`, stated in its README). The first **two-activity** app: `MainActivity`'s button composes `"Hello from " + getString(R.string.sender_name)`, puts it into an explicit `Intent` (`const-class` → `Intent.<init>(Context, Class)`) and calls `startActivity`; `DetailActivity` shows the extra via `getIntent().getStringExtra(...)` and a **SharedPreferences** visit counter. Launch renders `Pick a greeting` / `Go`; click → `Hello from MainActivity` / `visits=1`; Back restores the main screen; click again → `visits=2`. Verified by the Rust test `real_nav_apk_navigates_with_extras_and_prefs` |
+
+Milestone 9 adds the multi-screen layer: `const-class` (previously
+an unimplemented-opcode halt) producing real `java.lang.Class`
+objects; a real `android.os.Bundle` (typed put/get with Android's
+default semantics — also the `onCreate` argument now); real
+`Intent` extras and `ComponentName`; an activity stack with
+`startActivity` (explicit intents only — implicit intents halt with
+an `unsupported` report), `finish()`, host-side Back, and parked
+content views for covered activities; `Context.getResources()` /
+`getString(int)` resolving through the resource table; and
+in-memory `SharedPreferences` (per-name stores shared across
+activities for the session, staged `Editor` mutations applied on
+`commit()`/`apply()`). Honest limits: standard launch mode only,
+no lifecycle callbacks beyond `onCreate`, no `onActivityResult`
+delivery, preferences never persisted to disk.
+
+## Supported before (Milestone 8)
 
 | APK | Notes |
 |-----|--------|
@@ -86,20 +107,21 @@ minimal real view surface (`TextView` text, `ViewGroup.addView`,
 Stubbed at milestone 5, honestly: `setContentView(int)` (no XML
 layout inflation), `findViewById` (returned null) and click delivery
 (listener recorded, never invoked) — all three were implemented for
-real in milestone 7 (top of this page). Still stubbed: `Bundle`
-contents and cosmetic view setters. Interface default methods are
-not modelled.
+real in milestone 7, and `Bundle` contents in milestone 9 (top of
+this page). Still stubbed: cosmetic view setters. Interface default
+methods are not modelled.
 
 ## Requirements for a fixture APK
 
-- One `classes.dex` (no multidex)
+- Single- or multi-dex (`classes.dex` + `classesN.dex`, merged by the loader since milestone 8)
 - No JNI / `.so` libraries
 - Entry: a launcher activity (binary AXML manifest with MAIN/LAUNCHER) that is an `Activity` subclass with `onCreate(Bundle)`, or a static `main` / no-arg `onCreate` on a findable class
 - Uses only MVP Dalvik opcodes listed in `OPCODE_MVP.md`
-- Framework calls limited to stubbed HLE methods (`Log`, `println`, the view surface — `TextView`/`Button`/`EditText`/`LinearLayout`/`ViewGroup`, `Activity.setContentView` in both overloads, `findViewById`, click listeners — and the `java.lang` string family: `String`, `StringBuilder`/`StringBuffer`, `CharSequence`); XML layouts are inflated from `resources.arsc` + compiled `res/layout/*.xml`
+- Framework calls limited to the HLE surface (`Log`, `println`, the view surface — `TextView`/`Button`/`EditText`/`LinearLayout`/`ViewGroup`, `Activity.setContentView` in both overloads, `findViewById`, click listeners — the `java.lang` string family: `String`, `StringBuilder`/`StringBuffer`, `CharSequence` — and, since milestone 9, `Bundle`, explicit `Intent`s + extras, activity navigation, `Resources.getString`, and in-memory `SharedPreferences`); XML layouts are inflated from `resources.arsc` + compiled `res/layout/*.xml`
 
 ## Not supported
 
 - Play Store apps in general
-- Multidex, Google Play Services, Binder-heavy apps
+- Google Play Services, Binder-heavy apps
+- Implicit intents, `startActivityForResult` results, lifecycle callbacks beyond `onCreate`
 - Full ART JIT/AOT, SurfaceFlinger, zygote

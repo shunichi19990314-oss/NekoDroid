@@ -27,6 +27,7 @@ import init, {
   hle_logs,
   hle_content_text,
   hle_click,
+  hle_back,
   run_dalvik_batch,
   get_dalvik_logs,
   get_apk_info,
@@ -1376,6 +1377,23 @@ async function main() {
         );
       });
       apkBody.appendChild(tap);
+      // Milestone 9: activity navigation. When the app starts a
+      // second activity (startActivity), the stage shows the new
+      // screen; "Back" finishes it and restores the covered one.
+      const back = document.createElement('button');
+      back.type = 'button';
+      back.textContent = 'Back';
+      back.style.cssText = 'margin: 0 12px 12px 0; padding: 6px 14px; cursor: pointer;';
+      back.addEventListener('click', () => {
+        const ok = hle_back();
+        apkLogcat.textContent = hle_logs() || '(no logcat)';
+        pre.textContent = hle_content_text() || '(app set no content view)';
+        addLog(
+          ok ? 'Back: returned to the previous activity (HLE)' : 'Back: already at the root activity',
+          ok ? 'success' : 'system',
+        );
+      });
+      apkBody.appendChild(back);
       addLog(
         launched ? `Running ${name} (HLE launch path)` : `HLE launch failed for ${name}`,
         launched ? 'success' : 'system',

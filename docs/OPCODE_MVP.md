@@ -99,14 +99,85 @@ bootstraps (call-site and method-handle tables parsed via the DEX
 map list; other bootstraps halt with a report naming them),
 `<clinit>` execution on first active use (with `static_values`
 applied first), and multidex (`classesN.dex` merged into one
-index-remapped table space). Still missing (milestone 9 candidates):
-`Intent` + a second Activity (startActivity, intent extras),
-interface default methods, array component-type tracking for
-`instance-of`/`check-cast`, `monitor-enter`/`exit`,
-`invoke-polymorphic`, `const-method-handle`/`const-method-type`
-execution, layout geometry (the inflater is text-only: no
-measurement, no `layout_weight`, hints not rendered),
-`Resources.getString` / `Context` services / `Bundle` contents, and
-the broader framework surface real apps touch in `onCreate`.
+index-remapped table space).
+
+Fork milestone 9 additions (multi-screen apps: Intent, Bundle,
+navigation, SharedPreferences):
+
+- [x] **`const-class` (0x1c)**: produces a real `java.lang.Class`
+  object holding the type descriptor. (It previously fell into the
+  unimplemented-opcode halt — and it is the instruction every
+  `new Intent(ctx, Foo.class)` starts with.) A class literal does
+  not trigger `<clinit>`, per the ART rule. `Class.getName` /
+  `getSimpleName` answer from the descriptor.
+- [x] **Real `android.os.Bundle`**: backed by a key→value map
+  (`StoredValue`: String/int/long/boolean). `putString` / `getString`
+  (both overloads), `putInt` / `getInt`, `putLong` / `getLong`,
+  `putBoolean` / `getBoolean`, `containsKey`, `remove`, `size`,
+  `isEmpty`, plus the copy constructor. Missing keys and type
+  mismatches answer with the caller's default, as Android does. The
+  `onCreate` argument is a real empty Bundle since this milestone.
+- [x] **Real `android.content.Intent` + `ComponentName`**: `<init>`
+  in the `()`, `(String)`, `(Context, Class)` and `(Intent)` forms;
+  `putExtra` / `getStringExtra` / `getIntExtra` / `getLongExtra` /
+  `getBooleanExtra` / `hasExtra` / `getExtras` over a real extras
+  map (String/int/long/boolean extras); `setClass` / `setComponent`
+  / `getComponent` / `setAction` / `getAction`. `ComponentName`
+  constructors in the `(String, String)`, `(Context, Class)` and
+  `(Context, String)` forms.
+- [x] **Activity navigation**: `Activity.startActivity` /
+  `startActivityForResult` record the intent in the HLE host (HLE
+  methods cannot run DEX code); `AppRuntime` drains the request
+  after the caller's batch completes — the same point Android
+  creates the target — and enters it through the normal
+  instantiate → `<init>` → `onCreate` path. An activity stack parks
+  each covered activity's content view; `Activity.finish()` and the
+  host-side `AppRuntime::back()` (wasm `hle_back`, "Back" button in
+  the demo) pop it and restore the parked tree. `getIntent()`
+  returns the intent the activity was started with. **Honest
+  limits**: explicit intents only (an implicit intent halts the VM
+  with an `unsupported: implicit intent` report — there is no
+  package manager to resolve it); standard launch mode only (every
+  start creates a new instance; `singleTop` / flags unmodelled); no
+  lifecycle callbacks beyond `onCreate` (a restored activity is not
+  re-created and gets no `onResume` — its parked view tree simply
+  becomes visible again); `startActivityForResult` results are not
+  delivered (`onActivityResult` is not called).
+- [x] **`Context`/`Resources` surface**: `Context.getResources()`
+  returns a Resources handle whose `getString(int)` / `getText(int)`
+  resolve through the milestone-7 resource table;
+  `Activity.getString(int)` / `getText(int)` do the same directly;
+  `getPackageName()` returns the manifest package. An unresolvable
+  string ID yields an empty string (real Android throws
+  `NotFoundException`).
+- [x] **`SharedPreferences`, in-memory**: `getSharedPreferences`
+  returns a handle whose store lives in the HLE host, keyed by file
+  name and shared by every activity for the whole `AppRuntime`
+  session (never persisted to disk). `getString` / `getInt` /
+  `getLong` / `getBoolean` / `contains` with caller defaults;
+  `edit()` returns an Editor that stages `put*` / `remove` /
+  `clear` and applies them on `commit()` / `apply()`.
+- [x] **Fourth real-toolchain proof**: `testdata/real-nav.apk`
+  (sources in `examples/real-nav/`, same aapt2 → javac → d8 →
+  zipalign → apksigner pipeline; javac at `-source 8`, stated in
+  its README). Two activities: `MainActivity`'s button composes
+  `"Hello from " + getString(R.string.sender_name)`, puts it in an
+  explicit intent and starts `DetailActivity`, which displays the
+  extra and a `SharedPreferences` visit counter. The Rust test
+  `real_nav_apk_navigates_with_extras_and_prefs` asserts the arc:
+  launch renders `Pick a greeting` / `Go`; click → detail shows
+  `Hello from MainActivity` and `visits=1`; Back restores the main
+  screen; click again → `visits=2`; Back at the root is refused.
+
+Still missing (milestone 10 candidates): interface default methods,
+array component-type tracking for `instance-of`/`check-cast`,
+`monitor-enter`/`exit`, `invoke-polymorphic`,
+`const-method-handle`/`const-method-type` execution, layout
+geometry (the inflater is text-only: no measurement, no
+`layout_weight`, hints not rendered), `startActivityForResult`
+result delivery, implicit-intent resolution, lifecycle callbacks
+beyond `onCreate`, persistent (disk-backed) SharedPreferences, and
+the broader framework surface real apps touch (`Toast`, dialogs,
+`getSystemService`, menus, …).
 
 Unimplemented opcodes log op+pc and halt the VM cleanly.

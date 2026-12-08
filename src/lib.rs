@@ -726,6 +726,25 @@ pub fn hle_click(view_id: i32) -> bool {
     })
 }
 
+/// Press Back in the HLE session (milestone 9): finish the top
+/// activity and restore the covered activity's view tree. Returns
+/// false at the root activity. Inspect `hle_logs` and
+/// `hle_content_text` for the outcome.
+#[wasm_bindgen]
+pub fn hle_back() -> bool {
+    HLE_RT.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        match borrow.as_mut() {
+            Some(rt) => {
+                let ok = rt.back();
+                log(&format!("HLE back() went_back={ok}"));
+                ok
+            }
+            None => false,
+        }
+    })
+}
+
 /// Simulate typing into the HLE session's view with the given
 /// resource ID (an `EditText`): replaces its text (milestone 7).
 #[wasm_bindgen]

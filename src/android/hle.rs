@@ -26,6 +26,61 @@ pub struct HleHost {
     /// inflation (`setContentView(int)`) reads from here; `None` for
     /// dex-only fixtures, where the int overload stays a no-op.
     pub resources: Option<std::rc::Rc<crate::android::res::Resources>>,
+    /// The loaded APK's package name (fork milestone 9), set by
+    /// `AppRuntime::load`; backs `Context.getPackageName()` and
+    /// `ComponentName` construction. Empty for dex-only fixtures.
+    pub package_name: String,
+    /// The activity stack (fork milestone 9): one record per started
+    /// activity, bottom first. The top record's activity is the one
+    /// on screen; `content_view` always holds *its* view tree, and a
+    /// covered activity's tree is parked in its record until it is
+    /// uncovered again (`AppRuntime::back` / `finish`).
+    pub activity_stack: Vec<ActivityState>,
+    /// The `Intent` each activity was started with, keyed by the
+    /// activity object's index — the backing store of
+    /// `Activity.getIntent()` (fork milestone 9).
+    pub activity_intents: std::collections::HashMap<u32, Value>,
+    /// A `startActivity` request recorded by the HLE (fork milestone
+    /// 9): the Intent object to start. HLE methods cannot run DEX
+    /// code, so the runtime drains this after the current host entry
+    /// point's batch completes (`AppRuntime::drain_navigation`) —
+    /// which is also how Android behaves: the new activity is created
+    /// after the caller's current callback returns.
+    pub pending_start: Option<Value>,
+    /// A `finish()` request recorded by the HLE (fork milestone 9):
+    /// the activity object to finish. Drained like `pending_start`.
+    pub pending_finish: Option<Value>,
+    /// SharedPreferences stores (fork milestone 9), keyed by the
+    /// preferences file name, then by key. In-memory only: the maps
+    /// live as long as the `AppRuntime` session and are shared by
+    /// every activity in it, which is what makes a visit counter
+    /// survive navigation. Nothing is persisted to disk.
+    pub prefs: std::collections::HashMap<String, std::collections::BTreeMap<String, StoredValue>>,
+}
+
+/// One entry of the activity stack (fork milestone 9).
+#[derive(Debug, Clone)]
+pub struct ActivityState {
+    /// The activity instance.
+    pub activity: Value,
+    /// The intent it was started with (`None` for the launcher).
+    pub intent: Option<Value>,
+    /// Its content view tree, parked while another activity covers
+    /// it. `None` while it is the top activity — then the live tree
+    /// is `HleHost::content_view`.
+    pub content_view: Option<Value>,
+}
+
+/// A typed value stored in a `Bundle`, an `Intent`'s extras, or a
+/// SharedPreferences file (fork milestone 9). The four shapes the
+/// milestone-9 surface moves around; a getter for the wrong shape
+/// answers with the caller's default, as Android's `Bundle` does.
+#[derive(Debug, Clone, PartialEq)]
+pub enum StoredValue {
+    Str(String),
+    Int(i32),
+    Long(i64),
+    Bool(bool),
 }
 
 #[derive(Debug, Clone)]
@@ -67,6 +122,42 @@ pub enum HleObject {
     /// the SAM on it is dispatched by the VM to `impl_method` with
     /// `captured` prepended (see `LambdaInfo`).
     Lambda(LambdaInfo),
+    /// A `java.lang.Class` object (fork milestone 9): the type a
+    /// `const-class` instruction loaded, as a descriptor. Exists so
+    /// `new Intent(context, DetailActivity.class)` and
+    /// `Intent.setClass` can read the target class back.
+    Class(String),
+    /// A real `android.os.Bundle` (fork milestone 9): a key→value
+    /// map with Android's typed getters and default semantics.
+    Bundle(std::collections::BTreeMap<String, StoredValue>),
+    /// A real `android.content.Intent` (fork milestone 9): an
+    /// explicit target component (a class descriptor) or an action
+    /// (implicit — recorded, but navigation rejects it), plus the
+    /// extras map. `putExtra` / `get*Extra` operate on `extras`.
+    Intent {
+        component: Option<String>,
+        action: Option<String>,
+        extras: std::collections::BTreeMap<String, StoredValue>,
+    },
+    /// An `android.content.ComponentName` (fork milestone 9):
+    /// package + dotted class name, the shape Android stores.
+    ComponentName { pkg: String, cls: String },
+    /// An `android.content.res.Resources` handle (fork milestone 9).
+    /// Carries no state of its own: `getString` resolves through the
+    /// host's resource table (`HleHost::resources`).
+    AndroidResources,
+    /// An `android.content.SharedPreferences` handle (fork milestone
+    /// 9): just the file name; the data lives in `HleHost::prefs`,
+    /// shared across activities for the whole session.
+    SharedPreferences { name: String },
+    /// A `SharedPreferences.Editor` (fork milestone 9): mutations
+    /// are staged here (`None` = removal) and only reach
+    /// `HleHost::prefs` on `commit()` / `apply()`, like Android.
+    PrefsEditor {
+        name: String,
+        clear: bool,
+        staged: std::collections::BTreeMap<String, Option<StoredValue>>,
+    },
     Null,
 }
 
@@ -197,6 +288,21 @@ impl HleHost {
             HleObject::StringBuilder(_) => Some("Ljava/lang/StringBuilder;".to_string()),
             // A lambda's runtime class is its functional interface.
             HleObject::Lambda(info) => Some(info.iface.clone()),
+            HleObject::Class(_) => Some("Ljava/lang/Class;".to_string()),
+            HleObject::Bundle(_) => Some("Landroid/os/Bundle;".to_string()),
+            HleObject::Intent { .. } => Some("Landroid/content/Intent;".to_string()),
+            HleObject::ComponentName { .. } => {
+                Some("Landroid/content/ComponentName;".to_string())
+            }
+            HleObject::AndroidResources => {
+                Some("Landroid/content/res/Resources;".to_string())
+            }
+            HleObject::SharedPreferences { .. } => {
+                Some("Landroid/content/SharedPreferences;".to_string())
+            }
+            HleObject::PrefsEditor { .. } => {
+                Some("Landroid/content/SharedPreferences$Editor;".to_string())
+            }
             _ => None,
         }
     }
@@ -212,6 +318,158 @@ impl HleHost {
         match &self.objects[self.obj_slot(v)?] {
             HleObject::Lambda(info) => Some(info.clone()),
             _ => None,
+        }
+    }
+
+    /// The object index behind a reference value — the key under
+    /// which per-object side tables (`activity_intents`) are stored.
+    fn obj_key(&self, v: Value) -> Option<u32> {
+        match v {
+            Value::Obj(i) if i > 0 => Some(i),
+            _ => None,
+        }
+    }
+
+    /// Allocate a `java.lang.Class` object for a type descriptor
+    /// (what `const-class` produces, fork milestone 9).
+    pub fn alloc_class(&mut self, descriptor: String) -> Value {
+        self.objects.push(HleObject::Class(descriptor));
+        Value::Obj(self.objects.len() as u32)
+    }
+
+    /// The type descriptor a Class object represents, if `v` is one.
+    pub fn class_descriptor(&self, v: Value) -> Option<String> {
+        match &self.objects[self.obj_slot(v)?] {
+            HleObject::Class(desc) => Some(desc.clone()),
+            _ => None,
+        }
+    }
+
+    /// Allocate an empty `android.os.Bundle` object.
+    pub fn alloc_bundle(&mut self) -> Value {
+        self.alloc_bundle_with(std::collections::BTreeMap::new())
+    }
+
+    /// Allocate a Bundle pre-filled with the given entries.
+    pub fn alloc_bundle_with(
+        &mut self,
+        map: std::collections::BTreeMap<String, StoredValue>,
+    ) -> Value {
+        self.objects.push(HleObject::Bundle(map));
+        Value::Obj(self.objects.len() as u32)
+    }
+
+    /// Convert a fresh `new-instance` allocation for a framework
+    /// value class (Bundle / Intent / ComponentName) into the real
+    /// HLE object, if it is still a plain instance of that class.
+    /// Returns false when `v` is not such an instance.
+    fn convert_fresh_instance(&mut self, v: Value, replacement: HleObject) -> bool {
+        let Some(slot) = self.obj_slot(v) else {
+            return false;
+        };
+        if matches!(self.objects[slot], HleObject::Instance { .. }) {
+            self.objects[slot] = replacement;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Read one entry of a Bundle object, cloned.
+    pub fn bundle_get(&self, v: Value, key: &str) -> Option<StoredValue> {
+        match &self.objects[self.obj_slot(v)?] {
+            HleObject::Bundle(map) => map.get(key).cloned(),
+            _ => None,
+        }
+    }
+
+    /// Write one entry of a Bundle object (`None` removes the key).
+    /// False when `v` is not a Bundle object.
+    pub fn bundle_put(&mut self, v: Value, key: &str, val: Option<StoredValue>) -> bool {
+        let Some(slot) = self.obj_slot(v) else {
+            return false;
+        };
+        match &mut self.objects[slot] {
+            HleObject::Bundle(map) => {
+                match val {
+                    Some(sv) => {
+                        map.insert(key.to_string(), sv);
+                    }
+                    None => {
+                        map.remove(key);
+                    }
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Allocate an `android.content.Intent` object.
+    pub fn alloc_intent(&mut self, component: Option<String>, action: Option<String>) -> Value {
+        self.objects.push(HleObject::Intent {
+            component,
+            action,
+            extras: std::collections::BTreeMap::new(),
+        });
+        Value::Obj(self.objects.len() as u32)
+    }
+
+    /// The explicit target class (a descriptor) of an Intent object,
+    /// if it has one. Implicit (action-only) intents return `None`.
+    pub fn intent_target(&self, v: Value) -> Option<String> {
+        match &self.objects[self.obj_slot(v)?] {
+            HleObject::Intent { component, .. } => component.clone(),
+            _ => None,
+        }
+    }
+
+    /// The action of an Intent object, if it has one.
+    pub fn intent_action(&self, v: Value) -> Option<String> {
+        match &self.objects[self.obj_slot(v)?] {
+            HleObject::Intent { action, .. } => action.clone(),
+            _ => None,
+        }
+    }
+
+    /// Allocate an `android.content.ComponentName` object.
+    pub fn alloc_component_name(&mut self, pkg: String, cls: String) -> Value {
+        self.objects.push(HleObject::ComponentName { pkg, cls });
+        Value::Obj(self.objects.len() as u32)
+    }
+
+    /// Record the intent an activity was started with (the backing
+    /// store of `Activity.getIntent()`).
+    pub fn set_activity_intent(&mut self, activity: Value, intent: Value) {
+        if let Some(key) = self.obj_key(activity) {
+            self.activity_intents.insert(key, intent);
+        }
+    }
+
+    /// The intent an activity was started with, if any.
+    pub fn activity_intent(&self, activity: Value) -> Option<Value> {
+        self.activity_intents
+            .get(&self.obj_key(activity)?)
+            .copied()
+    }
+
+    /// Push an activity onto the activity stack (fork milestone 9):
+    /// the currently displayed activity's content view is parked in
+    /// its stack record, the new activity becomes the top with no
+    /// content view yet, and its starting intent is registered for
+    /// `getIntent()`.
+    pub fn push_activity(&mut self, activity: Value, intent: Option<Value>) {
+        if let Some(top) = self.activity_stack.last_mut() {
+            top.content_view = self.content_view;
+        }
+        self.activity_stack.push(ActivityState {
+            activity,
+            intent,
+            content_view: None,
+        });
+        self.content_view = None;
+        if let Some(intent) = intent {
+            self.set_activity_intent(activity, intent);
         }
     }
 
@@ -610,6 +868,24 @@ impl HleHost {
                     HleObject::Lambda(info) => {
                         format!("{}@{:x}", dotted_name(&info.iface), slot + 1)
                     }
+                    HleObject::Class(desc) => format!("class {}", dotted_name(desc)),
+                    HleObject::Bundle(map) => format!("Bundle[{}]", map.len()),
+                    HleObject::Intent { component, .. } => match component {
+                        Some(c) => format!("Intent -> {}", dotted_name(c)),
+                        None => "Intent (implicit)".to_string(),
+                    },
+                    HleObject::ComponentName { pkg, cls } => {
+                        format!("ComponentInfo{{{pkg}/{cls}}}")
+                    }
+                    HleObject::AndroidResources => {
+                        format!("android.content.res.Resources@{:x}", slot + 1)
+                    }
+                    HleObject::SharedPreferences { name } => {
+                        format!("SharedPreferences[{name}]@{:x}", slot + 1)
+                    }
+                    HleObject::PrefsEditor { name, .. } => {
+                        format!("SharedPreferences$Editor[{name}]@{:x}", slot + 1)
+                    }
                     HleObject::Null => "null".to_string(),
                 },
                 None => "null".to_string(),
@@ -782,6 +1058,15 @@ impl HleHost {
             return Some(v);
         }
 
+        // Framework value/navigation surface (milestone 9): Bundle,
+        // Intent, ComponentName, Resources, SharedPreferences and the
+        // Context/Activity navigation methods. Must run before the
+        // generic <init> stub below — Bundle/Intent/ComponentName
+        // constructors convert the fresh instance into a real object.
+        if let Some(v) = self.try_invoke_framework(method, args) {
+            return Some(v);
+        }
+
         // View constructors (milestone 5): convert the fresh instance
         // into a view object so the widget surface below can see it.
         // Must run before the generic <init> stub.
@@ -846,6 +1131,731 @@ impl HleHost {
         }
 
         None
+    }
+
+    /// The framework value/navigation surface (fork milestone 9):
+    /// real `Bundle`, `Intent`, `ComponentName`, `Resources`,
+    /// `SharedPreferences`, and the `Context`/`Activity` methods
+    /// multi-screen apps touch first (`startActivity`, `finish`,
+    /// `getIntent`, `getResources`, `getString`, `getPackageName`,
+    /// `getSharedPreferences`). Dispatch is by method-reference class
+    /// for the value classes, and by name + receiver for the Context
+    /// surface (javac refs those through `Activity`/`Context`/
+    /// `ContextWrapper`, and the receiver is what identifies them).
+    fn try_invoke_framework(&mut self, method: &MethodId, args: &[Value]) -> Option<Value> {
+        match method.class.as_str() {
+            "Landroid/os/Bundle;" => return self.try_invoke_bundle(method, args),
+            "Landroid/content/Intent;" => return self.try_invoke_intent(method, args),
+            "Landroid/content/ComponentName;" => {
+                return self.try_invoke_component_name(method, args)
+            }
+            "Landroid/content/res/Resources;" => {
+                return self.try_invoke_resources(method, args)
+            }
+            "Landroid/content/SharedPreferences;" => {
+                return self.try_invoke_prefs(method, args)
+            }
+            "Landroid/content/SharedPreferences$Editor;" => {
+                return self.try_invoke_prefs_editor(method, args)
+            }
+            "Ljava/lang/Class;" => return self.try_invoke_class(method, args),
+            _ => {}
+        }
+        self.try_invoke_context(method, args)
+    }
+
+    /// Slot of `v` as a Bundle object, converting a not-yet-
+    /// constructed `android.os.Bundle` instance on first use.
+    fn as_bundle(&mut self, v: Value) -> Option<usize> {
+        let slot = self.obj_slot(v)?;
+        match &self.objects[slot] {
+            HleObject::Bundle(_) => Some(slot),
+            HleObject::Instance { class, .. } if class == "Landroid/os/Bundle;" => {
+                self.objects[slot] =
+                    HleObject::Bundle(std::collections::BTreeMap::new());
+                Some(slot)
+            }
+            _ => None,
+        }
+    }
+
+    /// Slot of `v` as an Intent object (same lazy conversion).
+    fn as_intent(&mut self, v: Value) -> Option<usize> {
+        let slot = self.obj_slot(v)?;
+        match &self.objects[slot] {
+            HleObject::Intent { .. } => Some(slot),
+            HleObject::Instance { class, .. } if class == "Landroid/content/Intent;" => {
+                self.objects[slot] = HleObject::Intent {
+                    component: None,
+                    action: None,
+                    extras: std::collections::BTreeMap::new(),
+                };
+                Some(slot)
+            }
+            _ => None,
+        }
+    }
+
+    /// `android.os.Bundle` (fork milestone 9): a real key→value map.
+    /// Typed getters answer with the stored value when the shape
+    /// matches and with the caller's default otherwise — Android's
+    /// own behaviour for missing keys and (in modern releases) for
+    /// type mismatches. `putString(key, null)` removes the key,
+    /// which is observationally identical through these getters.
+    fn try_invoke_bundle(&mut self, method: &MethodId, args: &[Value]) -> Option<Value> {
+        let recv = *args.first()?;
+        let name = method.name.as_str();
+        let params = &method.proto.parameters;
+
+        if name == "<init>" {
+            let initial = if params.first().map(|s| s.as_str())
+                == Some("Landroid/os/Bundle;")
+            {
+                match args.get(1).and_then(|v| self.obj_slot(*v)) {
+                    Some(s) => match &self.objects[s] {
+                        HleObject::Bundle(map) => map.clone(),
+                        _ => std::collections::BTreeMap::new(),
+                    },
+                    None => std::collections::BTreeMap::new(),
+                }
+            } else {
+                std::collections::BTreeMap::new()
+            };
+            return if self.convert_fresh_instance(recv, HleObject::Bundle(initial)) {
+                Some(Value::Int(0))
+            } else {
+                None
+            };
+        }
+
+        let slot = self.as_bundle(recv)?;
+        let map_len = match &self.objects[slot] {
+            HleObject::Bundle(map) => map.len() as i32,
+            _ => unreachable!(),
+        };
+        match name {
+            "size" => Some(Value::Int(map_len)),
+            "isEmpty" => Some(Value::Int(if map_len == 0 { 1 } else { 0 })),
+            "containsKey" => {
+                let key = self.string_content(*args.get(1)?)?;
+                let has = match &self.objects[slot] {
+                    HleObject::Bundle(map) => map.contains_key(&key),
+                    _ => false,
+                };
+                Some(Value::Int(if has { 1 } else { 0 }))
+            }
+            "remove" => {
+                let key = self.string_content(*args.get(1)?)?;
+                self.bundle_put(recv, &key, None);
+                Some(Value::Int(0))
+            }
+            "putString" => {
+                let key = self.string_content(*args.get(1)?)?;
+                let val = args
+                    .get(2)
+                    .and_then(|v| self.string_content(*v))
+                    .map(StoredValue::Str);
+                self.bundle_put(recv, &key, val);
+                Some(Value::Int(0))
+            }
+            "getString" => {
+                let key = self.string_content(*args.get(1)?)?;
+                match self.bundle_get(recv, &key) {
+                    Some(StoredValue::Str(s)) => Some(self.alloc_string(s)),
+                    // The two-arg overload's default is the second
+                    // argument itself (a String object or null).
+                    _ if params.len() > 1 => Some(*args.get(2)?),
+                    _ => Some(Value::Obj(0)),
+                }
+            }
+            "putInt" => {
+                let key = self.string_content(*args.get(1)?)?;
+                let val = args.get(2)?.as_int();
+                self.bundle_put(recv, &key, Some(StoredValue::Int(val)));
+                Some(Value::Int(0))
+            }
+            "getInt" => {
+                let key = self.string_content(*args.get(1)?)?;
+                let def = if params.len() > 1 {
+                    args.get(2)?.as_int()
+                } else {
+                    0
+                };
+                match self.bundle_get(recv, &key) {
+                    Some(StoredValue::Int(n)) => Some(Value::Int(n)),
+                    _ => Some(Value::Int(def)),
+                }
+            }
+            "putLong" => {
+                let key = self.string_content(*args.get(1)?)?;
+                let val = wide_pair(args, 2);
+                self.bundle_put(recv, &key, Some(StoredValue::Long(val)));
+                Some(Value::Int(0))
+            }
+            "getLong" => {
+                let key = self.string_content(*args.get(1)?)?;
+                let def = if params.len() > 1 {
+                    wide_pair(args, 2)
+                } else {
+                    0
+                };
+                match self.bundle_get(recv, &key) {
+                    Some(StoredValue::Long(n)) => Some(Value::Wide(n)),
+                    _ => Some(Value::Wide(def)),
+                }
+            }
+            "putBoolean" => {
+                let key = self.string_content(*args.get(1)?)?;
+                let val = args.get(2)?.as_int() != 0;
+                self.bundle_put(recv, &key, Some(StoredValue::Bool(val)));
+                Some(Value::Int(0))
+            }
+            "getBoolean" => {
+                let key = self.string_content(*args.get(1)?)?;
+                let def = if params.len() > 1 {
+                    args.get(2)?.as_int() != 0
+                } else {
+                    false
+                };
+                match self.bundle_get(recv, &key) {
+                    Some(StoredValue::Bool(b)) => {
+                        Some(Value::Int(if b { 1 } else { 0 }))
+                    }
+                    _ => Some(Value::Int(if def { 1 } else { 0 })),
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// `android.content.Intent` (fork milestone 9). Explicit intents
+    /// carry a target component; implicit (action-only) intents are
+    /// recorded faithfully but the runtime refuses to navigate with
+    /// them (see `AppRuntime::drain_navigation`).
+    fn try_invoke_intent(&mut self, method: &MethodId, args: &[Value]) -> Option<Value> {
+        let recv = *args.first()?;
+        let name = method.name.as_str();
+        let params = &method.proto.parameters;
+
+        if name == "<init>" {
+            let mut component: Option<String> = None;
+            let mut action: Option<String> = None;
+            let mut extras = std::collections::BTreeMap::new();
+            match params.first().map(|s| s.as_str()) {
+                None => {}
+                Some("Ljava/lang/String;") => {
+                    action = args.get(1).and_then(|v| self.string_content(*v));
+                }
+                Some("Landroid/content/Context;") => {
+                    component = args.get(2).and_then(|v| self.class_descriptor(*v));
+                }
+                Some("Landroid/content/Intent;") => {
+                    if let Some(s) = args.get(1).and_then(|v| self.obj_slot(*v)) {
+                        if let HleObject::Intent {
+                            component: c,
+                            action: a,
+                            extras: e,
+                        } = &self.objects[s]
+                        {
+                            component = c.clone();
+                            action = a.clone();
+                            extras = e.clone();
+                        }
+                    }
+                }
+                _ => return None,
+            }
+            return if self.convert_fresh_instance(
+                recv,
+                HleObject::Intent {
+                    component,
+                    action,
+                    extras,
+                },
+            ) {
+                Some(Value::Int(0))
+            } else {
+                None
+            };
+        }
+
+        let slot = self.as_intent(recv)?;
+        match name {
+            "putExtra" => {
+                let key = self.string_content(*args.get(1)?)?;
+                let val = match params.get(1).map(|s| s.as_str()) {
+                    Some("Ljava/lang/String;") => args
+                        .get(2)
+                        .and_then(|v| self.string_content(*v))
+                        .map(StoredValue::Str),
+                    Some("I") => Some(StoredValue::Int(args.get(2)?.as_int())),
+                    Some("J") => Some(StoredValue::Long(wide_pair(args, 2))),
+                    Some("Z") => Some(StoredValue::Bool(args.get(2)?.as_int() != 0)),
+                    _ => return None,
+                };
+                if let HleObject::Intent { extras, .. } = &mut self.objects[slot] {
+                    match val {
+                        Some(sv) => {
+                            extras.insert(key, sv);
+                        }
+                        None => {
+                            extras.remove(&key);
+                        }
+                    }
+                }
+                // putExtra is fluent: it returns the intent itself.
+                Some(recv)
+            }
+            "getStringExtra" => {
+                let key = self.string_content(*args.get(1)?)?;
+                match &self.objects[slot] {
+                    HleObject::Intent { extras, .. } => match extras.get(&key) {
+                        Some(StoredValue::Str(s)) => {
+                            let s = s.clone();
+                            Some(self.alloc_string(s))
+                        }
+                        _ => Some(Value::Obj(0)),
+                    },
+                    _ => None,
+                }
+            }
+            "getIntExtra" => {
+                let key = self.string_content(*args.get(1)?)?;
+                let def = args.get(2)?.as_int();
+                match &self.objects[slot] {
+                    HleObject::Intent { extras, .. } => match extras.get(&key) {
+                        Some(StoredValue::Int(n)) => Some(Value::Int(*n)),
+                        _ => Some(Value::Int(def)),
+                    },
+                    _ => None,
+                }
+            }
+            "getLongExtra" => {
+                let key = self.string_content(*args.get(1)?)?;
+                let def = wide_pair(args, 2);
+                match &self.objects[slot] {
+                    HleObject::Intent { extras, .. } => match extras.get(&key) {
+                        Some(StoredValue::Long(n)) => Some(Value::Wide(*n)),
+                        _ => Some(Value::Wide(def)),
+                    },
+                    _ => None,
+                }
+            }
+            "getBooleanExtra" => {
+                let key = self.string_content(*args.get(1)?)?;
+                let def = args.get(2)?.as_int() != 0;
+                match &self.objects[slot] {
+                    HleObject::Intent { extras, .. } => match extras.get(&key) {
+                        Some(StoredValue::Bool(b)) => {
+                            Some(Value::Int(if *b { 1 } else { 0 }))
+                        }
+                        _ => Some(Value::Int(if def { 1 } else { 0 })),
+                    },
+                    _ => None,
+                }
+            }
+            "hasExtra" => {
+                let key = self.string_content(*args.get(1)?)?;
+                match &self.objects[slot] {
+                    HleObject::Intent { extras, .. } => {
+                        Some(Value::Int(if extras.contains_key(&key) { 1 } else { 0 }))
+                    }
+                    _ => None,
+                }
+            }
+            "getExtras" => match &self.objects[slot] {
+                HleObject::Intent { extras, .. } => {
+                    let extras = extras.clone();
+                    Some(self.alloc_bundle_with(extras))
+                }
+                _ => None,
+            },
+            "setClass" => {
+                let target = self.class_descriptor(*args.get(2)?)?;
+                if let HleObject::Intent { component, .. } = &mut self.objects[slot] {
+                    *component = Some(target);
+                }
+                Some(recv)
+            }
+            "setComponent" => {
+                let target = self.component_descriptor(*args.get(1)?)?;
+                if let HleObject::Intent { component, .. } = &mut self.objects[slot] {
+                    *component = Some(target);
+                }
+                Some(recv)
+            }
+            "getComponent" => match &self.objects[slot] {
+                HleObject::Intent {
+                    component: Some(desc),
+                    ..
+                } => {
+                    let desc = desc.clone();
+                    let pkg = descriptor_package(&desc);
+                    Some(self.alloc_component_name(pkg, dotted_name(&desc)))
+                }
+                _ => Some(Value::Obj(0)),
+            },
+            "setAction" => {
+                let action = args.get(1).and_then(|v| self.string_content(*v));
+                if let HleObject::Intent { action: a, .. } = &mut self.objects[slot] {
+                    *a = action;
+                }
+                Some(recv)
+            }
+            "getAction" => match &self.objects[slot] {
+                HleObject::Intent {
+                    action: Some(a), ..
+                } => {
+                    let a = a.clone();
+                    Some(self.alloc_string(a))
+                }
+                _ => Some(Value::Obj(0)),
+            },
+            _ => None,
+        }
+    }
+
+    /// The target class descriptor a ComponentName object names:
+    /// its class is stored dotted (possibly relative to the package
+    /// with a leading `.`), and becomes a DEX descriptor here.
+    fn component_descriptor(&self, v: Value) -> Option<String> {
+        match &self.objects[self.obj_slot(v)?] {
+            HleObject::ComponentName { pkg, cls } => {
+                let full = if let Some(rel) = cls.strip_prefix('.') {
+                    format!("{pkg}.{rel}")
+                } else {
+                    cls.clone()
+                };
+                Some(format!("L{};", full.replace('.', "/")))
+            }
+            _ => None,
+        }
+    }
+
+    /// `android.content.ComponentName` constructors (fork milestone 9).
+    fn try_invoke_component_name(
+        &mut self,
+        method: &MethodId,
+        args: &[Value],
+    ) -> Option<Value> {
+        if method.name != "<init>" {
+            let recv = *args.first()?;
+            let slot = self.obj_slot(recv)?;
+            return match (&self.objects[slot], method.name.as_str()) {
+                (HleObject::ComponentName { pkg, .. }, "getPackageName") => {
+                    let pkg = pkg.clone();
+                    Some(self.alloc_string(pkg))
+                }
+                (HleObject::ComponentName { cls, .. }, "getClassName") => {
+                    let cls = cls.clone();
+                    Some(self.alloc_string(cls))
+                }
+                _ => None,
+            };
+        }
+        let recv = *args.first()?;
+        let params = &method.proto.parameters;
+        let (pkg, cls) = match (
+            params.first().map(|s| s.as_str()),
+            params.get(1).map(|s| s.as_str()),
+        ) {
+            (Some("Ljava/lang/String;"), Some("Ljava/lang/String;")) => (
+                self.string_content(*args.get(1)?)?,
+                self.string_content(*args.get(2)?)?,
+            ),
+            (Some("Landroid/content/Context;"), Some("Ljava/lang/Class;")) => (
+                self.package_name.clone(),
+                dotted_name(&self.class_descriptor(*args.get(2)?)?),
+            ),
+            (Some("Landroid/content/Context;"), Some("Ljava/lang/String;")) => (
+                self.package_name.clone(),
+                self.string_content(*args.get(2)?)?,
+            ),
+            _ => return None,
+        };
+        if self.convert_fresh_instance(recv, HleObject::ComponentName { pkg, cls }) {
+            Some(Value::Int(0))
+        } else {
+            None
+        }
+    }
+
+    /// `java.lang.Class` instance methods on Class objects (fork
+    /// milestone 9): enough for code that inspects the class literals
+    /// it passes around.
+    fn try_invoke_class(&mut self, method: &MethodId, args: &[Value]) -> Option<Value> {
+        let recv = *args.first()?;
+        let desc = self.class_descriptor(recv)?;
+        match method.name.as_str() {
+            "getName" => Some(self.alloc_string(dotted_name(&desc))),
+            "getSimpleName" => {
+                let dotted = dotted_name(&desc);
+                let simple = dotted
+                    .rsplit(['.', '$'])
+                    .next()
+                    .unwrap_or(&dotted)
+                    .to_string();
+                Some(self.alloc_string(simple))
+            }
+            _ => None,
+        }
+    }
+
+    /// `android.content.res.Resources` (fork milestone 9): `getString`
+    /// resolves through the host's resource table — the same reader
+    /// layout inflation uses. An unresolvable ID yields an empty
+    /// string (real Android throws `NotFoundException`; an HLE that
+    /// halts on a cosmetic string would be worse).
+    fn try_invoke_resources(&mut self, method: &MethodId, args: &[Value]) -> Option<Value> {
+        let recv = *args.first()?;
+        let slot = self.obj_slot(recv)?;
+        match &self.objects[slot] {
+            HleObject::AndroidResources => {}
+            HleObject::Instance { class, .. }
+                if class == "Landroid/content/res/Resources;" =>
+            {
+                self.objects[slot] = HleObject::AndroidResources;
+            }
+            _ => return None,
+        }
+        match method.name.as_str() {
+            "getString" | "getText"
+                if method.proto.parameters.first().map(|s| s.as_str()) == Some("I") =>
+            {
+                let id = args.get(1)?.as_int() as u32;
+                let text = self
+                    .resources
+                    .as_ref()
+                    .and_then(|r| r.string(id))
+                    .unwrap_or_default();
+                Some(self.alloc_string(text))
+            }
+            _ => None,
+        }
+    }
+
+    /// `android.content.SharedPreferences` getters (fork milestone
+    /// 9). The handle carries only the file name; the data lives in
+    /// the host's `prefs` map, so every activity in the session sees
+    /// the same store.
+    fn try_invoke_prefs(&mut self, method: &MethodId, args: &[Value]) -> Option<Value> {
+        let recv = *args.first()?;
+        let slot = self.obj_slot(recv)?;
+        let prefs_name = match &self.objects[slot] {
+            HleObject::SharedPreferences { name } => name.clone(),
+            _ => return None,
+        };
+        let name = method.name.as_str();
+        match name {
+            "edit" => {
+                self.objects.push(HleObject::PrefsEditor {
+                    name: prefs_name,
+                    clear: false,
+                    staged: std::collections::BTreeMap::new(),
+                });
+                Some(Value::Obj(self.objects.len() as u32))
+            }
+            "contains" => {
+                let key = self.string_content(*args.get(1)?)?;
+                let has = self
+                    .prefs
+                    .get(&prefs_name)
+                    .is_some_and(|m| m.contains_key(&key));
+                Some(Value::Int(if has { 1 } else { 0 }))
+            }
+            "getString" => {
+                let key = self.string_content(*args.get(1)?)?;
+                match self.prefs_get(&prefs_name, &key) {
+                    Some(StoredValue::Str(s)) => Some(self.alloc_string(s)),
+                    // The default is the second argument itself (a
+                    // String object or null).
+                    _ => Some(*args.get(2)?),
+                }
+            }
+            "getInt" => {
+                let key = self.string_content(*args.get(1)?)?;
+                let def = args.get(2)?.as_int();
+                match self.prefs_get(&prefs_name, &key) {
+                    Some(StoredValue::Int(n)) => Some(Value::Int(n)),
+                    _ => Some(Value::Int(def)),
+                }
+            }
+            "getLong" => {
+                let key = self.string_content(*args.get(1)?)?;
+                let def = wide_pair(args, 2);
+                match self.prefs_get(&prefs_name, &key) {
+                    Some(StoredValue::Long(n)) => Some(Value::Wide(n)),
+                    _ => Some(Value::Wide(def)),
+                }
+            }
+            "getBoolean" => {
+                let key = self.string_content(*args.get(1)?)?;
+                let def = args.get(2)?.as_int() != 0;
+                match self.prefs_get(&prefs_name, &key) {
+                    Some(StoredValue::Bool(b)) => {
+                        Some(Value::Int(if b { 1 } else { 0 }))
+                    }
+                    _ => Some(Value::Int(if def { 1 } else { 0 })),
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// One entry of a SharedPreferences file, cloned.
+    fn prefs_get(&self, prefs_name: &str, key: &str) -> Option<StoredValue> {
+        self.prefs.get(prefs_name)?.get(key).cloned()
+    }
+
+    /// `SharedPreferences.Editor` (fork milestone 9): mutations are
+    /// staged on the editor object and land in the host's store only
+    /// on `commit()` / `apply()` — so two editors, or an edit that is
+    /// never committed, behave the way Android says they should.
+    fn try_invoke_prefs_editor(
+        &mut self,
+        method: &MethodId,
+        args: &[Value],
+    ) -> Option<Value> {
+        let recv = *args.first()?;
+        let slot = self.obj_slot(recv)?;
+        if !matches!(self.objects[slot], HleObject::PrefsEditor { .. }) {
+            return None;
+        }
+        let name = method.name.as_str();
+        match name {
+            "putString" | "putInt" | "putLong" | "putBoolean" | "remove" => {
+                let key = self.string_content(*args.get(1)?)?;
+                let val = match name {
+                    "putString" => args
+                        .get(2)
+                        .and_then(|v| self.string_content(*v))
+                        .map(StoredValue::Str),
+                    "putInt" => Some(StoredValue::Int(args.get(2)?.as_int())),
+                    "putLong" => Some(StoredValue::Long(wide_pair(args, 2))),
+                    "putBoolean" => {
+                        Some(StoredValue::Bool(args.get(2)?.as_int() != 0))
+                    }
+                    _ => None, // remove stages a deletion
+                };
+                if let HleObject::PrefsEditor { staged, .. } = &mut self.objects[slot] {
+                    staged.insert(key, val);
+                }
+                // Editor puts are fluent.
+                Some(recv)
+            }
+            "clear" => {
+                if let HleObject::PrefsEditor { clear, .. } = &mut self.objects[slot] {
+                    *clear = true;
+                }
+                Some(recv)
+            }
+            "commit" | "apply" => {
+                let (prefs_name, clear, staged) = match &mut self.objects[slot] {
+                    HleObject::PrefsEditor {
+                        name,
+                        clear,
+                        staged,
+                    } => (
+                        name.clone(),
+                        std::mem::replace(clear, false),
+                        std::mem::take(staged),
+                    ),
+                    _ => unreachable!(),
+                };
+                let store = self.prefs.entry(prefs_name).or_default();
+                if clear {
+                    store.clear();
+                }
+                for (key, val) in staged {
+                    match val {
+                        Some(sv) => {
+                            store.insert(key, sv);
+                        }
+                        None => {
+                            store.remove(&key);
+                        }
+                    }
+                }
+                // commit() reports success; apply() is void.
+                Some(Value::Int(if name == "commit" { 1 } else { 0 }))
+            }
+            _ => None,
+        }
+    }
+
+    /// The `Context`/`Activity` surface (fork milestone 9), matched
+    /// by name on context-ish receivers. The receiver guard matters:
+    /// navigation methods are only honoured on an activity that is
+    /// actually on the runtime's stack (or when no stack exists yet,
+    /// e.g. dex-only fixtures driving a bare VM), so an app class
+    /// that happens to define its own `finish()`/`getIntent()` keeps
+    /// its DEX semantics.
+    fn try_invoke_context(&mut self, method: &MethodId, args: &[Value]) -> Option<Value> {
+        let recv = *args.first()?;
+        let slot = self.obj_slot(recv)?;
+        if !matches!(self.objects[slot], HleObject::Instance { .. }) {
+            return None;
+        }
+        let on_stack = self.activity_stack.iter().any(|s| s.activity == recv);
+        if !on_stack && !self.activity_stack.is_empty() {
+            return None;
+        }
+        let name = method.name.as_str();
+        let params = &method.proto.parameters;
+        match name {
+            "startActivity" | "startActivityForResult" => {
+                let intent = *args.get(1)?;
+                let islot = self.obj_slot(intent)?;
+                if !matches!(self.objects[islot], HleObject::Intent { .. }) {
+                    return None;
+                }
+                // Record only: HLE code cannot run DEX, so the
+                // runtime starts the target after the current host
+                // entry point's batch (AppRuntime::drain_navigation).
+                self.log_line(match self.intent_target(intent) {
+                    Some(t) => format!("startActivity: -> {}", dotted_name(&t)),
+                    None => "startActivity: implicit intent".to_string(),
+                });
+                self.pending_start = Some(intent);
+                Some(Value::Int(0))
+            }
+            "finish" => {
+                self.log_line("finish: activity finishing".to_string());
+                self.pending_finish = Some(recv);
+                Some(Value::Int(0))
+            }
+            "getIntent" => Some(self.activity_intent(recv).unwrap_or(Value::Obj(0))),
+            "getResources" => {
+                self.objects.push(HleObject::AndroidResources);
+                Some(Value::Obj(self.objects.len() as u32))
+            }
+            "getPackageName" => {
+                let pkg = self.package_name.clone();
+                Some(self.alloc_string(pkg))
+            }
+            "getString" | "getText"
+                if params.first().map(|s| s.as_str()) == Some("I") =>
+            {
+                let id = args.get(1)?.as_int() as u32;
+                let text = self
+                    .resources
+                    .as_ref()
+                    .and_then(|r| r.string(id))
+                    .unwrap_or_default();
+                Some(self.alloc_string(text))
+            }
+            "getSharedPreferences"
+                if params.first().map(|s| s.as_str()) == Some("Ljava/lang/String;") =>
+            {
+                let prefs_name = self.string_content(*args.get(1)?)?;
+                self.prefs.entry(prefs_name.clone()).or_default();
+                self.objects.push(HleObject::SharedPreferences {
+                    name: prefs_name,
+                });
+                Some(Value::Obj(self.objects.len() as u32))
+            }
+            _ => None,
+        }
     }
 
     /// The minimal Android view surface (fork milestone 5).
@@ -1497,6 +2507,19 @@ fn java_string_hash(s: &str) -> i32 {
     h
 }
 
+/// The dotted package of a class descriptor (`Lcom/foo/Bar;` ->
+/// `com.foo`); empty when the class sits in the default package.
+fn descriptor_package(desc: &str) -> String {
+    let core = desc
+        .strip_prefix('L')
+        .and_then(|s| s.strip_suffix(';'))
+        .unwrap_or(desc);
+    match core.rfind('/') {
+        Some(i) => core[..i].replace('/', "."),
+        None => String::new(),
+    }
+}
+
 /// `Ljava/lang/String;` -> `java.lang.String` (for default toString).
 pub fn dotted_name(desc: &str) -> String {
     let core = desc
@@ -1830,6 +2853,227 @@ mod tests {
         // println() with no argument prints an empty line.
         host.try_invoke(&mid("Ljava/io/PrintStream;", "println", "V", &[]), &[ps]);
         assert_eq!(host.logs, vec!["42", "built", ""]);
+    }
+
+    #[test]
+    fn bundle_roundtrip_defaults_and_type_mismatch() {
+        let mut host = HleHost::default();
+        let b = host.alloc_instance("Landroid/os/Bundle;".to_string());
+        let r = host.try_invoke(&mid("Landroid/os/Bundle;", "<init>", "V", &[]), &[b]);
+        assert_eq!(r, Some(Value::Int(0)));
+
+        let key = host.alloc_string("count".to_string());
+        let put = mid("Landroid/os/Bundle;", "putInt", "V", &["Ljava/lang/String;", "I"]);
+        assert_eq!(host.try_invoke(&put, &[b, key, Value::Int(7)]), Some(Value::Int(0)));
+        let get = mid("Landroid/os/Bundle;", "getInt", "I", &["Ljava/lang/String;", "I"]);
+        assert_eq!(
+            host.try_invoke(&get, &[b, key, Value::Int(-1)]),
+            Some(Value::Int(7))
+        );
+        // Missing key -> the caller's default.
+        let missing = host.alloc_string("nope".to_string());
+        assert_eq!(
+            host.try_invoke(&get, &[b, missing, Value::Int(-1)]),
+            Some(Value::Int(-1))
+        );
+        // Wrong stored type -> default too (modern Android behaviour).
+        let name_key = host.alloc_string("name".to_string());
+        let name_val = host.alloc_string("neko".to_string());
+        let put_s = mid(
+            "Landroid/os/Bundle;",
+            "putString",
+            "V",
+            &["Ljava/lang/String;", "Ljava/lang/String;"],
+        );
+        host.try_invoke(&put_s, &[b, name_key, name_val]);
+        assert_eq!(
+            host.try_invoke(&get, &[b, name_key, Value::Int(-3)]),
+            Some(Value::Int(-3))
+        );
+        let get_s = mid(
+            "Landroid/os/Bundle;",
+            "getString",
+            "Ljava/lang/String;",
+            &["Ljava/lang/String;"],
+        );
+        let out = host.try_invoke(&get_s, &[b, name_key]).expect("getString");
+        assert_eq!(host.get_string(out), Some("neko"));
+
+        // Longs cross the HLE boundary as (lo, hi) register pairs.
+        let big_key = host.alloc_string("big".to_string());
+        let put_l = mid("Landroid/os/Bundle;", "putLong", "V", &["Ljava/lang/String;", "J"]);
+        host.try_invoke(&put_l, &[b, big_key, Value::Int(7), Value::Int(1)]);
+        let get_l = mid("Landroid/os/Bundle;", "getLong", "J", &["Ljava/lang/String;"]);
+        assert_eq!(
+            host.try_invoke(&get_l, &[b, big_key]),
+            Some(Value::Wide(4_294_967_303))
+        );
+
+        let size = mid("Landroid/os/Bundle;", "size", "I", &[]);
+        assert_eq!(host.try_invoke(&size, &[b]), Some(Value::Int(3)));
+        let has = mid(
+            "Landroid/os/Bundle;",
+            "containsKey",
+            "Z",
+            &["Ljava/lang/String;"],
+        );
+        assert_eq!(host.try_invoke(&has, &[b, key]), Some(Value::Int(1)));
+        let rem = mid("Landroid/os/Bundle;", "remove", "V", &["Ljava/lang/String;"]);
+        host.try_invoke(&rem, &[b, key]);
+        assert_eq!(host.try_invoke(&has, &[b, key]), Some(Value::Int(0)));
+        assert_eq!(host.try_invoke(&size, &[b]), Some(Value::Int(2)));
+    }
+
+    #[test]
+    fn intent_component_extras_and_class_literal() {
+        let mut host = HleHost::default();
+        // const-class produces the Class object the constructor reads.
+        let cls = host.alloc_class("Lcom/example/Detail;".to_string());
+        let name = host
+            .try_invoke(&mid("Ljava/lang/Class;", "getName", "Ljava/lang/String;", &[]), &[cls])
+            .expect("getName");
+        assert_eq!(host.get_string(name), Some("com.example.Detail"));
+
+        let ctx = host.alloc_instance("Landroid/app/Activity;".to_string());
+        let intent = host.alloc_instance("Landroid/content/Intent;".to_string());
+        let init = mid(
+            "Landroid/content/Intent;",
+            "<init>",
+            "V",
+            &["Landroid/content/Context;", "Ljava/lang/Class;"],
+        );
+        assert_eq!(host.try_invoke(&init, &[intent, ctx, cls]), Some(Value::Int(0)));
+        assert_eq!(
+            host.intent_target(intent).as_deref(),
+            Some("Lcom/example/Detail;")
+        );
+
+        let key = host.alloc_string("msg".to_string());
+        let val = host.alloc_string("hello".to_string());
+        let put = mid(
+            "Landroid/content/Intent;",
+            "putExtra",
+            "Landroid/content/Intent;",
+            &["Ljava/lang/String;", "Ljava/lang/String;"],
+        );
+        // putExtra is fluent.
+        assert_eq!(host.try_invoke(&put, &[intent, key, val]), Some(intent));
+        let get = mid(
+            "Landroid/content/Intent;",
+            "getStringExtra",
+            "Ljava/lang/String;",
+            &["Ljava/lang/String;"],
+        );
+        let out = host.try_invoke(&get, &[intent, key]).expect("getStringExtra");
+        assert_eq!(host.get_string(out), Some("hello"));
+        let has = mid(
+            "Landroid/content/Intent;",
+            "hasExtra",
+            "Z",
+            &["Ljava/lang/String;"],
+        );
+        assert_eq!(host.try_invoke(&has, &[intent, key]), Some(Value::Int(1)));
+        // getExtras exposes the same entries as a Bundle.
+        let extras = host
+            .try_invoke(&mid("Landroid/content/Intent;", "getExtras", "Landroid/os/Bundle;", &[]), &[intent])
+            .expect("getExtras");
+        assert_eq!(
+            host.bundle_get(extras, "msg"),
+            Some(StoredValue::Str("hello".to_string()))
+        );
+
+        // An action-only intent is implicit: no target.
+        let act = host.alloc_string("android.intent.action.VIEW".to_string());
+        let implicit = host.alloc_instance("Landroid/content/Intent;".to_string());
+        let init2 = mid(
+            "Landroid/content/Intent;",
+            "<init>",
+            "V",
+            &["Ljava/lang/String;"],
+        );
+        host.try_invoke(&init2, &[implicit, act]);
+        assert_eq!(host.intent_target(implicit), None);
+        assert_eq!(
+            host.intent_action(implicit).as_deref(),
+            Some("android.intent.action.VIEW")
+        );
+    }
+
+    #[test]
+    fn shared_prefs_stage_then_commit_and_share() {
+        let mut host = HleHost::default();
+        // A bare host has no activity stack, so the Context surface
+        // accepts the call (the dex-fixture case in try_invoke_context).
+        let ctx = host.alloc_instance("Landroid/app/Activity;".to_string());
+        let name = host.alloc_string("visits".to_string());
+        let get_prefs = mid(
+            "Landroid/app/Activity;",
+            "getSharedPreferences",
+            "Landroid/content/SharedPreferences;",
+            &["Ljava/lang/String;", "I"],
+        );
+        let prefs = host
+            .try_invoke(&get_prefs, &[ctx, name, Value::Int(0)])
+            .expect("getSharedPreferences");
+        let key = host.alloc_string("count".to_string());
+        let get_int = mid(
+            "Landroid/content/SharedPreferences;",
+            "getInt",
+            "I",
+            &["Ljava/lang/String;", "I"],
+        );
+        assert_eq!(
+            host.try_invoke(&get_int, &[prefs, key, Value::Int(0)]),
+            Some(Value::Int(0)),
+            "default before anything is stored"
+        );
+
+        let editor = host
+            .try_invoke(
+                &mid(
+                    "Landroid/content/SharedPreferences;",
+                    "edit",
+                    "Landroid/content/SharedPreferences$Editor;",
+                    &[],
+                ),
+                &[prefs],
+            )
+            .expect("edit");
+        let put = mid(
+            "Landroid/content/SharedPreferences$Editor;",
+            "putInt",
+            "Landroid/content/SharedPreferences$Editor;",
+            &["Ljava/lang/String;", "I"],
+        );
+        assert_eq!(
+            host.try_invoke(&put, &[editor, key, Value::Int(3)]),
+            Some(editor),
+            "editor puts are fluent"
+        );
+        // Staged, not yet visible.
+        assert_eq!(
+            host.try_invoke(&get_int, &[prefs, key, Value::Int(0)]),
+            Some(Value::Int(0))
+        );
+        let commit = mid(
+            "Landroid/content/SharedPreferences$Editor;",
+            "commit",
+            "Z",
+            &[],
+        );
+        assert_eq!(host.try_invoke(&commit, &[editor]), Some(Value::Int(1)));
+        assert_eq!(
+            host.try_invoke(&get_int, &[prefs, key, Value::Int(0)]),
+            Some(Value::Int(3))
+        );
+        // A second handle to the same file sees the same store.
+        let prefs2 = host
+            .try_invoke(&get_prefs, &[ctx, name, Value::Int(0)])
+            .expect("getSharedPreferences again");
+        assert_eq!(
+            host.try_invoke(&get_int, &[prefs2, key, Value::Int(0)]),
+            Some(Value::Int(3))
+        );
     }
 
     #[test]

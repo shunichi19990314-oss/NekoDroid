@@ -467,6 +467,25 @@ impl Vm {
                 self.set_reg(frame_idx, insn.a, obj)?;
                 self.stack[frame_idx].pc += insn.size;
             }
+            opcodes::CONST_CLASS => {
+                // format 21c: vA = the Class object for type@BBBB.
+                // A class literal does not initialize the class (the
+                // JVM/ART rule), so no <clinit> trigger here — but
+                // ordinary code passes the result straight into
+                // `new Intent(ctx, Foo.class)` / `setClass`, which
+                // read the descriptor back off the object (milestone
+                // 9). Before this arm existed, const-class halted the
+                // VM as an unimplemented opcode.
+                let ty = self
+                    .dex
+                    .types
+                    .get(insn.b as usize)
+                    .cloned()
+                    .unwrap_or_default();
+                let obj = self.host.alloc_class(ty);
+                self.set_reg(frame_idx, insn.a, obj)?;
+                self.stack[frame_idx].pc += insn.size;
+            }
             opcodes::NEW_INSTANCE => {
                 let ty = self
                     .dex

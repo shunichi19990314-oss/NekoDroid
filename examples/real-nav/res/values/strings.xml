@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Real Nav</string>
+    <string name="main_title">Pick a greeting</string>
+    <string name="go_label">Go</string>
+    <string name="sender_name">MainActivity</string>
+</resources>
