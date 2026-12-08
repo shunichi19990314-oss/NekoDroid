@@ -208,6 +208,92 @@ mod tests {
     }
 
     #[test]
+    fn wide_dex_exercises_longs_and_arrays() {
+        use crate::android::dex::DexFile;
+        use crate::android::fixture;
+        use crate::android::hle::Value;
+        use crate::android::interp::Vm;
+
+        let bytes = fixture::build_wide_dex().expect("wide dex");
+        let dex = DexFile::parse(&bytes).expect("parse");
+        let mut vm = Vm::new(dex);
+        vm.call_method("Lcom/nekodroid/Wide;", "main", &[Value::Obj(0)])
+            .expect("call");
+        let _ = vm.run_batch(10_000).expect("run");
+        assert!(vm.halted, "halt reason: {:?}", vm.halt_reason);
+        assert_eq!(
+            vm.host.logs,
+            vec![
+                "14999999921".to_string(),
+                "150".to_string(),
+                "7".to_string(),
+                "5000000007".to_string(),
+                "beta".to_string(),
+                "2".to_string()
+            ],
+            "long round-trip, fill-array-data sums, object array readback"
+        );
+    }
+
+    #[test]
+    fn wide_decode_formats() {
+        use crate::android::decode;
+        use crate::android::opcodes;
+
+        // const-wide v0, #5000000000 (51l)
+        let insn = decode::decode(&[0x0018, 0xf200, 0x2a05, 0x0001, 0x0000], 0).unwrap();
+        assert_eq!(insn.op, opcodes::CONST_WIDE);
+        assert_eq!((insn.a, insn.wide), (0, 5_000_000_000));
+        assert_eq!(insn.size, 5);
+
+        // const-wide/16 v3, #-2 (21s sign-extends)
+        let insn = decode::decode(&[0x0316, 0xfffe], 0).unwrap();
+        assert_eq!(insn.op, opcodes::CONST_WIDE_16);
+        assert_eq!((insn.a, insn.wide), (3, -2));
+
+        // const-wide/32 v1, #-70000 (31i sign-extends)
+        let insn = decode::decode(&[0x0117, 0xee90, 0xfffe], 0).unwrap();
+        assert_eq!(insn.op, opcodes::CONST_WIDE_32);
+        assert_eq!((insn.a, insn.wide), (1, -70_000));
+
+        // move-wide v1, v2 (12x) / move-result-wide v4 / return-wide v5
+        let insn = decode::decode(&[0x2104], 0).unwrap();
+        assert_eq!(insn.op, opcodes::MOVE_WIDE);
+        assert_eq!((insn.a, insn.b), (1, 2));
+        let insn = decode::decode(&[0x040b], 0).unwrap();
+        assert_eq!(insn.op, opcodes::MOVE_RESULT_WIDE);
+        assert_eq!(insn.a, 4);
+        let insn = decode::decode(&[0x0510], 0).unwrap();
+        assert_eq!(insn.op, opcodes::RETURN_WIDE);
+        assert_eq!(insn.a, 5);
+
+        // filled-new-array {v11, v12}, type@9 (35c)
+        let insn = decode::decode(&[0x2024, 9, 0x00cb], 0).unwrap();
+        assert_eq!(insn.op, opcodes::FILLED_NEW_ARRAY);
+        assert_eq!((insn.a, insn.b, insn.c, insn.d), (2, 9, 11, 12));
+        assert_eq!(insn.size, 3);
+
+        // filled-new-array/range {v5..v6}, type@9 (3rc)
+        let insn = decode::decode(&[0x0225, 9, 5], 0).unwrap();
+        assert_eq!(insn.op, opcodes::FILLED_NEW_ARRAY_RANGE);
+        assert_eq!((insn.a, insn.b, insn.c), (2, 9, 5));
+
+        // fill-array-data v4, +86 (31t)
+        let insn = decode::decode(&[0x0426, 86, 0], 0).unwrap();
+        assert_eq!(insn.op, opcodes::FILL_ARRAY_DATA);
+        assert_eq!((insn.a, insn.b as i32), (4, 86));
+        assert_eq!(insn.size, 3);
+
+        // aget-wide / aput-object (23x)
+        let insn = decode::decode(&[0x0845, 10, 5], 0).unwrap();
+        assert_eq!(insn.op, opcodes::AGET_WIDE);
+        assert_eq!((insn.a, insn.b, insn.c), (8, 10, 5));
+        let insn = decode::decode(&[0x0c4d, 11, 5], 0).unwrap();
+        assert_eq!(insn.op, opcodes::APUT_OBJECT);
+        assert_eq!((insn.a, insn.b, insn.c), (12, 11, 5));
+    }
+
+    #[test]
     fn dalvik_lit_and_field_decode() {
         use crate::android::decode;
         use crate::android::opcodes;
@@ -229,10 +315,21 @@ mod tests {
         assert_eq!(insn.op, opcodes::IGET);
         assert_eq!((insn.a, insn.b, insn.c), (3, 1, 9));
 
-        // sput-boolean v5, field@7
-        let insn = decode::decode(&[0x0568, 7], 0).unwrap();
+        // sput-boolean v5, field@7 — 0x6a per the Dalvik opcode table
+        // (milestone 3 renumbered the field family; 0x68 is sput-wide).
+        let insn = decode::decode(&[0x056a, 7], 0).unwrap();
         assert_eq!(insn.op, opcodes::SPUT_BOOLEAN);
         assert_eq!((insn.a, insn.b), (5, 7));
+
+        // sput-wide v5, field@7
+        let insn = decode::decode(&[0x0568, 7], 0).unwrap();
+        assert_eq!(insn.op, opcodes::SPUT_WIDE);
+        assert_eq!((insn.a, insn.b), (5, 7));
+
+        // iget-wide v3, v1, field@9
+        let insn = decode::decode(&[0x1353, 9], 0).unwrap();
+        assert_eq!(insn.op, opcodes::IGET_WIDE);
+        assert_eq!((insn.a, insn.b, insn.c), (3, 1, 9));
 
         // goto/32 +0x20000
         let insn = decode::decode(&[0x002a, 0x0000, 0x0002], 0).unwrap();

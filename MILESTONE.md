@@ -76,19 +76,71 @@ new end-to-end fixture DEX (`build_strings_dex`) whose `main` builds
 `Hello, count=42, 1, 15, Hello, 7` (built string, equals, length,
 substring, valueOf). Web build (`npm run build`) passes.
 
-### Next (milestone 3 candidates)
+## Milestone 3 — wide values + arrays in the VM core
 
-- Wide values in the VM core: a 64-bit `Value` variant plus
-  `move-wide` / `return-wide` / `const-wide` and the `long` binops, so
-  DEX methods (not just HLE boundaries) can carry longs. Note the frame
-  argument layout: `push_frame` currently places ins one register each,
-  so wide params in DEX-to-DEX calls need care.
-- Arrays of objects end-to-end: `aget-object`/`aput-object` exist only as
-  the generic int forms today; object arrays plus `filled-new-array` /
-  `fill-array-data` payloads are still missing.
+Milestone 2's HLE could *print* longs, but DEX code still could not
+carry one: there was no 64-bit `Value`, `move-wide`/`return-wide` did
+not exist, and object arrays were only reachable through the generic
+int `aget`/`aput`. Real methods hit all three within a few
+instructions.
+
+Implemented (see `docs/OPCODE_MVP.md` for the full checklist):
+
+- **`Value::Wide(i64)`** stored in the low register of a pair (the high
+  register holds a placeholder `Int(0)`); `reg_wide` also reassembles a
+  raw (lo, hi) pair as a fallback. `push_frame` now walks a slot
+  cursor: a wide argument consumes two frame slots, fixing the
+  misalignment of every parameter after a `long`/`double` in
+  DEX-to-DEX calls. The HLE boundary still speaks register words —
+  `do_invoke` collapses listed pairs into logical args and re-expands
+  wides into (lo, hi) for `try_invoke`, so milestone 2's HLE formatting
+  is untouched.
+- **Wide opcodes**: `const-wide/16` / `const-wide/32` / `const-wide`,
+  `move-wide` (+ `/from16`, `/16`), `move-result-wide`, `return-wide`.
+- **Long arithmetic**: add/sub/mul/div/rem/and/or/xor in 23x and
+  `/2addr` forms, shl/shr/ushr with the distance in an int register
+  masked to 6 bits, `neg-long`, `not-long`, and `cmp-long`. Division
+  by zero halts like an uncaught `ArithmeticException`.
+- **Conversions**: `int-to-long` / `long-to-int` and the full
+  float/double bridge (`int/long/float/double-to-*`, 0x81–0x8c) plus
+  `neg-float` / `neg-double`. Doubles ride the wide storage as bit
+  patterns; double *arithmetic* is deferred.
+- **Wide fields**: `iget-wide` / `iput-wide` / `sget-wide` /
+  `sput-wide` on the real field storage.
+- **Arrays**: `aget-wide` / `aput-wide`, `aget-object` / `aput-object`,
+  sub-int `aget-*`/`aput-*` with load-time narrowing,
+  `filled-new-array` and `filled-new-array/range` (narrow and wide
+  element types), and `fill-array-data` with payload parsing for
+  element widths 1/2/4/8. `new-array` null-fills reference arrays.
+- **Bug fix — field opcode numbering**: the iget/iput/sget/sput
+  families skipped the `*-wide` slot, so boolean/byte/char/short were
+  numbered one low versus the Dalvik spec (0x53 decoded as
+  `iget-boolean`; it is really `iget-wide`). All four families now
+  match the official table. Object variants were already correct, and
+  the one decode test that encoded the wrong number was updated.
+
+Tests: `cargo test --lib` went from **196 → 201 passing**, including a
+new end-to-end fixture DEX (`build_wide_dex`) whose `main` runs a long
+accumulator (5,000,000,007) through a DEX method via `return-wide`,
+sums `fill-array-data` int and long arrays in loops, and reads back a
+`filled-new-array` string array, printing
+`14999999921, 150, 7, 5000000007, beta, 2`. Web build
+(`npm run build`) passes.
+
+### Next (milestone 4 candidates)
+
 - Exceptions: `throw`, `move-exception`, and try/catch tables are not
   parsed yet (the DEX parser skips `tries_size`); faults currently halt
   the VM. String index/charAt out-of-bounds is lenient (returns 0)
   precisely because there is no exception machinery to throw into.
-- `packed-switch` / `sparse-switch` payload decoding.
-- `invoke-*/range` (0x74–0x78) for methods with many arguments.
+  Division by zero and array bounds faults should become catchable
+  `ArithmeticException` / `ArrayIndexOutOfBoundsException` once this
+  lands.
+- `packed-switch` / `sparse-switch` payload decoding (same payload
+  machinery as `fill-array-data`, which now exists).
+- `invoke-*/range` (0x74–0x78) for methods with many arguments; the
+  wide-aware argument collection in `do_invoke` already handles pairs,
+  so this is mostly the 3rc decode plus a consecutive-register arg
+  walk.
+- Double arithmetic (`add-double` family) on the wide bit patterns,
+  and `instance-of` (0x20) once the HLE models class hierarchy.

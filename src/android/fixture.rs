@@ -381,6 +381,192 @@ pub fn build_strings_dex() -> Result<Vec<u8>> {
     Ok(b.finish())
 }
 
+/// Build a DEX exercising the milestone-3 wide + array batch:
+/// `Lcom/nekodroid/Wide;.main` keeps a `long` accumulator above 2^32,
+/// converts an int with `int-to-long`, passes the long into the DEX
+/// method `bump(J)J` (which multiplies by 3 and subtracts 100 via
+/// `mul-long`/`sub-long` and returns it with `return-wide`), fills an
+/// `int[]` with `fill-array-data` and sums it in a loop, builds a small
+/// `int[]` with `filled-new-array/range`, fills a `long[]` with a wide
+/// `fill-array-data` payload and patches one element with `aput-wide`,
+/// and builds a `String[]` with `filled-new-array` read back via
+/// `aget-object`. `main` prints, in order: `14999999921` (the long
+/// round-trip), `150` (array sum), `7` (range array sum),
+/// `5000000007` (wide array sum), `beta` (object array element), `2`
+/// (object array length).
+pub fn build_wide_dex() -> Result<Vec<u8>> {
+    let mut b = DexBuilder::new();
+    let s_main = b.string("main");
+    let s_init = b.string("<init>");
+    let s_bump = b.string("bump");
+    let s_print_long = b.string("printLong");
+    let s_print_int = b.string("printInt");
+    let s_println = b.string("println");
+    let s_alpha = b.string("alpha");
+    let s_beta = b.string("beta");
+    let s_shorty_v = b.string("V");
+    let s_shorty_vi = b.string("VI");
+    let s_shorty_vj = b.string("VJ");
+    let s_shorty_vl = b.string("VL");
+    let s_shorty_va = b.string("V[L");
+    let s_shorty_jj = b.string("JJ");
+
+    let t_wide = b.type_of("Lcom/nekodroid/Wide;");
+    let t_object = b.type_of("Ljava/lang/Object;");
+    let t_hle = b.type_of("Lnekodroid/Hle;");
+    let t_string = b.type_of("Ljava/lang/String;");
+    let t_string_arr = b.type_of("[Ljava/lang/String;");
+    let t_int_arr = b.type_of("[I");
+    let t_long_arr = b.type_of("[J");
+    let t_void = b.type_of("V");
+    let t_int = b.type_of("I");
+    let t_long = b.type_of("J");
+
+    let p_void = b.proto(s_shorty_v, t_void, &[]);
+    let p_print_long = b.proto(s_shorty_vj, t_void, &[t_long]);
+    let p_print_int = b.proto(s_shorty_vi, t_void, &[t_int]);
+    let p_println = b.proto(s_shorty_vl, t_void, &[t_string]);
+    let p_main = b.proto(s_shorty_va, t_void, &[t_string_arr]);
+    let p_bump = b.proto(s_shorty_jj, t_long, &[t_long]);
+
+    let m_bump = b.method(t_wide, p_bump, s_bump);
+    let m_print_long = b.method(t_hle, p_print_long, s_print_long);
+    let m_print_int = b.method(t_hle, p_print_int, s_print_int);
+    let m_println = b.method(t_hle, p_println, s_println);
+    let m_main = b.method(t_wide, p_main, s_main);
+    let m_init = b.method(t_wide, p_void, s_init);
+
+    // Register map for main (14 regs, args array in v13):
+    //   v0-v1 acc (wide), v2-v3 wide temp, v4 int array, v5 scratch int,
+    //   v6 sum/scratch, v7 scratch int, v8-v9 long element (wide),
+    //   v10 long array, v11 string array / element, v12 string scratch.
+    let mut insns: Vec<u16> = Vec::new();
+    // acc = 5_000_000_000 (0x1_2A05_F200, above 2^32)
+    insns.extend([0x0018, 0xf200, 0x2a05, 0x0001, 0x0000]); // const-wide v0, #5000000000
+    insns.extend([0x0213, 7]); // const/16 v2, #7
+    insns.push(0x2281); // int-to-long v2, v2
+    insns.extend([0x009b, 0, 2]); // add-long v0, v0, v2 -> 5000000007
+    insns.extend([0x2071, m_bump as u16, 0x0010]); // invoke-static {v0, v1}, bump
+    insns.push(0x000b); // move-result-wide v0
+    insns.extend([0x2071, m_print_long as u16, 0x0010]); // printLong {v0, v1}
+    // int[] a = {10, 20, 30, 40, 50} via fill-array-data
+    insns.push(0x5512); // const/4 v5, #5
+    insns.extend([0x5423, t_int_arr as u16]); // new-array v4, v5, [I
+    let fad1 = insns.len();
+    insns.extend([0x0426, 0, 0]); // fill-array-data v4, +off (patched below)
+    insns.push(0x0512); // const/4 v5, #0 (i)
+    insns.push(0x0612); // const/4 v6, #0 (sum)
+    let loop_pc = insns.len();
+    insns.extend([0x0744, 4, 5]); // aget v7, v4, v5
+    insns.push(0x76b0); // add-int/2addr v6, v7
+    insns.extend([0x05d8, 0x0105]); // add-int/lit8 v5, v5, #1
+    insns.push(0x4721); // array-length v7, v4
+    let if_pc = insns.len();
+    insns.extend([0x7534, (loop_pc as i32 - if_pc as i32) as u16]); // if-lt v5, v7, loop
+    insns.extend([0x1071, m_print_int as u16, 0x0006]); // printInt {v6} -> 150
+    // int[] r = filled-new-array/range {3, 4}; print r[0] + r[1]
+    insns.push(0x3512); // const/4 v5, #3
+    insns.push(0x4612); // const/4 v6, #4
+    insns.extend([0x0225, t_int_arr as u16, 5]); // filled-new-array/range {v5..v6}, [I
+    insns.push(0x040c); // move-result-object v4
+    insns.push(0x0512); // const/4 v5, #0
+    insns.extend([0x0644, 4, 5]); // aget v6, v4, v5
+    insns.push(0x1512); // const/4 v5, #1
+    insns.extend([0x0744, 4, 5]); // aget v7, v4, v5
+    insns.extend([0x0690, 6, 7]); // add-int v6, v6, v7
+    insns.extend([0x1071, m_print_int as u16, 0x0006]); // printInt {v6} -> 7
+    // long[] la = {5000000000, 100} via wide fill-array-data; la[1] = 7
+    insns.push(0x2512); // const/4 v5, #2
+    insns.extend([0x5a23, t_long_arr as u16]); // new-array v10, v5, [J
+    let fad2 = insns.len();
+    insns.extend([0x0a26, 0, 0]); // fill-array-data v10, +off (patched below)
+    insns.extend([0x0818, 7, 0, 0, 0]); // const-wide v8, #7
+    insns.push(0x1512); // const/4 v5, #1
+    insns.extend([0x084c, 10, 5]); // aput-wide v8, v10, v5
+    insns.push(0x0512); // const/4 v5, #0
+    insns.extend([0x0845, 10, 5]); // aget-wide v8, v10, v5
+    insns.push(0x1512); // const/4 v5, #1
+    insns.extend([0x0245, 10, 5]); // aget-wide v2, v10, v5
+    insns.extend([0x089b, 8, 2]); // add-long v8, v8, v2
+    insns.extend([0x2071, m_print_long as u16, 0x0098]); // printLong {v8, v9}
+    // String[] sa = filled-new-array {"alpha", "beta"}
+    insns.extend([0x0b1a, s_alpha as u16]); // const-string v11, "alpha"
+    insns.extend([0x0c1a, s_beta as u16]); // const-string v12, "beta"
+    insns.extend([0x2024, t_string_arr as u16, 0x00cb]); // filled-new-array {v11, v12}
+    insns.push(0x0b0c); // move-result-object v11
+    insns.push(0x1512); // const/4 v5, #1
+    insns.extend([0x0c46, 11, 5]); // aget-object v12, v11, v5
+    insns.extend([0x1071, m_println as u16, 0x000c]); // println {v12} -> beta
+    insns.push(0xb521); // array-length v5, v11
+    insns.extend([0x1071, m_print_int as u16, 0x0005]); // printInt {v5} -> 2
+    insns.push(0x000e); // return-void
+    // Payload 1: fill-array-data for int[] {10, 20, 30, 40, 50}
+    let payload1 = insns.len();
+    insns.extend([0x0300, 4, 5, 0, 10, 0, 20, 0, 30, 0, 40, 0, 50, 0]);
+    // Payload 2: fill-array-data for long[] {5000000000, 100}
+    let payload2 = insns.len();
+    insns.extend([0x0300, 8, 2, 0, 0xf200, 0x2a05, 0x0001, 0x0000, 100, 0, 0, 0]);
+    // Patch the two 31t offsets (relative to the instruction's own pc).
+    let off1 = (payload1 - fad1) as u32;
+    insns[fad1 + 1] = (off1 & 0xffff) as u16;
+    insns[fad1 + 2] = (off1 >> 16) as u16;
+    let off2 = (payload2 - fad2) as u32;
+    insns[fad2 + 1] = (off2 & 0xffff) as u16;
+    insns[fad2 + 2] = (off2 >> 16) as u16;
+
+    let code_main = CodeBlob {
+        registers_size: 14,
+        ins_size: 1,
+        outs_size: 2,
+        insns,
+    };
+
+    // bump(J)J: return x * 3 - 100. Param pair lands in v4-v5.
+    let code_bump = CodeBlob {
+        registers_size: 6,
+        ins_size: 2,
+        outs_size: 0,
+        insns: vec![
+            0x0018, 3, 0, 0, 0, // const-wide v0, #3
+            0x009d, 4, 0, // mul-long v0, v4, v0
+            0x0218, 100, 0, 0, 0, // const-wide v2, #100
+            0x009c, 0, 2, // sub-long v0, v0, v2
+            0x0010, // return-wide v0
+        ],
+    };
+
+    let code_init = CodeBlob {
+        registers_size: 1,
+        ins_size: 1,
+        outs_size: 0,
+        insns: vec![0x000e],
+    };
+
+    b.add_class(
+        t_wide,
+        t_object,
+        vec![
+            EncodedMeth {
+                method_idx: m_init,
+                access_flags: 0x10001,
+                code: Some(code_init),
+            },
+            EncodedMeth {
+                method_idx: m_main,
+                access_flags: 0x0009,
+                code: Some(code_main),
+            },
+            EncodedMeth {
+                method_idx: m_bump,
+                access_flags: 0x0009,
+                code: Some(code_bump),
+            },
+        ],
+    );
+
+    Ok(b.finish())
+}
+
 pub fn build_hello_apk() -> Result<Vec<u8>> {
     let dex = build_hello_dex()?;
     let mut cursor = std::io::Cursor::new(Vec::new());

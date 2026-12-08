@@ -29,6 +29,11 @@ pub enum HleObject {
 pub enum Value {
     Int(i32),
     Obj(u32), // index into HleHost.objects (0 = null)
+    /// A 64-bit wide value (`long`, or the bit pattern of a `double`).
+    /// Stored in the low register of a Dalvik register pair; the high
+    /// register of the pair holds a placeholder `Int(0)` (see
+    /// `Vm::set_reg_wide`).
+    Wide(i64),
 }
 
 impl Value {
@@ -37,6 +42,18 @@ impl Value {
             Value::Int(v) => v,
             Value::Obj(0) => 0,
             Value::Obj(i) => i as i32,
+            // Low half of a wide value (truncation, like long-to-int).
+            Value::Wide(w) => w as i32,
+        }
+    }
+
+    /// Read as a 64-bit wide value: ints sign-extend, object refs widen
+    /// to their index, wides pass through.
+    pub fn as_wide(self) -> i64 {
+        match self {
+            Value::Int(v) => v as i64,
+            Value::Obj(i) => i as i64,
+            Value::Wide(w) => w,
         }
     }
 }
@@ -56,17 +73,31 @@ impl HleHost {
     }
 
     pub fn alloc_array(&mut self, len: i32) -> Value {
+        self.alloc_array_with(len, Value::Int(0))
+    }
+
+    /// Allocate an array whose elements all start as `fill` (object
+    /// arrays pass `Obj(0)` so unset elements read as null, not as the
+    /// integer 0).
+    pub fn alloc_array_with(&mut self, len: i32, fill: Value) -> Value {
         let n = len.max(0) as usize;
         self.objects.push(HleObject::Array {
             len,
-            elems: vec![Value::Int(0); n],
+            elems: vec![fill; n],
         });
+        Value::Obj(self.objects.len() as u32)
+    }
+
+    /// Allocate an array pre-filled with `elems` (`filled-new-array`).
+    pub fn alloc_array_elems(&mut self, elems: Vec<Value>) -> Value {
+        let len = elems.len() as i32;
+        self.objects.push(HleObject::Array { len, elems });
         Value::Obj(self.objects.len() as u32)
     }
 
     pub fn array_len(&self, v: Value) -> Option<i32> {
         match v {
-            Value::Obj(0) | Value::Int(_) => None,
+            Value::Obj(0) | Value::Int(_) | Value::Wide(_) => None,
             Value::Obj(i) => match self.objects.get((i - 1) as usize) {
                 Some(HleObject::Array { len, .. }) => Some(*len),
                 _ => None,
@@ -76,7 +107,7 @@ impl HleHost {
 
     pub fn array_get(&self, arr: Value, idx: i32) -> Option<Value> {
         match arr {
-            Value::Obj(0) | Value::Int(_) => None,
+            Value::Obj(0) | Value::Int(_) | Value::Wide(_) => None,
             Value::Obj(i) => match self.objects.get((i - 1) as usize) {
                 Some(HleObject::Array { elems, .. }) => elems.get(idx as usize).copied(),
                 _ => None,
@@ -86,7 +117,7 @@ impl HleHost {
 
     pub fn array_set(&mut self, arr: Value, idx: i32, val: Value) -> bool {
         match arr {
-            Value::Obj(0) | Value::Int(_) => false,
+            Value::Obj(0) | Value::Int(_) | Value::Wide(_) => false,
             Value::Obj(i) => match self.objects.get_mut((i - 1) as usize) {
                 Some(HleObject::Array { elems, .. }) => {
                     if let Some(slot) = elems.get_mut(idx as usize) {
@@ -105,7 +136,7 @@ impl HleHost {
     /// matching JVM default field values.
     pub fn get_field(&self, obj: Value, field_idx: u32) -> Value {
         match obj {
-            Value::Obj(0) | Value::Int(_) => Value::Int(0),
+            Value::Obj(0) | Value::Int(_) | Value::Wide(_) => Value::Int(0),
             Value::Obj(i) => match self.objects.get((i - 1) as usize) {
                 Some(HleObject::Instance { fields, .. }) => fields
                     .iter()
@@ -121,7 +152,7 @@ impl HleHost {
     /// target is not a live instance.
     pub fn set_field(&mut self, obj: Value, field_idx: u32, val: Value) -> bool {
         match obj {
-            Value::Obj(0) | Value::Int(_) => false,
+            Value::Obj(0) | Value::Int(_) | Value::Wide(_) => false,
             Value::Obj(i) => match self.objects.get_mut((i - 1) as usize) {
                 Some(HleObject::Instance { fields, .. }) => {
                     if let Some(slot) = fields.iter_mut().find(|(idx, _)| *idx == field_idx) {
@@ -151,7 +182,7 @@ impl HleHost {
 
     pub fn get_string(&self, v: Value) -> Option<&str> {
         match v {
-            Value::Obj(0) | Value::Int(_) => None,
+            Value::Obj(0) | Value::Int(_) | Value::Wide(_) => None,
             Value::Obj(i) => match self.objects.get((i - 1) as usize) {
                 Some(HleObject::String(s)) => Some(s.as_str()),
                 _ => None,
@@ -193,6 +224,7 @@ impl HleHost {
         match v {
             Value::Obj(0) => "null".to_string(),
             Value::Int(n) => n.to_string(),
+            Value::Wide(w) => w.to_string(),
             Value::Obj(_) => match self.obj_slot(v) {
                 Some(slot) => match &self.objects[slot] {
                     HleObject::String(s) | HleObject::StringBuilder(s) => s.clone(),
@@ -306,6 +338,14 @@ impl HleHost {
         // HLE integer print (for arith fixtures)
         if class == "Lnekodroid/Hle;" && name == "printInt" {
             let n = args.last().map(|v| v.as_int()).unwrap_or(0);
+            self.log_line(format!("{n}"));
+            return Some(Value::Int(0));
+        }
+
+        // HLE long print (for wide fixtures): the wide argument arrives
+        // as a (lo, hi) register pair, like every HLE boundary call.
+        if class == "Lnekodroid/Hle;" && name == "printLong" {
+            let n = wide_pair(args, 0);
             self.log_line(format!("{n}"));
             return Some(Value::Int(0));
         }

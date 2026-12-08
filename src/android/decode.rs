@@ -14,6 +14,8 @@ pub struct Insn {
     pub f: u32,
     pub g: u32,
     pub raw0: u16,
+    /// 64-bit literal for the `const-wide` family (0 otherwise).
+    pub wide: i64,
 }
 
 pub fn decode(insns: &[u16], pc: usize) -> Option<Insn> {
@@ -30,6 +32,7 @@ pub fn decode(insns: &[u16], pc: usize) -> Option<Insn> {
         f: 0,
         g: 0,
         raw0,
+        wide: 0,
     };
 
     match op {
@@ -38,18 +41,52 @@ pub fn decode(insns: &[u16], pc: usize) -> Option<Insn> {
             insn.a = ((raw0 >> 8) & 0xf) as u32;
             insn.b = ((raw0 >> 12) & 0xf) as u32;
         }
-        opcodes::MOVE_FROM16 | opcodes::MOVE_OBJECT_FROM16 => {
+        opcodes::MOVE_FROM16 | opcodes::MOVE_OBJECT_FROM16 | opcodes::MOVE_WIDE_FROM16 => {
             insn.a = ((raw0 >> 8) & 0xff) as u32;
             insn.b = *insns.get(pc + 1)? as u32;
             insn.size = 2;
         }
-        opcodes::MOVE_16 => {
+        opcodes::MOVE_16 | opcodes::MOVE_WIDE_16 | opcodes::MOVE_OBJECT_16 => {
             insn.a = *insns.get(pc + 1)? as u32;
             insn.b = *insns.get(pc + 2)? as u32;
             insn.size = 3;
         }
-        opcodes::MOVE_RESULT | opcodes::MOVE_RESULT_OBJECT | opcodes::RETURN | opcodes::RETURN_OBJECT => {
+        opcodes::MOVE_RESULT
+        | opcodes::MOVE_RESULT_WIDE
+        | opcodes::MOVE_RESULT_OBJECT
+        | opcodes::RETURN
+        | opcodes::RETURN_WIDE
+        | opcodes::RETURN_OBJECT => {
             insn.a = ((raw0 >> 8) & 0xff) as u32;
+        }
+        opcodes::MOVE_WIDE => {
+            // 12x: B|A|op — pair move, same nibble layout as move.
+            insn.a = ((raw0 >> 8) & 0xf) as u32;
+            insn.b = ((raw0 >> 12) & 0xf) as u32;
+        }
+        opcodes::CONST_WIDE_16 => {
+            // 21s: AA|op BBBB — signed 16-bit literal, sign-extended.
+            insn.a = ((raw0 >> 8) & 0xff) as u32;
+            insn.wide = (*insns.get(pc + 1)? as i16) as i64;
+            insn.size = 2;
+        }
+        opcodes::CONST_WIDE_32 => {
+            // 31i: AA|op BBBBlo BBBBhi — signed 32-bit literal.
+            insn.a = ((raw0 >> 8) & 0xff) as u32;
+            let lo = *insns.get(pc + 1)? as u32;
+            let hi = *insns.get(pc + 2)? as u32;
+            insn.wide = ((lo | (hi << 16)) as i32) as i64;
+            insn.size = 3;
+        }
+        opcodes::CONST_WIDE => {
+            // 51l: AA|op + 4 code units, little-endian 64-bit literal.
+            insn.a = ((raw0 >> 8) & 0xff) as u32;
+            let mut bits: u64 = 0;
+            for i in 0..4 {
+                bits |= (*insns.get(pc + 1 + i)? as u64) << (16 * i);
+            }
+            insn.wide = bits as i64;
+            insn.size = 5;
         }
         opcodes::CONST_4 => {
             insn.a = ((raw0 >> 8) & 0xf) as u32;
@@ -82,12 +119,14 @@ pub fn decode(insns: &[u16], pc: usize) -> Option<Insn> {
         }
         opcodes::NEW_INSTANCE
         | opcodes::SGET
+        | opcodes::SGET_WIDE
         | opcodes::SGET_BOOLEAN
         | opcodes::SGET_OBJECT
         | opcodes::SGET_BYTE
         | opcodes::SGET_CHAR
         | opcodes::SGET_SHORT
         | opcodes::SPUT
+        | opcodes::SPUT_WIDE
         | opcodes::SPUT_BOOLEAN
         | opcodes::SPUT_OBJECT
         | opcodes::SPUT_BYTE
@@ -142,11 +181,55 @@ pub fn decode(insns: &[u16], pc: usize) -> Option<Insn> {
             insn.c = *insns.get(pc + 1)? as u32;
             insn.size = 2;
         }
-        opcodes::AGET | opcodes::APUT => {
+        opcodes::AGET
+        | opcodes::AGET_WIDE
+        | opcodes::AGET_OBJECT
+        | opcodes::AGET_BOOLEAN
+        | opcodes::AGET_BYTE
+        | opcodes::AGET_CHAR
+        | opcodes::AGET_SHORT
+        | opcodes::APUT
+        | opcodes::APUT_WIDE
+        | opcodes::APUT_OBJECT
+        | opcodes::APUT_BOOLEAN
+        | opcodes::APUT_BYTE
+        | opcodes::APUT_CHAR
+        | opcodes::APUT_SHORT => {
             // 23x: AA|op BBBB CCCC — vAA value, vBB array, vCC index
             insn.a = ((raw0 >> 8) & 0xff) as u32;
             insn.b = *insns.get(pc + 1)? as u32;
             insn.c = *insns.get(pc + 2)? as u32;
+            insn.size = 3;
+        }
+        opcodes::FILLED_NEW_ARRAY => {
+            // 35c: A|G|op BBBB F|E|D|C — same layout as invoke, but
+            // BBBB is a type index instead of a method index.
+            let a = ((raw0 >> 12) & 0xf) as u32; // element count
+            let g = ((raw0 >> 8) & 0xf) as u32;
+            let type_idx = *insns.get(pc + 1)? as u32;
+            let rest = *insns.get(pc + 2)?;
+            insn.a = a;
+            insn.b = type_idx;
+            insn.c = (rest & 0xf) as u32;
+            insn.d = ((rest >> 4) & 0xf) as u32;
+            insn.e = ((rest >> 8) & 0xf) as u32;
+            insn.f = ((rest >> 12) & 0xf) as u32;
+            insn.g = g;
+            insn.size = 3;
+        }
+        opcodes::FILLED_NEW_ARRAY_RANGE => {
+            // 3rc: AA|op BBBB CCCC — AA count, BBBB type, CCCC first reg
+            insn.a = ((raw0 >> 8) & 0xff) as u32;
+            insn.b = *insns.get(pc + 1)? as u32;
+            insn.c = *insns.get(pc + 2)? as u32;
+            insn.size = 3;
+        }
+        opcodes::FILL_ARRAY_DATA => {
+            // 31t: AA|op +32-bit signed offset to the payload, kept in b
+            insn.a = ((raw0 >> 8) & 0xff) as u32;
+            let lo = *insns.get(pc + 1)? as u32;
+            let hi = *insns.get(pc + 2)? as u32;
+            insn.b = lo | (hi << 16);
             insn.size = 3;
         }
         opcodes::ARRAY_LENGTH => {
@@ -155,12 +238,14 @@ pub fn decode(insns: &[u16], pc: usize) -> Option<Insn> {
             insn.b = ((raw0 >> 12) & 0xf) as u32;
         }
         opcodes::IGET
+        | opcodes::IGET_WIDE
         | opcodes::IGET_BOOLEAN
         | opcodes::IGET_OBJECT
         | opcodes::IGET_BYTE
         | opcodes::IGET_CHAR
         | opcodes::IGET_SHORT
         | opcodes::IPUT
+        | opcodes::IPUT_WIDE
         | opcodes::IPUT_BOOLEAN
         | opcodes::IPUT_OBJECT
         | opcodes::IPUT_BYTE
@@ -182,7 +267,19 @@ pub fn decode(insns: &[u16], pc: usize) -> Option<Insn> {
         | opcodes::XOR_INT
         | opcodes::SHL_INT
         | opcodes::SHR_INT
-        | opcodes::USHR_INT => {
+        | opcodes::USHR_INT
+        | opcodes::ADD_LONG
+        | opcodes::SUB_LONG
+        | opcodes::MUL_LONG
+        | opcodes::DIV_LONG
+        | opcodes::REM_LONG
+        | opcodes::AND_LONG
+        | opcodes::OR_LONG
+        | opcodes::XOR_LONG
+        | opcodes::SHL_LONG
+        | opcodes::SHR_LONG
+        | opcodes::USHR_LONG
+        | opcodes::CMP_LONG => {
             // 23x: AA|op BBBB CCCC
             insn.a = ((raw0 >> 8) & 0xff) as u32;
             insn.b = *insns.get(pc + 1)? as u32;
@@ -200,8 +297,35 @@ pub fn decode(insns: &[u16], pc: usize) -> Option<Insn> {
         | opcodes::SHL_INT_2ADDR
         | opcodes::SHR_INT_2ADDR
         | opcodes::USHR_INT_2ADDR
+        | opcodes::ADD_LONG_2ADDR
+        | opcodes::SUB_LONG_2ADDR
+        | opcodes::MUL_LONG_2ADDR
+        | opcodes::DIV_LONG_2ADDR
+        | opcodes::REM_LONG_2ADDR
+        | opcodes::AND_LONG_2ADDR
+        | opcodes::OR_LONG_2ADDR
+        | opcodes::XOR_LONG_2ADDR
+        | opcodes::SHL_LONG_2ADDR
+        | opcodes::SHR_LONG_2ADDR
+        | opcodes::USHR_LONG_2ADDR
         | opcodes::NEG_INT
         | opcodes::NOT_INT
+        | opcodes::NEG_LONG
+        | opcodes::NOT_LONG
+        | opcodes::NEG_FLOAT
+        | opcodes::NEG_DOUBLE
+        | opcodes::INT_TO_LONG
+        | opcodes::INT_TO_FLOAT
+        | opcodes::INT_TO_DOUBLE
+        | opcodes::LONG_TO_INT
+        | opcodes::LONG_TO_FLOAT
+        | opcodes::LONG_TO_DOUBLE
+        | opcodes::FLOAT_TO_INT
+        | opcodes::FLOAT_TO_LONG
+        | opcodes::FLOAT_TO_DOUBLE
+        | opcodes::DOUBLE_TO_INT
+        | opcodes::DOUBLE_TO_LONG
+        | opcodes::DOUBLE_TO_FLOAT
         | opcodes::INT_TO_BYTE
         | opcodes::INT_TO_CHAR
         | opcodes::INT_TO_SHORT => {

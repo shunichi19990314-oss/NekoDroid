@@ -42,4 +42,18 @@ invoke targets real code hits most):
 
 Covered end-to-end by the `strings` fixture DEX (`build_strings_dex`): a StringBuilder append chain plus equals/length/substring/valueOf print `Hello, count=42, 1, 15, Hello, 7`.
 
+Fork milestone 3 additions (wide values in the VM core + object/wide arrays):
+
+- [x] `Value::Wide(i64)`: a real 64-bit value stored in the low register of a pair (high register holds a placeholder). `push_frame` now walks a slot cursor so wide arguments occupy two frame slots — previously every parameter after a `long`/`double` landed one register off.
+- [x] `const-wide/16` / `const-wide/32` / `const-wide` (0x16–0x18), `move-wide` family (0x04–0x06), `move-result-wide` (0x0b), `return-wide` (0x10)
+- [x] Long arithmetic: `add`/`sub`/`mul`/`div`/`rem`/`and`/`or`/`xor-long` (0x9b–0xa2) and `/2addr` forms (0xbb–0xc2); `shl`/`shr`/`ushr-long` (0xa3–0xa5, 0xc3–0xc5) with the distance in a plain int register masked to 6 bits; `neg-long` / `not-long` (0x7d–0x7e); `cmp-long` (0xaa). Division by zero halts like an uncaught `ArithmeticException`; `MIN / -1` wraps.
+- [x] Conversions: `int-to-long` / `long-to-int` plus the full float/double bridge (0x81–0x8c) — doubles ride the same 64-bit storage as bit patterns. Full double *arithmetic* (`add-double` etc.) is still unimplemented.
+- [x] `iget-wide` / `iput-wide` / `sget-wide` / `sput-wide`, backed by the real field storage.
+- [x] Arrays: `aget-wide` / `aput-wide` (0x45 / 0x4c), `aget-object` / `aput-object` (0x46 / 0x4d), sub-int `aget-*` / `aput-*` variants with load-time narrowing (0x47–0x51), `filled-new-array` (0x24) and `filled-new-array/range` (0x25) for both narrow and wide element types, and `fill-array-data` (0x26) with payload parsing for element widths 1/2/4/8. `new-array` on reference-component types now null-fills its elements.
+- [x] **Field opcode renumbering (bug fix)**: milestones 1–2 skipped the `*-wide` slot in the iget/iput/sget/sput families, shifting boolean/byte/char/short one position low versus the Dalvik spec (0x53 decoded as `iget-boolean`; it is really `iget-wide`). All four families now match the official table, with the wide variants implemented. Object variants were already correct.
+
+Covered end-to-end by the `wide` fixture DEX (`build_wide_dex`): a long accumulator above 2^32 round-trips through a DEX method via `return-wide`, `fill-array-data` arrays sum in a loop, and an object array reads back — printing `14999999921, 150, 7, 5000000007, beta, 2`.
+
+Still missing (milestone 4 candidates): exception machinery (`throw`, `move-exception`, try/catch tables — the DEX parser still skips `tries_size`), `packed-switch` / `sparse-switch` payloads, `invoke-*/range` (0x74–0x78), double arithmetic, and multidex.
+
 Unimplemented opcodes log op+pc and halt the VM cleanly.
