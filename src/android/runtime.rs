@@ -104,7 +104,11 @@ impl AppRuntime {
             "launch: package={} activity={}",
             self.apk.package_name, dotted
         ));
-        self.enter_activity(class, None)
+        let r = self.enter_activity(class, None, None, None);
+        // The launcher's onCreate/onResume may itself have navigated
+        // (the splash-screen pattern).
+        self.drain_navigation();
+        r
     }
 
     /// Instantiate an Activity class and dispatch its `onCreate` —
@@ -114,7 +118,13 @@ impl AppRuntime {
     /// content view), its starting intent is registered for
     /// `getIntent()`, its DEX constructor runs to completion, and
     /// `onCreate` receives a real (empty) `android.os.Bundle`.
-    fn enter_activity(&mut self, class: &str, intent: Option<Value>) -> Result<()> {
+    fn enter_activity(
+        &mut self,
+        class: &str,
+        intent: Option<Value>,
+        request_code: Option<i32>,
+        caller: Option<Value>,
+    ) -> Result<()> {
         let dotted = crate::android::hle::dotted_name(class);
         // Navigation drains run after a completed batch, when the VM
         // sits stopped (halted, no halt reason). Clear that benign
@@ -131,7 +141,7 @@ impl AppRuntime {
             return Ok(());
         }
         let this = self.vm.host.alloc_instance(class.to_string());
-        self.vm.host.push_activity(this, intent);
+        self.vm.host.push_activity(this, intent, request_code, caller);
         // Real Android instantiates an Activity by running its
         // constructor (milestone 6): when the DEX defines a no-arg
         // `<init>` on the activity class itself, execute it to
@@ -160,7 +170,7 @@ impl AppRuntime {
         self.vm.host.log_line(format!(
             "launch: calling {dotted}.onCreate(Bundle)"
         ));
-        match self.vm.call_resolved(
+        let created = match self.vm.call_resolved(
             class,
             "onCreate",
             &["Landroid/os/Bundle;"],
@@ -177,7 +187,88 @@ impl AppRuntime {
                 let _ = self.vm.run_batch(100_000)?;
                 Ok(())
             }
+        };
+        // Android continues onCreate with onResume (through onStart,
+        // which this runtime does not model) — fork milestone 10.
+        // Dispatched only when the class overrides it.
+        if self.vm.halt_reason.is_none() {
+            self.dispatch_lifecycle(this, "onResume", &[], &[]);
         }
+        created
+    }
+
+    /// Dispatch an activity lifecycle callback (fork milestone 10)
+    /// when — and only when — the activity's class overrides it in
+    /// the DEX (`Vm::call_if_overridden`); an un-overridden callback
+    /// is the framework's no-op and is skipped without touching the
+    /// VM. A dispatched callback runs to completion before this
+    /// returns, so navigation ordering stays deterministic.
+    fn dispatch_lifecycle(
+        &mut self,
+        activity: Value,
+        name: &str,
+        params: &[&str],
+        extra_args: &[Value],
+    ) {
+        if self.vm.halt_reason.is_some() {
+            return; // an error halt ends the story, as in drain_navigation
+        }
+        self.vm.halted = false;
+        let mut args = vec![activity];
+        args.extend_from_slice(extra_args);
+        if self.vm.call_if_overridden(activity, name, params, "V", &args) {
+            let dotted = self
+                .vm
+                .host
+                .class_of(activity)
+                .map(|c| crate::android::hle::dotted_name(&c))
+                .unwrap_or_else(|| "?".to_string());
+            self.vm.host.log_line(format!("lifecycle: {dotted}.{name}"));
+            let _ = self.vm.run_batch(100_000);
+        }
+    }
+
+    /// Deliver a finished activity's result to the caller that
+    /// started it for a result (fork milestone 10): the caller's
+    /// `onActivityResult(requestCode, resultCode, data)` runs through
+    /// virtual dispatch when overridden. The result is what
+    /// `setResult` recorded, or Android's default
+    /// (`RESULT_CANCELED`, no data) when it never did. A caller that
+    /// has itself left the stack drops the result, as Android does.
+    fn deliver_result(&mut self, finished: &crate::android::hle::ActivityState) {
+        let (Some(request_code), Some(caller)) = (finished.request_code, finished.caller)
+        else {
+            return;
+        };
+        if !self
+            .vm
+            .host
+            .activity_stack
+            .iter()
+            .any(|s| s.activity == caller)
+        {
+            return;
+        }
+        let (result_code, data) = self.vm.host.take_activity_result(finished.activity);
+        let caller_name = self
+            .vm
+            .host
+            .class_of(caller)
+            .map(|c| crate::android::hle::dotted_name(&c))
+            .unwrap_or_else(|| "?".to_string());
+        self.vm.host.log_line(format!(
+            "onActivityResult: -> {caller_name} (requestCode={request_code}, resultCode={result_code})"
+        ));
+        self.dispatch_lifecycle(
+            caller,
+            "onActivityResult",
+            &["I", "I", "Landroid/content/Intent;"],
+            &[
+                Value::Int(request_code),
+                Value::Int(result_code),
+                data.unwrap_or(Value::Obj(0)),
+            ],
+        );
     }
 
     /// Process navigation requests the HLE recorded while DEX code
@@ -198,10 +289,16 @@ impl AppRuntime {
     ///   flags (`singleTop`, `CLEAR_TOP`, …) are not modelled.
     /// - `finish()` on the top activity pops it and restores the
     ///   covered activity's parked content view; `finish()` on a
-    ///   covered activity just removes its record. Lifecycle
-    ///   callbacks beyond `onCreate` (`onResume`, `onPause`, …) are
-    ///   not dispatched — the covered activity's view tree simply
-    ///   becomes visible again.
+    ///   covered activity just removes its record.
+    /// - Lifecycle (fork milestone 10): the covered activity's
+    ///   `onPause` runs before the new activity's `onCreate`; the
+    ///   new top's `onResume` runs after its `onCreate`. On return,
+    ///   the finishing activity's `onPause` runs first, then the
+    ///   restored caller's `onActivityResult` (when the finished
+    ///   activity was started for a result), then its `onResume` —
+    ///   Android's order. Callbacks dispatch only when the app class
+    ///   overrides them. `onStart`/`onStop`/`onDestroy` are not
+    ///   modelled.
     fn drain_navigation(&mut self) {
         // An error halt ends the story: do not resurrect the VM to
         // honour a navigation request recorded before the fault.
@@ -211,8 +308,8 @@ impl AppRuntime {
             return;
         }
         loop {
-            if let Some(intent) = self.vm.host.pending_start.take() {
-                match self.vm.host.intent_target(intent) {
+            if let Some(start) = self.vm.host.pending_start.take() {
+                match self.vm.host.intent_target(start.intent) {
                     Some(target) => {
                         if self.apk.dex.class_def(&target).is_none()
                             || !self.vm.class_is_a(&target, "Landroid/app/Activity;")
@@ -223,17 +320,29 @@ impl AppRuntime {
                             ));
                             continue;
                         }
+                        // The covered activity pauses before the
+                        // new one is created (Android's order).
+                        if let Some(top) =
+                            self.vm.host.activity_stack.last().map(|s| s.activity)
+                        {
+                            self.dispatch_lifecycle(top, "onPause", &[], &[]);
+                        }
                         self.vm.host.log_line(format!(
                             "startActivity: entering {}",
                             crate::android::hle::dotted_name(&target)
                         ));
-                        let _ = self.enter_activity(&target, Some(intent));
+                        let _ = self.enter_activity(
+                            &target,
+                            Some(start.intent),
+                            start.request_code,
+                            Some(start.caller),
+                        );
                     }
                     None => {
                         let action = self
                             .vm
                             .host
-                            .intent_action(intent)
+                            .intent_action(start.intent)
                             .unwrap_or_else(|| "(no action)".to_string());
                         self.vm.host.log_line(format!(
                             "startActivity: implicit intent (action={action}) is not supported"
@@ -257,31 +366,52 @@ impl AppRuntime {
 
     /// Remove an activity from the stack after its `finish()` call
     /// (fork milestone 9). When it was the top activity, the covered
-    /// activity's parked content view becomes visible again.
+    /// activity's parked content view becomes visible again; since
+    /// milestone 10 the top activity is paused first, its recorded
+    /// result is delivered to its caller, and the restored activity
+    /// is resumed — Android's order. Finishing a *covered* activity
+    /// just removes its record (no callbacks, no result delivery).
     fn finish_activity(&mut self, activity: Value) {
-        let host = &mut self.vm.host;
-        let Some(pos) = host
+        let Some(pos) = self
+            .vm
+            .host
             .activity_stack
             .iter()
             .position(|s| s.activity == activity)
         else {
-            host.log_line("finish: activity is not on the stack".to_string());
+            self.vm
+                .host
+                .log_line("finish: activity is not on the stack".to_string());
             return;
         };
-        let was_top = pos + 1 == host.activity_stack.len();
-        let state = host.activity_stack.remove(pos);
-        let dotted = host
+        let was_top = pos + 1 == self.vm.host.activity_stack.len();
+        if was_top {
+            self.dispatch_lifecycle(activity, "onPause", &[], &[]);
+        }
+        let state = self.vm.host.activity_stack.remove(pos);
+        let dotted = self
+            .vm
+            .host
             .class_of(state.activity)
             .map(|c| crate::android::hle::dotted_name(&c))
             .unwrap_or_else(|| "?".to_string());
-        host.log_line(format!("finish: {dotted} finished"));
+        self.vm
+            .host
+            .log_line(format!("finish: {dotted} finished"));
         if was_top {
-            let restored = host
+            let restored = self
+                .vm
+                .host
                 .activity_stack
                 .last()
                 .and_then(|s| s.content_view);
-            host.content_view = restored;
+            self.vm.host.content_view = restored;
             self.sync_canvas_to_content();
+            self.deliver_result(&state);
+            if let Some(top) = self.vm.host.activity_stack.last().map(|s| s.activity) {
+                self.dispatch_lifecycle(top, "onResume", &[], &[]);
+            }
+            self.vm.host.refresh_content_text();
         }
     }
 
@@ -289,31 +419,57 @@ impl AppRuntime {
     /// and restore the covered activity's parked content view.
     /// Returns false at the root activity (Android would leave the
     /// app; the runtime keeps the root on screen). The restored
-    /// activity is *not* re-created and gets no lifecycle callback —
-    /// its view tree is exactly the one it had when it was covered.
+    /// activity is *not* re-created — its view tree is exactly the
+    /// one it had when it was covered — but since milestone 10 it
+    /// goes through the same pause / result-delivery / resume
+    /// sequence as a `finish()` (a Back press delivers
+    /// `RESULT_CANCELED` unless the activity called `setResult`).
     pub fn back(&mut self) -> bool {
-        let host = &mut self.vm.host;
-        if host.activity_stack.len() <= 1 {
-            host.log_line("back: already at the root activity".to_string());
+        if self.vm.host.activity_stack.len() <= 1 {
+            self.vm
+                .host
+                .log_line("back: already at the root activity".to_string());
             return false;
         }
-        let finished = host.activity_stack.pop().expect("stack len > 1");
-        let finished_name = host
+        let top = self
+            .vm
+            .host
+            .activity_stack
+            .last()
+            .map(|s| s.activity)
+            .expect("stack len > 1");
+        self.dispatch_lifecycle(top, "onPause", &[], &[]);
+        let finished = self.vm.host.activity_stack.pop().expect("stack len > 1");
+        let finished_name = self
+            .vm
+            .host
             .class_of(finished.activity)
             .map(|c| crate::android::hle::dotted_name(&c))
             .unwrap_or_else(|| "?".to_string());
-        let restored = host.activity_stack.last().and_then(|s| s.content_view);
-        host.content_view = restored;
-        let top_name = host
+        let restored = self
+            .vm
+            .host
             .activity_stack
             .last()
-            .and_then(|s| host.class_of(s.activity))
+            .and_then(|s| s.content_view);
+        self.vm.host.content_view = restored;
+        let top_name = self
+            .vm
+            .host
+            .activity_stack
+            .last()
+            .and_then(|s| self.vm.host.class_of(s.activity))
             .map(|c| crate::android::hle::dotted_name(&c))
             .unwrap_or_else(|| "?".to_string());
-        host.log_line(format!(
+        self.vm.host.log_line(format!(
             "back: {finished_name} finished, returning to {top_name}"
         ));
         self.sync_canvas_to_content();
+        self.deliver_result(&finished);
+        if let Some(new_top) = self.vm.host.activity_stack.last().map(|s| s.activity) {
+            self.dispatch_lifecycle(new_top, "onResume", &[], &[]);
+        }
+        self.vm.host.refresh_content_text();
         true
     }
 
@@ -447,6 +603,11 @@ impl AppRuntime {
 
     pub fn logs_text(&self) -> String {
         self.vm.host.logs.join("\n")
+    }
+
+    /// The most recent toast text shown (fork milestone 10).
+    pub fn last_toast(&self) -> Option<&str> {
+        self.vm.host.last_toast.as_deref()
     }
 
     pub fn canvas_text(&self) -> String {
@@ -1205,6 +1366,107 @@ mod tests {
         );
         assert!(
             logs.contains("back: com.nekodroid.realnav.DetailActivity finished, returning to com.nekodroid.realnav.MainActivity"),
+            "logs were: {logs}"
+        );
+    }
+
+    #[test]
+    fn real_flow_apk_runs_default_method_result_and_lifecycle() {
+        // Milestone 10: a fifth real-toolchain APK
+        // (examples/real-flow/, default javac + d8 --no-desugaring).
+        // MainActivity implements the app-defined Greeter interface
+        // without overriding its default method; the Edit button
+        // startActivityForResult's EditorActivity, whose lambda Done
+        // button setResult(RESULT_OK, data)s and finish()es. The arc
+        // under test: interface default-method dispatch (both the
+        // invoke-interface and invoke-virtual shapes), a synchronized
+        // block, activity-result delivery, onPause/onResume ordering
+        // (observed through a SharedPreferences "life" log the app
+        // itself maintains), and a Toast.
+        let bytes = std::fs::read("testdata/real-flow.apk")
+            .expect("testdata/real-flow.apk (rebuild: examples/real-flow/build.sh)");
+        let mut rt = AppRuntime::load(&bytes).expect("load real flow apk");
+        assert_eq!(rt.apk.package_name, "com.nekodroid.realflow");
+        assert_eq!(
+            rt.apk.launcher_activity.as_deref(),
+            Some("Lcom/nekodroid/realflow/MainActivity;")
+        );
+
+        let res = rt.apk.resources.as_ref().expect("resources.arsc parsed");
+        let title_id = res.id_of("id", "title").expect("R.id.title") as i32;
+        let edit_id = res.id_of("id", "edit_button").expect("R.id.edit_button") as i32;
+        let input_id = res.id_of("id", "input").expect("R.id.input") as i32;
+        let done_id = res.id_of("id", "done_button").expect("R.id.done_button") as i32;
+
+        // The lifecycle log the app appends to SharedPreferences.
+        let life = |rt: &AppRuntime| -> String {
+            match rt.vm.host.prefs.get("flow").and_then(|m| m.get("life")) {
+                Some(crate::android::hle::StoredValue::Str(s)) => s.clone(),
+                other => panic!("life pref missing: {other:?}"),
+            }
+        };
+
+        // 1. Launch: the title is the Greeter *default method's*
+        // output (MainActivity never overrides greeting), the
+        // synchronized counter ran, and onCreate was followed by
+        // onResume.
+        rt.launch().expect("launch");
+        let _ = rt.run_batch(100_000).expect("run");
+        assert_eq!(
+            rt.vm.halt_reason,
+            None,
+            "onCreate returns normally; logs: {}",
+            rt.logs_text()
+        );
+        assert_eq!(
+            rt.vm.host.content_view_text().as_deref(),
+            Some("Hello, World\nopens=1\nEdit"),
+            "logs were: {}",
+            rt.logs_text()
+        );
+        assert_eq!(life(&rt), "create;resume;");
+        assert_eq!(rt.vm.host.activity_stack.len(), 1);
+
+        // 2. Tap Edit: MainActivity pauses, EditorActivity opens.
+        assert!(rt.click(edit_id), "edit click; logs: {}", rt.logs_text());
+        assert_eq!(rt.vm.halt_reason, None, "logs: {}", rt.logs_text());
+        assert_eq!(rt.vm.host.activity_stack.len(), 2);
+        assert_eq!(life(&rt), "create;resume;pause;");
+        assert_eq!(
+            rt.vm.host.content_view_text().as_deref(),
+            Some("Done"),
+            "editor screen; logs: {}",
+            rt.logs_text()
+        );
+
+        // 3. Type a name and tap Done: the lambda packages the
+        // result, setResult + finish deliver it, and MainActivity's
+        // onActivityResult (before its onResume) rewrites the title
+        // through the default method and shows the toast.
+        assert!(rt.set_view_text(input_id, "Neko"), "type into EditText");
+        assert!(rt.click(done_id), "done click; logs: {}", rt.logs_text());
+        assert_eq!(rt.vm.halt_reason, None, "logs: {}", rt.logs_text());
+        assert_eq!(rt.vm.host.activity_stack.len(), 1);
+        assert_eq!(rt.view_text(title_id).as_deref(), Some("Hello, Neko"));
+        assert_eq!(
+            rt.vm.host.content_view_text().as_deref(),
+            Some("Hello, Neko\nopens=1\nEdit")
+        );
+        assert_eq!(rt.last_toast(), Some("Saved: Neko"));
+        assert_eq!(life(&rt), "create;resume;pause;result;resume;");
+
+        let logs = rt.logs_text();
+        assert!(
+            logs.contains("onActivityResult: -> com.nekodroid.realflow.MainActivity (requestCode=7, resultCode=-1)"),
+            "logs were: {logs}"
+        );
+        assert!(logs.contains("toast: Saved: Neko"), "logs were: {logs}");
+        assert!(
+            logs.contains("lifecycle: com.nekodroid.realflow.MainActivity.onPause"),
+            "logs were: {logs}"
+        );
+        assert!(
+            logs.contains("lifecycle: com.nekodroid.realflow.MainActivity.onActivityResult"),
             "logs were: {logs}"
         );
     }

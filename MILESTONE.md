@@ -611,18 +611,81 @@ passing**. Web build (`npm run build`) passes.
   staging/commit visibility. The three existing real-APK tests pass
   unchanged.
 
-### Next (milestone 10 candidates)
+## Milestone 10 — dispatch completeness + navigation fidelity + Toast
 
-- Interface default methods; array component-type tracking for
-  `instance-of`/`check-cast`; `monitor-enter`/`exit`.
-- `startActivityForResult` result delivery (`setResult` +
-  `onActivityResult`) and lifecycle callbacks (`onResume`/`onPause`
-  on navigation) — the next layer of multi-screen fidelity.
+- **Interface default methods** (`Vm::resolve_dispatch`): virtual /
+  interface dispatch now follows ART's selection order. A concrete
+  class-chain implementation wins; when the chain yields nothing —
+  or only an abstract declaration — the receiver's interface
+  closure is searched for a concrete default method. Selection is
+  the JVMS "maximally specific superinterface" rule: a candidate
+  declared by interface I is shadowed by one declared by a
+  subinterface of I; among unshadowed candidates the first in
+  closure order (superclass chain upward, interfaces depth-first in
+  declaration order) wins. This works for app-defined interfaces in
+  the DEX — previously such calls fell through to stub-success and
+  silently produced 0.
+- **`monitor-enter` / `monitor-exit`** (0x1d / 0x1e, decoded as 11x):
+  correct no-ops in this single-threaded VM, with the operand still
+  validated (null raises a catchable NPE, as ART does for
+  `synchronized (null)`). `synchronized` blocks and methods run.
+- **Activity results**: `startActivityForResult(Intent, int)`
+  records (caller, request code) on the new activity's stack
+  record; `setResult(int[, Intent])` records the outcome on the
+  host. When the callee finishes (`finish()` or the host Back
+  button), the runtime delivers
+  `onActivityResult(requestCode, resultCode, data)` to the caller
+  through virtual dispatch — but only when the caller's class
+  actually overrides it (`Vm::call_if_overridden`). No `setResult`
+  means Android's default: `RESULT_CANCELED` (0), null data. A
+  caller that has left the stack drops the result.
+- **Lifecycle minimum**: on navigation the covered activity's
+  `onPause` runs before the new activity's `onCreate`, and the new
+  top's `onResume` after it; on return, the finishing activity's
+  `onPause`, then the caller's `onActivityResult`, then its
+  `onResume` — Android's order. Every callback dispatches only when
+  the app class overrides it; `onStart` / `onStop` / `onDestroy`
+  are not modelled. Framework `static final` constants read via
+  `sget` (`Activity.RESULT_OK` = -1, `Toast.LENGTH_SHORT`,
+  `View.VISIBLE`, …) are answered from a small table, since
+  framework classes have no DEX storage here.
+- **`android.widget.Toast`**: `makeText` (CharSequence and
+  string-resource forms) builds a real Toast object; `show()`
+  records the text on the host (`last_toast` / `toasts`), logs a
+  `toast: …` line, and the web demo shows it as a banner
+  (`hle_last_toast` export). `setText` / `setDuration` /
+  `getDuration` mutate the object.
+- **The fifth real APK** (`examples/real-flow/` →
+  `testdata/real-flow.apk`, 12,847 bytes; default javac,
+  `d8 --min-api 26 --no-desugaring`): `MainActivity` implements the
+  app-defined `Greeter` interface without overriding its default
+  `greeting` method, guards a SharedPreferences counter with a
+  `synchronized` block, appends lifecycle tokens to a prefs "life"
+  log, and `startActivityForResult`s `EditorActivity`, whose lambda
+  Done button `setResult(RESULT_OK, data)` + `finish()`es. The test
+  `real_flow_apk_runs_default_method_result_and_lifecycle` asserts:
+  launch renders `Hello, World` / `opens=1` / `Edit` with life
+  `create;resume;`; Edit → life `…pause;`, editor screen `Done`;
+  type "Neko", Done → title `Hello, Neko`, toast `Saved: Neko`
+  recorded, life `…result;resume;`, stack back to depth 1. A new
+  HLE unit test covers Toast makeText/show/setText. The four
+  existing real-APK tests pass unchanged.
+
+Tests: `cargo test --lib` **220 → 222 passing**; `npm run build`
+passes.
+
+### Next (milestone 11 candidates)
+
+- Array component-type tracking for `instance-of`/`check-cast`
+  (arrays currently answer as `Object`/`Cloneable`/`Serializable`
+  only).
 - `invoke-polymorphic` and `const-method-handle`/`const-method-type`
   execution, if a real APK ever demands them here.
 - A broader widget/framework surface as real APKs demand it
-  (`Toast`, `AlertDialog`, menus, `getSystemService`), and
-  disk-persisted SharedPreferences if a session model ever wants
-  it.
+  (`AlertDialog`, menus, `getSystemService`, `ListView` adapters),
+  and disk-persisted SharedPreferences if a session model ever
+  wants it.
+- `onStart`/`onStop`/`onDestroy` and launch modes (`singleTop`,
+  `CLEAR_TOP`) if a real app needs the fidelity.
 - Layout geometry/hints if a visual renderer ever replaces the
   text one.

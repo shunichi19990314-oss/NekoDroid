@@ -58,6 +58,8 @@ pub fn decode(insns: &[u16], pc: usize) -> Option<Insn> {
         | opcodes::RETURN
         | opcodes::RETURN_WIDE
         | opcodes::RETURN_OBJECT
+        | opcodes::MONITOR_ENTER
+        | opcodes::MONITOR_EXIT
         | opcodes::THROW => {
             // 11x family: AA|op
             insn.a = ((raw0 >> 8) & 0xff) as u32;

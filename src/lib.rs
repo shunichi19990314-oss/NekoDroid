@@ -745,6 +745,19 @@ pub fn hle_back() -> bool {
     })
 }
 
+/// The most recent toast text shown in the HLE session (milestone
+/// 10), or an empty string when no toast has been shown. Toasts also
+/// appear in `hle_logs` as `toast: …` lines.
+#[wasm_bindgen]
+pub fn hle_last_toast() -> String {
+    HLE_RT.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .and_then(|rt| rt.last_toast().map(|s| s.to_string()))
+            .unwrap_or_default()
+    })
+}
+
 /// Simulate typing into the HLE session's view with the given
 /// resource ID (an `EditText`): replaces its text (milestone 7).
 #[wasm_bindgen]

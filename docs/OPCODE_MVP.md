@@ -68,7 +68,7 @@ Covered end-to-end by the `exceptions` fixture DEX (`build_exceptions_dex`): a t
 Fork milestone 5 additions (real class hierarchy, virtual dispatch, first Activity launch path):
 
 - [x] **Class model**: class defs now parse `interfaces_off` type lists (`ClassDef.interfaces`). The hierarchy view combines DEX class defs with a built-in parent/interface table extended to the Android framework chain (`Activity` → `ContextThemeWrapper` → `ContextWrapper` → `Context` → `Object`; `View`/`ViewGroup`/`TextView`/`Button`/`LinearLayout`; `Bundle`) and the well-known `java.lang` interfaces (`String` implements `CharSequence`/`Serializable`/`Comparable`, …). `class_is_a` consults interfaces, so interface-typed catch handlers and type checks work.
-- [x] **Virtual dispatch**: `invoke-virtual` / `invoke-interface` (and `/range` forms) resolve against the receiver's runtime class, walking the superclass chain matching name + prototype — overrides win, and methods defined only on a base class are found on subclass instances. A null receiver raises `NullPointerException`. `invoke-super` starts resolution at the superclass of the calling class (anchored on the executing frame's method class — the resolved defining class when the method was itself dispatched, otherwise the reference class; documented approximation). `invoke-direct` / `invoke-static` keep exact method-idx resolution. HLE dispatch for `java`/`android` stub classes still runs first. Interface *default* methods are not modelled: an interface method with no implementation on the receiver's class chain falls through to the stub-success path.
+- [x] **Virtual dispatch**: `invoke-virtual` / `invoke-interface` (and `/range` forms) resolve against the receiver's runtime class, walking the superclass chain matching name + prototype — overrides win, and methods defined only on a base class are found on subclass instances. A null receiver raises `NullPointerException`. `invoke-super` starts resolution at the superclass of the calling class (anchored on the executing frame's method class — the resolved defining class when the method was itself dispatched, otherwise the reference class; documented approximation). `invoke-direct` / `invoke-static` keep exact method-idx resolution. HLE dispatch for `java`/`android` stub classes still runs first. Interface *default* methods are resolved since milestone 10 (see the milestone-10 section below).
 - [x] `instance-of` (0x20, 22c): real implementation on the hierarchy — null → 0; arrays are instances of `Object`/`Cloneable`/`Serializable` only (the heap does not record array component types, so array-to-array checks answer 0 — documented limit).
 - [x] `check-cast` (0x1f) is no longer a soft no-op: a failed check raises a catchable `ClassCastException` ("<src> cannot be cast to <dst>") through the milestone-4 machinery.
 - [x] **Binary AXML**: `AndroidManifest.xml` is parsed for real (string pool — UTF-16 and UTF-8 — plus a start/end-element chunk walk): package name, and the activity carrying a MAIN/LAUNCHER intent-filter, resolved to a DEX descriptor. The text-manifest fixture format still works.
@@ -169,15 +169,69 @@ navigation, SharedPreferences):
   `Hello from MainActivity` and `visits=1`; Back restores the main
   screen; click again → `visits=2`; Back at the root is refused.
 
-Still missing (milestone 10 candidates): interface default methods,
-array component-type tracking for `instance-of`/`check-cast`,
-`monitor-enter`/`exit`, `invoke-polymorphic`,
+## Milestone 10 — dispatch completeness, results, lifecycle, Toast
+
+- [x] **Interface default methods**: `invoke-virtual` /
+  `invoke-interface` (and `/range` forms) use
+  `Vm::resolve_dispatch`. A concrete class-chain implementation
+  wins; otherwise the receiver's interface closure is searched for
+  a concrete default method declared by an interface in the DEX
+  (app-defined interfaces included). Selection follows the JVMS
+  maximally-specific-superinterface rule: a candidate from
+  interface I is shadowed by one from a subinterface of I; ties
+  (impossible in javac-accepted code) break by closure order —
+  superclass chain upward, interfaces depth-first in declaration
+  order. The default body runs as ordinary DEX code with the
+  receiver as `this`.
+- [x] **`monitor-enter` / `monitor-exit`** (0x1d / 0x1e, 11x):
+  no-ops in the single-threaded VM, with null-operand validation
+  (catchable `NullPointerException`, as ART). `synchronized`
+  blocks and methods run.
+- [x] **Activity results**: `startActivityForResult(Intent, int)`
+  records (caller, request code); `setResult(int[, Intent])`
+  records the outcome; on `finish()` / host Back the runtime
+  delivers `onActivityResult(requestCode, resultCode, data)` to
+  the caller through virtual dispatch when the caller's class
+  overrides it. Default when `setResult` was never called:
+  `RESULT_CANCELED` (0), null data.
+- [x] **Lifecycle minimum**: `onPause` / `onResume` dispatched on
+  navigation in Android's order (covered `onPause` → new
+  `onCreate` → new `onResume`; finishing `onPause` →
+  `onActivityResult` → restored `onResume`), only when the app
+  class overrides the callback (`Vm::call_if_overridden`).
+  `onStart` / `onStop` / `onDestroy` are not modelled.
+- [x] **Framework constants via `sget`**: `Activity.RESULT_OK`
+  (-1), `RESULT_CANCELED`, `RESULT_FIRST_USER`,
+  `Toast.LENGTH_SHORT` / `LENGTH_LONG`, `Context.MODE_PRIVATE`,
+  `View.VISIBLE` / `INVISIBLE` / `GONE` / `NO_ID` answer from a
+  table — framework classes have no DEX field storage here.
+- [x] **`android.widget.Toast`**: `makeText` (CharSequence and
+  string-resource forms), `show()` (records the text on the host —
+  `last_toast` / `toasts` — and logs `toast: …`), `setText`,
+  `setDuration`, `getDuration`. No visual overlay; the web demo
+  shows the latest toast as a banner (`hle_last_toast`).
+- [x] **Fifth real-toolchain proof**: `testdata/real-flow.apk`
+  (sources in `examples/real-flow/`, default javac,
+  `d8 --min-api 26 --no-desugaring`). `MainActivity` implements
+  the app-defined `Greeter` interface without overriding its
+  default `greeting` method, guards a prefs counter with a
+  `synchronized` block, logs lifecycle tokens to SharedPreferences,
+  and `startActivityForResult`s `EditorActivity`, whose lambda
+  Done button `setResult(RESULT_OK, data)` + `finish()`es. The
+  Rust test `real_flow_apk_runs_default_method_result_and_lifecycle`
+  asserts: launch renders `Hello, World` / `opens=1` / `Edit`,
+  life log `create;resume;`; Edit → `…pause;`, editor screen;
+  type `Neko`, Done → title `Hello, Neko`, toast `Saved: Neko`,
+  life log `…result;resume;`.
+
+Still missing (milestone 11 candidates): array component-type
+tracking for `instance-of`/`check-cast`, `invoke-polymorphic`,
 `const-method-handle`/`const-method-type` execution, layout
 geometry (the inflater is text-only: no measurement, no
-`layout_weight`, hints not rendered), `startActivityForResult`
-result delivery, implicit-intent resolution, lifecycle callbacks
-beyond `onCreate`, persistent (disk-backed) SharedPreferences, and
-the broader framework surface real apps touch (`Toast`, dialogs,
-`getSystemService`, menus, …).
+`layout_weight`, hints not rendered), implicit-intent resolution,
+launch modes (`singleTop`, `CLEAR_TOP`), `onStart`/`onStop`/
+`onDestroy`, persistent (disk-backed) SharedPreferences, and the
+broader framework surface real apps touch (dialogs,
+`getSystemService`, menus, `ListView` adapters, …).
 
 Unimplemented opcodes log op+pc and halt the VM cleanly.

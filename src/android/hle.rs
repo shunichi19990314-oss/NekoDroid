@@ -46,7 +46,19 @@ pub struct HleHost {
     /// point's batch completes (`AppRuntime::drain_navigation`) —
     /// which is also how Android behaves: the new activity is created
     /// after the caller's current callback returns.
-    pub pending_start: Option<Value>,
+    pub pending_start: Option<PendingStart>,
+    /// Results recorded by `Activity.setResult` (fork milestone 10),
+    /// keyed by the activity object's index: (result code, data
+    /// intent). Consumed by the runtime when the activity finishes;
+    /// an activity that finishes without calling `setResult` yields
+    /// Android's default, `RESULT_CANCELED` (0) with no data.
+    pub activity_results: std::collections::HashMap<u32, (i32, Option<Value>)>,
+    /// Every toast text shown this session, in order (fork milestone
+    /// 10). Toasts have no view tree here; the log line and this
+    /// record are their observable effect.
+    pub toasts: Vec<String>,
+    /// The most recent toast text shown, if any (fork milestone 10).
+    pub last_toast: Option<String>,
     /// A `finish()` request recorded by the HLE (fork milestone 9):
     /// the activity object to finish. Drained like `pending_start`.
     pub pending_finish: Option<Value>,
@@ -69,6 +81,26 @@ pub struct ActivityState {
     /// it. `None` while it is the top activity — then the live tree
     /// is `HleHost::content_view`.
     pub content_view: Option<Value>,
+    /// The request code when this activity was started with
+    /// `startActivityForResult` (fork milestone 10); `caller` is the
+    /// activity that started it and receives `onActivityResult` when
+    /// this one finishes. Both `None` for plain `startActivity` and
+    /// for the launcher activity.
+    pub request_code: Option<i32>,
+    pub caller: Option<Value>,
+}
+
+/// A recorded `startActivity` / `startActivityForResult` request
+/// (fork milestones 9–10), drained by `AppRuntime::drain_navigation`.
+#[derive(Debug, Clone)]
+pub struct PendingStart {
+    /// The Intent object to start.
+    pub intent: Value,
+    /// The request code for `startActivityForResult`; `None` for a
+    /// plain `startActivity`.
+    pub request_code: Option<i32>,
+    /// The activity that issued the start — the result recipient.
+    pub caller: Value,
 }
 
 /// A typed value stored in a `Bundle`, an `Intent`'s extras, or a
@@ -146,6 +178,11 @@ pub enum HleObject {
     /// Carries no state of its own: `getString` resolves through the
     /// host's resource table (`HleHost::resources`).
     AndroidResources,
+    /// An `android.widget.Toast` (fork milestone 10): the text set
+    /// by `makeText` / `setText` and the duration constant. `show()`
+    /// records the text on the host (`toasts` / `last_toast`) and
+    /// logs it — there is no overlay renderer to draw it on.
+    Toast { text: String, duration: i32 },
     /// An `android.content.SharedPreferences` handle (fork milestone
     /// 9): just the file name; the data lives in `HleHost::prefs`,
     /// shared across activities for the whole session.
@@ -297,6 +334,7 @@ impl HleHost {
             HleObject::AndroidResources => {
                 Some("Landroid/content/res/Resources;".to_string())
             }
+            HleObject::Toast { .. } => Some("Landroid/widget/Toast;".to_string()),
             HleObject::SharedPreferences { .. } => {
                 Some("Landroid/content/SharedPreferences;".to_string())
             }
@@ -458,7 +496,13 @@ impl HleHost {
     /// its stack record, the new activity becomes the top with no
     /// content view yet, and its starting intent is registered for
     /// `getIntent()`.
-    pub fn push_activity(&mut self, activity: Value, intent: Option<Value>) {
+    pub fn push_activity(
+        &mut self,
+        activity: Value,
+        intent: Option<Value>,
+        request_code: Option<i32>,
+        caller: Option<Value>,
+    ) {
         if let Some(top) = self.activity_stack.last_mut() {
             top.content_view = self.content_view;
         }
@@ -466,11 +510,38 @@ impl HleHost {
             activity,
             intent,
             content_view: None,
+            request_code,
+            caller,
         });
         self.content_view = None;
         if let Some(intent) = intent {
             self.set_activity_intent(activity, intent);
         }
+    }
+
+    /// Record a `setResult` call for an activity (fork milestone
+    /// 10). The runtime reads it back when the activity finishes.
+    pub fn set_activity_result(&mut self, activity: Value, code: i32, data: Option<Value>) {
+        if let Some(key) = self.obj_key(activity) {
+            self.activity_results.insert(key, (code, data));
+        }
+    }
+
+    /// Take the result an activity recorded with `setResult`,
+    /// defaulting to Android's no-setResult outcome:
+    /// `RESULT_CANCELED` (0) and no data intent.
+    pub fn take_activity_result(&mut self, activity: Value) -> (i32, Option<Value>) {
+        self.obj_key(activity)
+            .and_then(|k| self.activity_results.remove(&k))
+            .unwrap_or((0, None))
+    }
+
+    /// Record a shown toast (fork milestone 10): kept on the host
+    /// for tests / the web UI and written to the log, logcat-style.
+    pub fn record_toast(&mut self, text: String) {
+        self.log_line(format!("toast: {text}"));
+        self.last_toast = Some(text.clone());
+        self.toasts.push(text);
     }
 
     /// True when `v` refers to an array object.
@@ -886,6 +957,9 @@ impl HleHost {
                     HleObject::PrefsEditor { name, .. } => {
                         format!("SharedPreferences$Editor[{name}]@{:x}", slot + 1)
                     }
+                    HleObject::Toast { text, .. } => {
+                        format!("Toast[{text}]@{:x}", slot + 1)
+                    }
                     HleObject::Null => "null".to_string(),
                 },
                 None => "null".to_string(),
@@ -1152,6 +1226,7 @@ impl HleHost {
             "Landroid/content/res/Resources;" => {
                 return self.try_invoke_resources(method, args)
             }
+            "Landroid/widget/Toast;" => return self.try_invoke_toast(method, args),
             "Landroid/content/SharedPreferences;" => {
                 return self.try_invoke_prefs(method, args)
             }
@@ -1162,6 +1237,100 @@ impl HleHost {
             _ => {}
         }
         self.try_invoke_context(method, args)
+    }
+
+    /// Slot of `v` as a Toast object, converting a not-yet-
+    /// constructed `android.widget.Toast` instance on first use.
+    fn as_toast(&mut self, v: Value) -> Option<usize> {
+        let slot = self.obj_slot(v)?;
+        match &self.objects[slot] {
+            HleObject::Toast { .. } => Some(slot),
+            HleObject::Instance { class, .. } if class == "Landroid/widget/Toast;" => {
+                self.objects[slot] = HleObject::Toast {
+                    text: String::new(),
+                    duration: 0,
+                };
+                Some(slot)
+            }
+            _ => None,
+        }
+    }
+
+    /// Resolve a Toast text argument: a CharSequence value's string
+    /// content, or an `Int` read as a string-resource ID.
+    fn toast_text_arg(&self, v: Value) -> String {
+        if let Some(s) = self.string_content(v) {
+            return s;
+        }
+        if let Value::Int(id) = v {
+            if id > 0 {
+                if let Some(s) = self.resources.as_ref().and_then(|r| r.string(id as u32)) {
+                    return s;
+                }
+            }
+        }
+        String::new()
+    }
+
+    /// `android.widget.Toast` (fork milestone 10): `makeText` (both
+    /// the CharSequence and the string-resource forms) builds a real
+    /// Toast object; `show()` records the text on the host and logs
+    /// it (`toast: …`) — the observable effect of a toast in a
+    /// text-rendered UI. `setText` / `setDuration` mutate the object.
+    fn try_invoke_toast(&mut self, method: &MethodId, args: &[Value]) -> Option<Value> {
+        let name = method.name.as_str();
+        match name {
+            "makeText" => {
+                // Static: (Context, CharSequence|int, int duration).
+                let text = self.toast_text_arg(*args.get(1)?);
+                let duration = args.get(2).map(|v| v.as_int()).unwrap_or(0);
+                self.objects.push(HleObject::Toast { text, duration });
+                Some(Value::Obj(self.objects.len() as u32))
+            }
+            "<init>" => {
+                if let Some(recv) = args.first().copied() {
+                    let _ = self.as_toast(recv);
+                }
+                Some(Value::Int(0))
+            }
+            "show" => {
+                let recv = *args.first()?;
+                let slot = self.as_toast(recv)?;
+                let text = match &self.objects[slot] {
+                    HleObject::Toast { text, .. } => text.clone(),
+                    _ => return None,
+                };
+                self.record_toast(text);
+                Some(Value::Int(0))
+            }
+            "setText" => {
+                let recv = *args.first()?;
+                let slot = self.as_toast(recv)?;
+                let text = self.toast_text_arg(*args.get(1)?);
+                if let HleObject::Toast { text: t, .. } = &mut self.objects[slot] {
+                    *t = text;
+                }
+                Some(Value::Int(0))
+            }
+            "setDuration" => {
+                let recv = *args.first()?;
+                let slot = self.as_toast(recv)?;
+                let d = args.get(1).map(|v| v.as_int()).unwrap_or(0);
+                if let HleObject::Toast { duration, .. } = &mut self.objects[slot] {
+                    *duration = d;
+                }
+                Some(Value::Int(0))
+            }
+            "getDuration" => {
+                let recv = *args.first()?;
+                let slot = self.as_toast(recv)?;
+                match &self.objects[slot] {
+                    HleObject::Toast { duration, .. } => Some(Value::Int(*duration)),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
     }
 
     /// Slot of `v` as a Bundle object, converting a not-yet-
@@ -1809,6 +1978,19 @@ impl HleHost {
                 if !matches!(self.objects[islot], HleObject::Intent { .. }) {
                     return None;
                 }
+                // The request code distinguishes the two entry
+                // points (milestone 10): startActivityForResult's
+                // second parameter is the code the result comes back
+                // with. A negative code means "no result wanted" in
+                // Android; it degrades to a plain start.
+                let request_code = if name == "startActivityForResult" {
+                    match args.get(2).map(|v| v.as_int()) {
+                        Some(c) if c >= 0 => Some(c),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
                 // Record only: HLE code cannot run DEX, so the
                 // runtime starts the target after the current host
                 // entry point's batch (AppRuntime::drain_navigation).
@@ -1816,7 +1998,25 @@ impl HleHost {
                     Some(t) => format!("startActivity: -> {}", dotted_name(&t)),
                     None => "startActivity: implicit intent".to_string(),
                 });
-                self.pending_start = Some(intent);
+                self.pending_start = Some(PendingStart {
+                    intent,
+                    request_code,
+                    caller: recv,
+                });
+                Some(Value::Int(0))
+            }
+            "setResult" => {
+                // `setResult(int)` / `setResult(int, Intent)` —
+                // final on Activity, so no DEX class defines it and
+                // recording here is the only path (milestone 10). The
+                // runtime delivers it to the caller's
+                // onActivityResult when this activity finishes.
+                let code = args.get(1)?.as_int();
+                let data = args.get(2).copied().filter(|v| {
+                    self.obj_slot(*v)
+                        .is_some_and(|s| matches!(self.objects[s], HleObject::Intent { .. }))
+                });
+                self.set_activity_result(recv, code, data);
                 Some(Value::Int(0))
             }
             "finish" => {
@@ -2922,6 +3122,52 @@ mod tests {
         host.try_invoke(&rem, &[b, key]);
         assert_eq!(host.try_invoke(&has, &[b, key]), Some(Value::Int(0)));
         assert_eq!(host.try_invoke(&size, &[b]), Some(Value::Int(2)));
+    }
+
+    #[test]
+    fn toast_make_text_show_and_set_text() {
+        // Milestone 10: makeText builds a real Toast object; show()
+        // records the text on the host and logs it; setText replaces
+        // the text a later show() reports.
+        let mut host = HleHost::default();
+        let ctx = host.alloc_instance("Landroid/app/Activity;".to_string());
+        let msg = host.alloc_string("Saved: Neko".to_string());
+        let make = mid(
+            "Landroid/widget/Toast;",
+            "makeText",
+            "Landroid/widget/Toast;",
+            &[
+                "Landroid/content/Context;",
+                "Ljava/lang/CharSequence;",
+                "I",
+            ],
+        );
+        let toast = host
+            .try_invoke(&make, &[ctx, msg, Value::Int(0)])
+            .expect("makeText returns the toast");
+        assert_eq!(host.class_of(toast).as_deref(), Some("Landroid/widget/Toast;"));
+        assert_eq!(host.last_toast, None, "nothing shown yet");
+
+        let show = mid("Landroid/widget/Toast;", "show", "V", &[]);
+        assert_eq!(host.try_invoke(&show, &[toast]), Some(Value::Int(0)));
+        assert_eq!(host.last_toast.as_deref(), Some("Saved: Neko"));
+        assert_eq!(host.toasts, vec!["Saved: Neko".to_string()]);
+        assert!(host.logs.iter().any(|l| l == "toast: Saved: Neko"));
+
+        let other = host.alloc_string("Again".to_string());
+        let set_text = mid(
+            "Landroid/widget/Toast;",
+            "setText",
+            "V",
+            &["Ljava/lang/CharSequence;"],
+        );
+        assert_eq!(
+            host.try_invoke(&set_text, &[toast, other]),
+            Some(Value::Int(0))
+        );
+        assert_eq!(host.try_invoke(&show, &[toast]), Some(Value::Int(0)));
+        assert_eq!(host.last_toast.as_deref(), Some("Again"));
+        assert_eq!(host.toasts.len(), 2);
     }
 
     #[test]

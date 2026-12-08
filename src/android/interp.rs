@@ -415,6 +415,22 @@ impl Vm {
                 self.set_reg(frame_idx, insn.a, exc)?;
                 self.stack[frame_idx].pc += insn.size;
             }
+            opcodes::MONITOR_ENTER | opcodes::MONITOR_EXIT => {
+                // Single-threaded VM (fork milestone 10): there is
+                // no contention to model, so acquiring/releasing a
+                // monitor is a no-op — but the operand is still
+                // validated, because ART throws NullPointerException
+                // for `synchronized (null)` and for a monitor-exit
+                // without a matching enter on a null reference. This
+                // is what makes `synchronized` blocks and methods in
+                // ordinary code run instead of halting on an
+                // unimplemented opcode.
+                let v = self.reg(frame_idx, insn.a)?;
+                if is_null(v) {
+                    return Err(npe_throw("monitor operation on a null reference"));
+                }
+                self.stack[frame_idx].pc += insn.size;
+            }
             opcodes::THROW => {
                 let exc = self.reg(frame_idx, insn.a)?;
                 if is_null(exc) {
@@ -1008,6 +1024,11 @@ impl Vm {
                 let v = if op == opcodes::SGET_OBJECT && self.is_system_out(insn.b) {
                     // System.out has no <clinit> here; hand out a PrintStream.
                     self.host.alloc_instance("Ljava/io/PrintStream;".into())
+                } else if let Some(c) = self.framework_static_int(insn.b) {
+                    // A framework class's compile-time constant
+                    // (Activity.RESULT_OK, Toast.LENGTH_SHORT, …):
+                    // framework classes have no DEX storage here.
+                    Value::Int(c)
                 } else {
                     narrow_field_value(op, self.host.get_static(insn.b))
                 };
@@ -1364,6 +1385,103 @@ impl Vm {
         None
     }
 
+    /// Full virtual/interface dispatch (fork milestone 10): the
+    /// class-chain resolution of milestone 5 first — but only a
+    /// *concrete* hit ends the search. When the chain yields nothing,
+    /// or only an abstract declaration (a class may re-declare an
+    /// interface method abstract), the receiver's interface closure
+    /// is searched for a *default method*: a concrete method declared
+    /// by an interface. This is ART's selection order, and it is what
+    /// makes app-defined interfaces with default methods (a Java 8
+    /// staple) actually run instead of falling through to the
+    /// stub-success path.
+    fn resolve_dispatch(
+        &self,
+        runtime_class: &str,
+        method: &crate::android::dex::MethodId,
+    ) -> Option<EncodedMethod> {
+        let class_hit = self.resolve_virtual(runtime_class, method);
+        if let Some(em) = &class_hit {
+            if em.code.is_some() && em.access_flags & 0x0400 == 0 {
+                return class_hit;
+            }
+        }
+        self.resolve_interface_default(runtime_class, method)
+            .or(class_hit)
+    }
+
+    /// The receiver's interface closure in search order: walk the
+    /// superclass chain from the runtime class upward; at each class,
+    /// depth-first over its directly declared interfaces in
+    /// declaration order, each interface followed by its own
+    /// superinterfaces. Duplicates are dropped (first visit wins).
+    fn interface_closure(&self, class: &str) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        let mut cur = Some(class.to_string());
+        for _ in 0..128 {
+            let Some(c) = cur else { break };
+            for iface in self.interfaces_of(&c) {
+                self.push_interface(&iface, &mut out, 0);
+            }
+            cur = self.parent_of(&c);
+        }
+        out
+    }
+
+    fn push_interface(&self, iface: &str, out: &mut Vec<String>, depth: usize) {
+        if depth > 32 || out.iter().any(|i| i == iface) {
+            return;
+        }
+        out.push(iface.to_string());
+        for parent in self.interfaces_of(iface) {
+            self.push_interface(&parent, out, depth + 1);
+        }
+    }
+
+    /// Search the interface closure for a default (concrete,
+    /// non-static) implementation of `method` (fork milestone 10).
+    ///
+    /// Selection rule (the JVMS "maximally specific superinterface"
+    /// rule): a candidate declared by interface I is shadowed by a
+    /// candidate declared by interface J when J is a subinterface of
+    /// I — the subinterface's redeclaration wins. Among the
+    /// unshadowed candidates the first in closure order wins; two
+    /// unrelated maximally-specific defaults cannot occur in code
+    /// javac accepts (the implementing class must override), so the
+    /// tie-break is unreachable for compiled-from-source APKs.
+    fn resolve_interface_default(
+        &self,
+        runtime_class: &str,
+        method: &crate::android::dex::MethodId,
+    ) -> Option<EncodedMethod> {
+        let mut candidates: Vec<(String, EncodedMethod)> = Vec::new();
+        for iface in self.interface_closure(runtime_class) {
+            let Some(def) = self.dex.class_def(&iface) else {
+                continue;
+            };
+            if let Some(em) = self.dex.find_declared_method(def, &method.name, &method.proto)
+            {
+                // Only a concrete instance method of the interface is
+                // a default; abstract declarations and statics (both
+                // can share the name + prototype) don't qualify.
+                if em.code.is_some()
+                    && em.access_flags & 0x0400 == 0
+                    && em.access_flags & 0x0008 == 0
+                {
+                    candidates.push((iface, em));
+                }
+            }
+        }
+        candidates
+            .iter()
+            .find(|(iface, _)| {
+                !candidates
+                    .iter()
+                    .any(|(other, _)| other != iface && self.interface_is_a(other, iface, 0))
+            })
+            .map(|(_, em)| em.clone())
+    }
+
     /// `instance-of` semantics for a reference value against a target
     /// type descriptor (milestone 5). Null is never an instance.
     /// Arrays: per the Java spec an array is an instance of `Object`,
@@ -1582,6 +1700,31 @@ impl Vm {
         Ok(())
     }
 
+    /// Compile-time constants of framework classes (fork milestone
+    /// 10). Framework classes have no DEX class def here, so their
+    /// `static final` fields have no storage — but `sget` on them
+    /// does occur (javac inlines a constant only within the class
+    /// being compiled; reads from other classes and all
+    /// library-compiled code keep the sget). Answer the well-known
+    /// ones honestly. `Activity.RESULT_OK` (-1) is the load-bearing
+    /// entry: `onActivityResult` handlers compare against it.
+    fn framework_static_int(&self, field_idx: u32) -> Option<i32> {
+        let f = self.dex.fields.get(field_idx as usize)?;
+        Some(match (f.class.as_str(), f.name.as_str()) {
+            ("Landroid/app/Activity;", "RESULT_OK") => -1,
+            ("Landroid/app/Activity;", "RESULT_CANCELED") => 0,
+            ("Landroid/app/Activity;", "RESULT_FIRST_USER") => 1,
+            ("Landroid/widget/Toast;", "LENGTH_SHORT") => 0,
+            ("Landroid/widget/Toast;", "LENGTH_LONG") => 1,
+            ("Landroid/content/Context;", "MODE_PRIVATE") => 0,
+            ("Landroid/view/View;", "VISIBLE") => 0,
+            ("Landroid/view/View;", "INVISIBLE") => 4,
+            ("Landroid/view/View;", "GONE") => 8,
+            ("Landroid/view/View;", "NO_ID") => -1,
+            _ => return None,
+        })
+    }
+
     /// True when field `idx` is `Ljava/lang/System;->out:Ljava/io/PrintStream;`.
     fn is_system_out(&self, field_idx: u32) -> bool {
         match self.dex.fields.get(field_idx as usize) {
@@ -1694,9 +1837,9 @@ impl Vm {
         //   receiver's *runtime* class, walking the superclass chain,
         //   so overrides win and base-class methods are found on
         //   subclass instances. A null receiver raises NPE, as ART
-        //   does. Interface *default* methods are not modelled: an
-        //   interface method with no implementation on the receiver's
-        //   class chain falls through to the stub below.
+        //   does. When the class chain has no concrete implementation,
+        //   interface *default* methods are considered next
+        //   (`resolve_dispatch`, milestone 10) — ART's order.
         // - invoke-super starts resolution at the superclass of the
         //   calling class. The frame's method class is the resolved
         //   defining class of the executing method, which is the
@@ -1729,7 +1872,7 @@ impl Vm {
                     }
                 }
                 match self.host.class_of(recv) {
-                    Some(rc) => self.resolve_virtual(&rc, &method),
+                    Some(rc) => self.resolve_dispatch(&rc, &method),
                     None => None,
                 }
             }
@@ -2149,6 +2292,51 @@ impl Vm {
             AndroidError::Vm("call_object_method: receiver has no runtime class".into())
         })?;
         self.call_resolved(&class, name, params, ret, args)
+    }
+
+    /// Call an instance method on `recv` from the host *only when the
+    /// receiver's class actually overrides it in the DEX* (fork
+    /// milestone 10): the activity lifecycle callbacks (`onPause`,
+    /// `onResume`, `onActivityResult`). Framework classes are not in
+    /// the DEX, so an un-overridden callback resolves to nothing and
+    /// this returns false without touching the VM — the runtime then
+    /// skips the run_batch a real dispatch would need. Returns true
+    /// when a frame was pushed (the caller runs the batch). `args`
+    /// includes the receiver first, matching `call_resolved`.
+    pub fn call_if_overridden(
+        &mut self,
+        recv: Value,
+        name: &str,
+        params: &[&str],
+        ret: &str,
+        args: &[Value],
+    ) -> bool {
+        let Some(class) = self.host.class_of(recv) else {
+            return false;
+        };
+        let proto = crate::android::dex::ProtoId {
+            shorty: String::new(),
+            return_type: ret.to_string(),
+            parameters: params.iter().map(|s| s.to_string()).collect(),
+        };
+        let probe = crate::android::dex::MethodId {
+            class: class.clone(),
+            proto,
+            name: name.to_string(),
+        };
+        let Some(em) = self.resolve_virtual(&class, &probe) else {
+            return false;
+        };
+        if em.code.is_none() || em.access_flags & 0x0400 != 0 {
+            return false;
+        }
+        let code = em.code.clone().expect("checked above");
+        if self.push_frame(em.method_idx, code, args, 0).is_err() {
+            return false;
+        }
+        self.halted = false;
+        self.halt_reason = None;
+        true
     }
 
     fn reg(&self, frame_idx: usize, idx: u32) -> Result<Value> {

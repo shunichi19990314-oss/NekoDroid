@@ -2,7 +2,34 @@
 
 NekoDroid's browser APK path is a constrained HLE Dalvik runner. It is not full Android.
 
-## Supported now (Milestone 9)
+## Supported now (Milestone 10)
+
+| APK | Notes |
+|-----|--------|
+| `testdata/real-flow.apk` | **A fifth real APK built with the Android SDK toolchain** (sources in `examples/real-flow/`; default javac, `d8 --min-api 26 --no-desugaring`). `MainActivity` implements the app-defined `Greeter` interface **without overriding its default method** — the title is the default body's output, reached by both `invoke-interface` and `invoke-virtual` — guards a SharedPreferences counter with a **`synchronized`** block, and `startActivityForResult`s `EditorActivity`, whose **lambda** Done button `setResult(RESULT_OK, data)` + `finish()`es. Launch renders `Hello, World` / `opens=1` / `Edit`; Edit → editor; type `Neko`, Done → title `Hello, Neko`, **Toast** `Saved: Neko` recorded, lifecycle log `create;resume;pause;result;resume;`. Verified by the Rust test `real_flow_apk_runs_default_method_result_and_lifecycle` |
+
+Milestone 10 completes the dispatch and navigation layers:
+**interface default methods** resolve through the receiver's
+interface closure (JVMS maximally-specific-superinterface rule)
+when the class chain has no concrete implementation;
+**`monitor-enter`/`exit`** are validated no-ops, so `synchronized`
+runs; **`startActivityForResult` results are delivered** —
+`setResult` is recorded and the caller's `onActivityResult` runs
+through virtual dispatch when overridden (default
+`RESULT_CANCELED` when `setResult` was never called); the
+**lifecycle minimum** dispatches `onPause`/`onResume` around
+navigation in Android's order (covered `onPause` → new `onCreate`
+→ new `onResume`; finishing `onPause` → `onActivityResult` →
+restored `onResume`), only for callbacks the app class overrides;
+framework `static final` constants (`RESULT_OK`, `LENGTH_SHORT`, …)
+answer `sget` from a table; and **`Toast`** is real at the HLE
+level (`makeText`/`show`/`setText` — the shown text is recorded on
+the host and logged). Honest limits: standard launch mode only,
+`onStart`/`onStop`/`onDestroy` unmodelled, preferences never
+persisted to disk, toasts have no visual overlay (text record +
+demo banner only).
+
+## Supported before (Milestone 9)
 
 | APK | Notes |
 |-----|--------|
@@ -19,9 +46,10 @@ content views for covered activities; `Context.getResources()` /
 `getString(int)` resolving through the resource table; and
 in-memory `SharedPreferences` (per-name stores shared across
 activities for the session, staged `Editor` mutations applied on
-`commit()`/`apply()`). Honest limits: standard launch mode only,
-no lifecycle callbacks beyond `onCreate`, no `onActivityResult`
-delivery, preferences never persisted to disk.
+`commit()`/`apply()`). Honest limits (at the time): standard launch
+mode only, no lifecycle callbacks beyond `onCreate`, no
+`onActivityResult` delivery, preferences never persisted to disk.
+Result delivery and the lifecycle minimum arrived in milestone 10.
 
 ## Supported before (Milestone 8)
 

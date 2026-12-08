@@ -28,6 +28,7 @@ import init, {
   hle_content_text,
   hle_click,
   hle_back,
+  hle_last_toast,
   run_dalvik_batch,
   get_dalvik_logs,
   get_apk_info,
@@ -1359,6 +1360,20 @@ async function main() {
       pre.style.cssText = 'white-space: pre-wrap; padding: 12px; font-size: 0.85rem;';
       pre.textContent = hle_content_text() || '(app set no content view)';
       apkBody.appendChild(pre);
+      // Milestone 10: toasts. The app has no overlay renderer here,
+      // so the latest Toast text shows as a small banner under the
+      // content (it is also in the logcat pane as a `toast:` line).
+      const toast = document.createElement('div');
+      toast.className = 'apk-hle-toast';
+      toast.style.cssText =
+        'margin: 0 12px 12px; padding: 6px 10px; border-radius: 999px; background: rgba(120,120,120,0.25); font-size: 0.8rem; width: fit-content;';
+      const showToast = () => {
+        const t = hle_last_toast();
+        toast.textContent = t ? `Toast: ${t}` : '';
+        toast.style.display = t ? '' : 'none';
+      };
+      showToast();
+      apkBody.appendChild(toast);
       // Milestone 7: click delivery. The HLE content view is text,
       // so the demo offers one "Tap button" control: it delivers a
       // click to the first view with an OnClickListener (View.NO_ID
@@ -1371,6 +1386,7 @@ async function main() {
         const ok = hle_click(-1);
         apkLogcat.textContent = hle_logs() || '(no logcat)';
         pre.textContent = hle_content_text() || '(app set no content view)';
+        showToast();
         addLog(
           ok ? 'Tap delivered to the app\u2019s OnClickListener (HLE)' : 'Tap: no clickable view in the HLE content',
           ok ? 'success' : 'system',
@@ -1388,6 +1404,7 @@ async function main() {
         const ok = hle_back();
         apkLogcat.textContent = hle_logs() || '(no logcat)';
         pre.textContent = hle_content_text() || '(app set no content view)';
+        showToast();
         addLog(
           ok ? 'Back: returned to the previous activity (HLE)' : 'Back: already at the root activity',
           ok ? 'success' : 'system',
