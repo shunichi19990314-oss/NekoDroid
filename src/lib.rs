@@ -194,6 +194,7 @@ use std::cell::RefCell;
 thread_local! {
     static ARM_CPU: RefCell<Option<cpu::Cpu>> = RefCell::new(None);
     static APK_RT: RefCell<Option<apkrt::Session>> = RefCell::new(None);
+    static HLE_RT: RefCell<Option<android::AppRuntime>> = RefCell::new(None);
 }
 
 const MAX_UPLOAD_BYTES: usize = 512 * 1024 * 1024; // browser tab cap; larger files exhaust wasm memory
@@ -606,6 +607,100 @@ pub fn run_dalvik_batch(count: u32) -> u32 {
             Some(rt) => rt.run_batch(count).unwrap_or(0),
             None => 0,
         }
+    })
+}
+
+/// Load an APK into the fork's HLE runner (`android::AppRuntime`,
+/// milestone 6). Returns false when the HLE loader cannot handle the
+/// APK; the web UI then falls back to the apkrt session above.
+#[wasm_bindgen]
+pub fn hle_load_apk(apk_bytes: &[u8]) -> bool {
+    match android::AppRuntime::load(apk_bytes) {
+        Ok(rt) => {
+            log(&format!(
+                "HLE APK loaded: package={}, activity={}",
+                rt.apk.package_name,
+                rt.apk.launcher_activity.as_deref().unwrap_or("(none)")
+            ));
+            HLE_RT.with(|cell| *cell.borrow_mut() = Some(rt));
+            true
+        }
+        Err(e) => {
+            log(&format!("HLE APK load failed: {e}"));
+            HLE_RT.with(|cell| *cell.borrow_mut() = None);
+            false
+        }
+    }
+}
+
+/// JSON info for the HLE session (`android::AppRuntime::info_json`).
+#[wasm_bindgen]
+pub fn hle_apk_info() -> String {
+    HLE_RT.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .map(|rt| rt.info_json())
+            .unwrap_or_else(|| r#"{"error":"no hle apk loaded"}"#.into())
+    })
+}
+
+/// Launch the HLE session's launcher Activity (instantiate, run its
+/// DEX constructor, dispatch onCreate) and run the VM to completion.
+/// True when a launch was attempted; inspect `hle_logs` for the
+/// logcat-style trace and `hle_content_text` for the rendered view
+/// tree text.
+#[wasm_bindgen]
+pub fn hle_launch_apk() -> bool {
+    HLE_RT.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        match borrow.as_mut() {
+            Some(rt) => match rt.launch() {
+                Ok(()) => {
+                    let _ = rt.run_batch(200_000);
+                    if let Some(reason) = &rt.vm.halt_reason {
+                        log(&format!("HLE launch halted: {reason}"));
+                    }
+                    true
+                }
+                Err(e) => {
+                    log(&format!("HLE launch failed: {e}"));
+                    false
+                }
+            },
+            None => false,
+        }
+    })
+}
+
+/// Logcat-style lines from the HLE session (launch trace, app Log
+/// calls, println output, and the halt report when the VM stopped on
+/// an uncaught exception).
+#[wasm_bindgen]
+pub fn hle_logs() -> String {
+    HLE_RT.with(|cell| {
+        cell.borrow().as_ref().map(|rt| {
+            let mut s = rt.logs_text();
+            if let Some(reason) = &rt.vm.halt_reason {
+                if !s.is_empty() {
+                    s.push('\n');
+                }
+                s.push_str(&format!("halted: {reason}"));
+            }
+            s
+        }).unwrap_or_default()
+    })
+}
+
+/// The rendered content-view text of the HLE session (the view tree
+/// passed to `Activity.setContentView`, flattened depth-first), or an
+/// empty string when the app set no content view.
+#[wasm_bindgen]
+pub fn hle_content_text() -> String {
+    HLE_RT.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .map(|rt| rt.canvas_text())
+            .unwrap_or_default()
     })
 }
 

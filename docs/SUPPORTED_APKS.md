@@ -2,7 +2,29 @@
 
 NekoDroid's browser APK path is a constrained HLE Dalvik runner. It is not full Android.
 
-## Supported now (Milestone 5)
+## Supported now (Milestone 6)
+
+| APK | Notes |
+|-----|--------|
+| `testdata/real-hello.apk` | **A real APK built with the Android SDK toolchain** (javac → d8 → aapt2 → zipalign → apksigner; sources in `examples/real-hello/`). `MainActivity` (programmatic UI, no AndroidX) runs end to end: DEX constructor with a `long` field initializer, wide arithmetic, a caught `ArithmeticException`, a `StringBuilder` chain, and a `LinearLayout` + `TextView` + `Button` passed to `setContentView` → rendered text `Real APK: sum=14999999921 caught=/ by zero` / `Tap me`. Verified by the Rust test `real_sdk_apk_launches_and_renders`, and launchable in the web UI through the HLE launch path |
+
+Milestone 6 closes the "hand-built fixtures only" gap: the APK above
+was compiled by the real toolchain, and the web UI now prefers the
+fork's `AppRuntime` launch path (logcat-style launch log + rendered
+view text in the phone stage), keeping the upstream apkrt player as
+fallback. Two VM bugs the real APK exposed were fixed in the VM, not
+worked around in the app: DEX-defined `<init>` methods now execute
+(the HLE `<init>` stub no longer swallows app/library constructors),
+and the Activity launch path runs the activity's no-arg constructor
+before `onCreate`. Honest limits remaining: multidex still
+unsupported; `javac` was run at `-source 8` so string concat is
+`StringBuilder`, not `invokedynamic` (`invoke-custom` is still
+unimplemented — lambdas and Java 9+ string concat will need it);
+`<clinit>` static initializers do not run yet (compile-time-constant
+statics, the common `R`-class case, are inlined by javac and
+unaffected).
+
+## Supported before (Milestone 5)
 
 | APK | Notes |
 |-----|--------|

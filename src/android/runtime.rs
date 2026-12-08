@@ -93,6 +93,27 @@ impl AppRuntime {
             self.apk.package_name, dotted
         ));
         let this = self.vm.host.alloc_instance(class.to_string());
+        // Real Android instantiates an Activity by running its
+        // constructor (milestone 6): when the DEX defines a no-arg
+        // `<init>` on the activity class itself, execute it to
+        // completion before onCreate so field initializers run. (The
+        // constructor's own invoke-direct chain reaches framework
+        // `<init>`s, which stay HLE stubs.)
+        let has_init = self.apk.dex.class_def(class).is_some_and(|cd| {
+            cd.direct_methods.iter().any(|m| {
+                let mid = &self.apk.dex.methods[m.method_idx as usize];
+                mid.name == "<init>" && mid.proto.parameters.is_empty()
+            })
+        });
+        if has_init {
+            self.vm.call_resolved(class, "<init>", &[], "V", &[this])?;
+            let _ = self.vm.run_batch(100_000)?;
+            if self.vm.halt_reason.is_some() {
+                // The constructor itself faulted; do not paper over
+                // it by pushing onCreate on top.
+                return Ok(());
+            }
+        }
         // A Bundle stub object: a plain instance of android.os.Bundle;
         // its HLE surface (getString etc.) is stubbed for now.
         let bundle = self.vm.host.alloc_instance("Landroid/os/Bundle;".to_string());
@@ -543,6 +564,44 @@ mod tests {
                 "done".to_string(),
             ],
             "instance-of positive/negative, interface matches, caught ClassCastException"
+        );
+    }
+
+    #[test]
+    fn real_sdk_apk_launches_and_renders() {
+        // Milestone 6: an APK produced by the REAL Android toolchain
+        // (javac -> d8 -> aapt2 -> zipalign -> apksigner; sources and
+        // build script in examples/real-hello/). This is the first
+        // fixture the DexBuilder did not hand-craft.
+        let bytes = std::fs::read("testdata/real-hello.apk")
+            .expect("testdata/real-hello.apk (rebuild: examples/real-hello/build.sh)");
+        let mut rt = AppRuntime::load(&bytes).expect("load real apk");
+        assert_eq!(rt.apk.package_name, "com.nekodroid.realhello");
+        assert_eq!(
+            rt.apk.launcher_activity.as_deref(),
+            Some("Lcom/nekodroid/realhello/MainActivity;")
+        );
+        rt.launch().expect("launch");
+        let _ = rt.run_batch(100_000).expect("run");
+        assert!(rt.vm.halted, "halt reason: {:?}", rt.vm.halt_reason);
+        assert_eq!(rt.vm.halt_reason, None, "onCreate returns normally");
+        let logs = rt.logs_text();
+        assert!(
+            logs.contains("launch: package=com.nekodroid.realhello"),
+            "logs were: {logs}"
+        );
+        // The TextView text is composed by the app's own StringBuilder
+        // chain: a long accumulator (5000000007*3-100) and the message
+        // of an ArithmeticException the app caught itself. The Button
+        // label follows as the second view-tree line.
+        assert_eq!(
+            rt.vm.host.content_view_text().as_deref(),
+            Some("Real APK: sum=14999999921 caught=/ by zero\nTap me"),
+            "logs were: {logs}"
+        );
+        assert_eq!(
+            rt.canvas_text(),
+            "Real APK: sum=14999999921 caught=/ by zero\nTap me"
         );
     }
 

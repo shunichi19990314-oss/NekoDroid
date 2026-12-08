@@ -1408,6 +1408,28 @@ impl Vm {
             }
         }
 
+        // DEX-defined constructors run in the VM (milestone 6). The
+        // HLE host stubs *every* `<init>` (Object, Activity, view and
+        // string constructors are host objects), which used to swallow
+        // constructors of classes defined in the APK itself — field
+        // initializers of app and bundled-library classes silently
+        // never ran. Framework classes are never in an app DEX, so an
+        // exact DEX hit for an invoke-direct `<init>` is always an app
+        // constructor and must execute; everything else keeps falling
+        // through to the HLE stub below.
+        if (insn.op == opcodes::INVOKE_DIRECT || insn.op == opcodes::INVOKE_DIRECT_RANGE)
+            && method.name == "<init>"
+        {
+            if let Some(em) = find_encoded(&self.dex, insn.b).cloned() {
+                if let Some(code) = em.code.clone() {
+                    let invoke_pc = self.stack[frame_idx].pc;
+                    self.stack[frame_idx].pc += insn.size;
+                    self.push_frame(em.method_idx, code, &args, invoke_pc)?;
+                    return Ok(());
+                }
+            }
+        }
+
         if let Some(ret) = self.host.try_invoke(&method, &hle_args) {
             // An HLE method may have raised (e.g. String.charAt out of
             // range): dispatch before the caller advances, with the

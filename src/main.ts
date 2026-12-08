@@ -21,6 +21,11 @@ import init, {
   get_audio_freq,
   load_apk,
   launch_apk,
+  hle_load_apk,
+  hle_launch_apk,
+  hle_apk_info,
+  hle_logs,
+  hle_content_text,
   run_dalvik_batch,
   get_dalvik_logs,
   get_apk_info,
@@ -1334,6 +1339,31 @@ async function main() {
       }
     };
 
+    // Fork HLE launch path (milestone 6): when the fork's own
+    // AppRuntime can load the APK, prefer it — it instantiates the
+    // manifest's launcher Activity, runs its DEX constructor and
+    // onCreate through the hierarchy dispatch, and renders the
+    // setContentView view tree as text. The upstream apkrt session
+    // below stays as the fallback for APKs the HLE cannot handle.
+    let hleActive = false;
+    const showHle = (name: string) => {
+      const launched = hle_launch_apk();
+      apkLogcat.textContent = hle_logs() || '(no logcat)';
+      apkStage.hidden = false;
+      apkTitle.textContent = name;
+      apkBody.replaceChildren();
+      const pre = document.createElement('pre');
+      pre.className = 'apk-hle-text';
+      pre.style.cssText = 'white-space: pre-wrap; padding: 12px; font-size: 0.85rem;';
+      pre.textContent = hle_content_text() || '(app set no content view)';
+      apkBody.appendChild(pre);
+      addLog(
+        launched ? `Running ${name} (HLE launch path)` : `HLE launch failed for ${name}`,
+        launched ? 'success' : 'system',
+      );
+      return launched;
+    };
+
     const openApk = (bytes: Uint8Array, name: string) => {
       bim?.stop();
       bim = null;
@@ -1341,7 +1371,15 @@ async function main() {
       assetUrls.clear();
       hostedHtml = '';
       hostedPage = '';
-      if (!load_apk(bytes)) {
+      hleActive = hle_load_apk(bytes);
+      const apkrtOk = load_apk(bytes);
+      if (hleActive) {
+        addLog(`${name} (HLE): ${hle_apk_info()}`, 'info');
+        if (showHle(name)) return;
+        hleActive = false;
+        addLog('Falling back to the apkrt player', 'system');
+      }
+      if (!apkrtOk) {
         addLog(`Could not read ${name}`, 'system');
         return;
       }
@@ -1374,6 +1412,10 @@ async function main() {
       if (file) readApk(file);
     });
     document.getElementById('btn-run-apk')!.addEventListener('click', () => {
+      if (hleActive) {
+        showHle(apkTitle.textContent || 'APK');
+        return;
+      }
       try {
         const launched = launch_apk();
         run_dalvik_batch(1);

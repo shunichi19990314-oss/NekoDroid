@@ -258,3 +258,79 @@ and catches the bad check-cast's `ClassCastException`. Web build
   and a click path that actually delivers `OnClickListener` events.
 - Interface default methods; array component-type tracking for
   `instance-of` / `check-cast`; `monitor-enter`/`exit`.
+
+## Fork milestone 6 — a real Android-SDK-built APK, end to end
+
+Goal: stop proving the VM against hand-built fixture DEX and run an
+APK produced by the **real Android toolchain**.
+
+- **Toolchain** (installed under the home directory; no system
+  packages): Temurin JDK **21.0.13.1** (`~/jdk`) and Android SDK
+  **build-tools 35.0.0** + **platform android-35** (`~/android-sdk`).
+  sdkmanager could not traverse this VM's authenticated egress proxy
+  (its Java HTTP client fails the proxy tunnel), so the SDK packages
+  were downloaded as zips from dl.google.com and laid out by hand —
+  the tools themselves (aapt2 2.19, D8 8.6.2-dev, apksigner 0.9) are
+  the genuine article.
+- **The app** (`examples/real-hello/`, build script included):
+  `MainActivity extends Activity`, no AndroidX, no XML layouts.
+  Pipeline: aapt2 compile/link (generates `R.java`) → javac → d8 →
+  zipalign → apksigner with a generated debug key. The signed APK
+  (12,715 bytes, 4 classes incl. `MainActivity$1` and the `R`
+  classes) is committed as `testdata/real-hello.apk`.
+- **What it exercises**: a `long` field initializer in `<init>`,
+  wide arithmetic (`5000000007*3-100`), a real try/catch of
+  `ArithmeticException` (`/ by zero`), a `StringBuilder` chain,
+  `invoke-super` to `Activity.onCreate`, an anonymous
+  `View.OnClickListener`, and a `LinearLayout`/`TextView`/`Button`
+  tree through `setContentView`. The Rust test
+  `real_sdk_apk_launches_and_renders` asserts the package, the
+  launcher activity from the binary-AXML manifest, a clean halt, and
+  the exact rendered text
+  `Real APK: sum=14999999921 caught=/ by zero` / `Tap me`.
+- **VM gaps the real APK exposed — both fixed in the VM**:
+  1. *Every* `<init>` was stubbed by the HLE before DEX resolution,
+     so app/library constructors never ran and field initializers
+     silently did nothing. An exact DEX hit for `invoke-direct
+     <init>` now executes in the VM (framework constructors are
+     never in an app DEX, so the HLE stub still serves them).
+  2. The launch path instantiated the Activity without running its
+     constructor. It now runs the class's own no-arg `<init>` to
+     completion before `onCreate`, and a constructor fault stops
+     the launch. The test's expected sum is only correct because
+     the constructor ran — the fix is load-bearing, not cosmetic.
+- **Notably absent** from the real DEX, so nothing to fix: no
+  `invoke-custom`/`invoke-polymorphic` (javac was run at
+  `-source 8`, so string concat is `StringBuilder` and the listener
+  is an anonymous class, not a lambda — the one documented
+  source-level avoidance, see `examples/real-hello/README.md`), no
+  `<clinit>` (the app's only statics are compile-time constants,
+  which javac inlines; the `R` classes carry their values in the
+  DEX `static_values` array and are never read at runtime), single
+  dex. Multidex therefore remains unimplemented — the loader reads
+  `classes.dex` only and ignores any further dex files rather than
+  choking on the APK.
+- **Web UI**: the fork's `AppRuntime` is wired into the demo
+  (`hle_load_apk` / `hle_launch_apk` / `hle_apk_info` / `hle_logs` /
+  `hle_content_text`). Loading an APK now prefers the HLE launch
+  path — the phone stage shows the rendered content-view text and
+  the logcat pane shows the launch trace — with the upstream apkrt
+  player kept intact as fallback.
+
+Tests: `cargo test --lib` went from **211 → 212 passing** (the new
+real-APK end-to-end test). Web build (`npm run build`) passes.
+
+### Next (milestone 7 candidates)
+
+- XML layout inflation: parse `res/layout/*.xml` (binary AXML) so
+  `setContentView(int)` builds a real view tree and `findViewById`
+  returns real views; needs a resources.arsc reader mapping IDs.
+- Click delivery: an event entry point that invokes the recorded
+  `OnClickListener.onClick` (the real-hello Button already registers
+  one that swaps the TextView to `Tapped!`) — provable end-to-end
+  with the existing APK.
+- A second, richer real APK: XML layout + `findViewById` + click,
+  an `EditText`, and a second Activity via `Intent` (as far as the
+  framework stubs honestly reach).
+- `invoke-custom` for lambdas / Java 9+ string concat, `<clinit>`
+  execution, and multidex, in whatever order real APKs demand.
